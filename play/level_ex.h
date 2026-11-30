@@ -46,16 +46,17 @@ constexpr LevelPick levelStep(int level, bool ex, int by, bool cancel) {
     return {LEVEL_EX_FROM + high / 2, bool(high % 2)};
 }
 
-static_assert(levelPicks(false) == 38 && levelPicks(true) == 41);
+static_assert(levelPicks(false) == 39 && levelPicks(true) == 43);
 static_assert(styleLevel(37, 1) == 36 && styleLevel(1, 1) == 36);
 static_assert(levelStep(36, false, 1, true).ex && levelStep(36, true, 1, true).level == 37);
 static_assert(levelEx(37, true, true) && !levelEx(37, true, false));
 static_assert(levelStep(37, false, 1, true).ex && levelStep(37, true, 1, true).level == 38);
-static_assert(levelStep(1, false, -1, true).level == 38 && levelStep(1, false, -1, true).ex);
+static_assert(levelStep(1, false, -1, true).level == 39 && levelStep(1, false, -1, true).ex);
 static_assert(levelStep(37, false, -1, true).ex && levelStep(37, false, -1, false).level == 36);
 static_assert(levelStep(36, true, levelPicks(true), true).ex);
 static_assert(levelStep(36, true, 1, false).ex);
-static_assert(levelStep(38, false, 1, true).ex && levelStep(38, true, 1, true).level == 1);
+static_assert(levelStep(38, false, 1, true).ex && levelStep(38, true, 1, true).level == 39);
+static_assert(levelStep(39, false, 1, true).ex && levelStep(39, true, 1, true).level == 1);
 
 // "36" or "36Ex": the level as a screen and a record name it.
 inline std::wstring levelNumber(int level, bool ex) { return std::to_wstring(level) + (ex ? L"Ex" : L""); }
@@ -86,6 +87,7 @@ inline std::wstring aiLevelName(int level, bool quiet, bool ex) {
 static_assert(stepAiLevelPick(36, false, false, 1).quiet);
 static_assert(stepAiLevelPick(36, true, false, 1).ex);
 static_assert(stepAiLevelPick(37, false, false, -1).ex);
-static_assert(stepAiLevelPick(38, false, true, 1).level == 1);
+static_assert(stepAiLevelPick(38, false, true, 1).level == 39);
+static_assert(stepAiLevelPick(39, false, true, 1).level == 1);
 
 } // namespace play

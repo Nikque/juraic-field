@@ -30,6 +30,7 @@ public:
         if (p.x3PokeNet == -1) p.x3PokeNet = 0; // A directly constructed X3 has no level name.
         choicePairLimit = std::clamp(params.knownPairs, 3, MAX_KNOWN);
         ahead = params.thinkAhead, pathCheck = params.x3PathCheck != 0, againLate = params.thinkLate, holdSecond = params.thinkHold != 0;
+        holdLevelOff = params.holdLevelOff != 0;
         equivalentSetupRoute = params.equivalentSetupRoute;
         handWait = params.handWait > 0 ? params.handWait : 0;
         autoAhead = params.thinkAhead <= 0 && params.thinkBudget > 0 && params.thinkFit >= 1;
@@ -583,6 +584,7 @@ protected:
         const bool secondChoice = choosingAgain;
         const int first = lastChoice; // (the first choice of the same pair, when this is its second)
         const bool firstSetup = setupPicked;
+        const bool firstWinOrClear = kind == Win || kind == Clear;
         // The second choice draws the numbers the first drew: where the third pair changes nothing
         // for it, it is the same choice, and the pair does not turn round by chance.
         if (secondChoice) rng = drawn;
@@ -594,8 +596,10 @@ protected:
             // was much narrower than that of the first (Params::thinkAgainWidth), is not taken for
             // better than the first: the first stands.
             const bool narrow = firstWidth > 0 && ownWidth > 0 && !atLeastPercent(ownWidth, p.thinkAgainWidth, firstWidth);
-            if (first >= 0 && (poor || narrow)) id = first, setupPicked = firstSetup, ++againPoor;
-            else ++againMade;
+            if (first >= 0 && (poor || narrow)) {
+                id = first, setupPicked = firstSetup, ++againPoor;
+                if (firstWinOrClear) shortOffer = -1;
+            } else ++againMade;
         } else {
             firstWidth = ownWidth;
         }
@@ -605,6 +609,7 @@ protected:
         return lastChoice = id;
     }
 
+    int shortOffer = -1;
     bool setupPicked = false;
 
     // A choice begins (decide() calls this first): the clock is started - the game - or the notes of the round that is

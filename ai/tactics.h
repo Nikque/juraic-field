@@ -35,6 +35,7 @@
 #include "midgame.h"
 #include "preparation.h"
 #include "receive.h"
+#include "short_clear.h"
 #include "setup_speed.h"
 #include "setup_answer.h"
 #include "setup_room.h"
@@ -218,6 +219,7 @@ protected:
 
     void choiceBegins() override {
         X3Pace::choiceBegins();
+        if (p.lv38ShortClear) shortInput = ways();
         // Capture the driver's input state before the search starts on its own thread.
         tailInput = {tapHold, {tapsHeldFor[0], tapsHeldFor[1]}, spareFrame, waitQuickLock, downWhenPlaced,
                      keepLow || unsure13 || unsure14};
@@ -1504,11 +1506,51 @@ protected:
         return result;
     }
 
+    InputSettings shortInput;
+    ShortClearOffer shortClearOffer() const override {
+        if (shortOffer < 0) return {};
+        return {shortOffer, int(kind), noting ? int(notes.size()) - 1 : -1};
+    }
+
+    void adoptShortClear(const ShortClearOffer& offer) override {
+        const int id = offer.id;
+        --counts[offer.ordinaryKind];
+        kind = Answer;
+        ++counts[kind];
+        setupPicked = guardedNow = twoWaveRetained = false;
+        twoWaveCarry = {};
+        twoWaveNext = {};
+        twoWaveNote = {};
+        twoWaveNote.selected = id;
+        sideReady = {};
+        exchangeNote.chosen = false;
+        crushNote = {};
+        lastChoice = id;
+        if (offer.noteIndex >= 0 && size_t(offer.noteIndex) < notes.size()) notes[size_t(offer.noteIndex)].id = id;
+    }
+
     int decide(const Observation& o, unsigned legal) override {
+        shortOffer = -1;
+        if (!p.lv38ShortClear || o.players != 2) return decideNormal(o, legal, nullptr);
+        ShortClearRead read;
+        const int ordinary = decideNormal(o, legal, &read);
+        if (kind == Win || kind == Clear || !read.open() || !read.hasCandidate()) return ordinary;
+        InputPlanner trial;
+        static_cast<InputSettings&>(trial) = shortInput;
+        const auto* air = ownPairInAir(o);
+        const auto pose = air ? *air : appearingPair(o.self(), o.rules, o.timing);
+        shortOffer = read.reachable([&](int id) {
+            InputPath path;
+            return trial.planSure(o.self().field, pose, placement(id), o.timing, o.rules.speedPercent, path);
+        });
+        return ordinary;
+    }
+
+    int decideNormal(const Observation& o, unsigned legal, ShortClearRead* shortRead) {
 #ifdef JURAIC_LV38_REPLAY_AUDIT
         auditBranches = 0;
 #endif
-        const int ordinary = decideOrdinary(o, legal);
+        const int ordinary = decideOrdinary(o, legal, shortRead);
         if (p.lv38Midgame && p.lv38FireOrLose > 0) {
             lv38_fire_or_lose::Decision fire{o.frame, o.self().moves + 1, ordinary};
             if (kind != Win && !exchangeOutOfTime(96)) fire = lv38_fire_or_lose::evaluate(o, legal, ordinary, p);
@@ -1536,7 +1578,7 @@ protected:
         return kind = Answer, read.best.id;
     }
 
-    int decideOrdinary(const Observation& o, unsigned legal) {
+    int decideOrdinary(const Observation& o, unsigned legal, ShortClearRead* shortRead = nullptr) {
         continuationSearches.clear();
         lv38BuildNote = {};
         lv38TailAnswerNote = {};
@@ -1567,10 +1609,11 @@ protected:
             }
         }
         plansMade(pairs, secondChoice, mine.pairCount >= 3 && theirs.pairCount >= 3);
-        return decideWithPlans(o, legal, seed, rate);
+        if (shortRead) shortRead->plans(o, legal, mine, theirs);
+        return decideWithPlans(o, legal, seed, rate, shortRead);
     }
 
-    int decideWithPlans(const Observation& o, unsigned legal, uint64_t seed, int rate) {
+    int decideWithPlans(const Observation& o, unsigned legal, uint64_t seed, int rate, ShortClearRead* shortRead = nullptr) {
         const int me = o.me;
         kind = None, guardedNow = false;
         exchangeNote.chosen = false;
@@ -1760,6 +1803,7 @@ protected:
         const bool chainRuns = afterChain.player[1 - me].phase == DuelPhase::Check || afterChain.player[1 - me].phase == DuelPhase::Settle;
         if (chainRuns) toPairOf(afterChain, 1 - me, o.frame + 6000);
         const int arriving = afterChain.player[me].incoming.total();
+        if (shortRead) shortRead->arriving = arriving;
         if (id >= 0) {
             traceLv38Part(Lv38Part::Lifeline);
             const int survive = lv38_lifeline::prefer(o, afterChain, mine, theirs, id, legal, arriving, p, seed,
@@ -1793,7 +1837,7 @@ protected:
                 }
             }
             if (p.x3AnswerFire > 0 && o.self().field.f.count() >= p.x3AnswerFire) id = fireAnswer(o, legal, rate, seed);
-            if (id < 0) id = answer(o, legal, rate, seed, afterChain, chainRuns, arriving);
+            if (id < 0) id = answer(o, legal, rate, seed, afterChain, chainRuns, arriving, shortRead);
             if (p.readMidgame && id >= 0 && (kind == Answer || kind == AnswerBuild || kind == Fire) && arriving <= W) {
                 const auto fired = std::find_if(mine.plans.begin(), mine.plans.end(), [&](const Plan& s) {
                     return s.id[0] == id && s.fireDepth == 1;
@@ -2232,7 +2276,7 @@ protected:
     // Answer: `arriving` garbage pieces are on their way (`afterChain`: the observation played to the end of his
     // chain, when chainRuns says that one runs). The plans are played with the opponent's chain going on and no
     // more from him. -1: every plan closes the field.
-    int answer(const Observation& o, unsigned legal, int rate, uint64_t seed, const Duel& afterChain, bool chainRuns, int arriving) {
+    int answer(const Observation& o, unsigned legal, int rate, uint64_t seed, const Duel& afterChain, bool chainRuns, int arriving, ShortClearRead* shortRead = nullptr) {
         metrics::Scope scope(metrics::Part::Answer);
         const int me = o.me;
         const Plan* best = nullptr;
@@ -2314,6 +2358,8 @@ protected:
                 const int surplus = d.player[1 - me].fallen + d.player[1 - me].incoming.total() - base.aboveHim;
                 if (surplus > 0 && !outlasts(o, s.id[0], rate, seed, answering, &s)) score -= int64_t(p.x3Surplus) * surplus;
             }
+            if (shortRead && shortRead->open())
+                shortRead->scored(s, cost, d.player[1 - me].fallen + d.player[1 - me].incoming.total() - base.aboveHim, score);
             if (p.checkKnownExchange && arriving >= W && s.fireDepth == 1 && s.count == 1 && !s.allClear &&
                 (legal >> s.id[0] & 1) && cost == 0 && (!clean || score > cleanScore)) clean = &s, cleanScore = score;
             if (!s.fireDepth) builds[s.id[0]] = cost, buildScore[s.id[0]] = score, buildMain[s.id[0]] = main;

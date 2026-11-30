@@ -188,7 +188,6 @@ struct Toko {
 // lv35, and lv1q to lv35q.
 inline std::string aiOfLevel(int level, int style) {
     if (style) return "x3q";
-    if (level >= ai::LAST_LEVEL) return "lv38";
     if (level == ai::LEVELS) return "x3";
     return "lv" + std::to_string(styleLevel(level, 0));
 }
@@ -221,8 +220,9 @@ struct Versus {
     void seat(int i, const std::string& requested, const Settings& s, bool live = true,
               std::optional<bool> realGameEx = std::nullopt) {
         const bool selectedEx = realGameEx.value_or(s.rules.cancel &&
-            (ai::explicitLv38Ex(requested) || (i ? s.aiEx : s.aiEx1)));
-        const std::string name = ai::levelOf(requested) == 38 ? (selectedEx ? "lv38ex" : "lv38") : requested;
+            (ai::namedEx(requested) || (i ? s.aiEx : s.aiEx1)));
+        const int requestedLevel = ai::levelOf(requested);
+        const std::string name = requestedLevel >= 38 ? "lv" + std::to_string(requestedLevel) + (selectedEx ? "ex" : "") : requested;
         // One choice of the AI takes far longer than a frame (40 x 10, three queues: about 90 ms,
         // at most about 300 seen). So the AI chooses in the pause before
         // its pair appears (twelve frames, thinkAhead) and on a thread of its own: no frame waits
@@ -279,7 +279,7 @@ struct Versus {
             if (placing->ahead < 1) placing->ahead = 12; // (an AI that does not choose the moment itself)
             // (the Ex of a level, play/level_ex.h: the way that is over soonest - with the cancel, from Lv 36 up, where
             //  the seat is marked so; seat 1 is the 2P side)
-            placing->fastestWays = ex;
+            placing->fastestWays = ex || placing->ordinaryFastest;
         }
         // (the AI of the game is called Juraic; in the tools, the replays and the sources it is x3, x3q for the one
         //  that hardly pokes, and lv1 to lv35 and lv1q to lv35q for their levels below the top. The two names on the

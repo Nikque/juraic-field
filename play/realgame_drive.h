@@ -208,7 +208,7 @@ public:
     // askInAir; in rounds drawn of X3 against X3 the choices that knew two pairs only went from 25% to 0.6%).
     void setPictureRules(const juraic::ai::Agent* selected) {
         const auto* placing = dynamic_cast<const juraic::ai::PlacementAgent*>(selected);
-        rules.cancel = placing && placing->fastestWays;
+        rules.cancel = placing && placing->fastestWays && !placing->ordinaryFastest;
     }
 
     static void prepare(juraic::ai::Agent* agent) {

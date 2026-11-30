@@ -819,11 +819,13 @@ struct App {
             press(NAV_OK);
         };
         focused = false;
-        for (int rematch : {0, 1}) for (int seat : {0, 1}) for (int offset = -5; offset <= 1; ++offset) {
-            constexpr int levels[] = {36, 36, 36, 37, 37, 38, 38};
-            const int level = levels[offset + 5];
-            const bool quiet = offset == -4, ex = offset == -3 || offset == -1 || offset == 1;
-            userDirectory = dataDirectory = folder / (std::to_string(rematch) + "-" + std::to_string(seat) + "-" + std::to_string(offset + 5));
+        for (int rematch : {0, 1}) for (int seat : {0, 1}) for (int offset = -7; offset <= 1; ++offset) {
+            constexpr int levels[] = {36, 36, 36, 37, 37, 38, 38, 39, 39};
+            const int level = levels[offset + 7];
+            const bool quiet = offset == -6, ex = offset == -5 || offset == -3 || offset == -1 || offset == 1;
+            const bool fastest = ex || (level == 39 && ai::LV39_FASTEST_WAYS);
+            const bool flip = (level == 38 && ex) || (level == 39 && (ex || ai::LV39_EX_FLIP));
+            userDirectory = dataDirectory = folder / (std::to_string(rematch) + "-" + std::to_string(seat) + "-" + std::to_string(offset + 7));
             if (!std::filesystem::create_directory(userDirectory)) return false;
             settings = Settings{};
             if (settings.rules.cancel) return false;
@@ -852,7 +854,7 @@ struct App {
                 mouseDown = clicked = false;
                 updateVersus();
             };
-            // Starting at the default Lv38, the first click must also work with cancel off.
+            // Start from Lv39 with cancels disabled and step to each level choice.
             for (int i = 0; i < std::abs(offset); ++i) step(offset > 0 ? 1 : -1);
             if (!offset && rematch) { step(-1); step(1); }
             if ((ex && !settings.rules.cancel) || (seat ? settings.aiLevel : settings.aiLevel1) != level ||
@@ -865,7 +867,7 @@ struct App {
             } else {
                 press(NAV_OK);
                 auto* bot = dynamic_cast<const ai::X3Agent*>(versus.agent[seat].get());
-                if (versus.state == Versus::MatchEnd || !bot || bot->fastestWays != ex || bot->exFlip != (level == 38 && ex)) return false;
+                if (versus.state == Versus::MatchEnd || !bot || bot->fastestWays != fastest || bot->exFlip != flip) return false;
             }
             settings = Settings{};
             loadAll();
@@ -873,7 +875,7 @@ struct App {
                 (seat ? settings.aiEx : settings.aiEx1) != int(ex) || (seat ? settings.aiStyle : settings.aiStyle1) != int(quiet)) return false;
             enter(seat ? MENU_VS_AI : MENU_WATCH);
             auto* bot = dynamic_cast<const ai::X3Agent*>(versus.agent[seat].get());
-            if (!bot || bot->fastestWays != ex || bot->exFlip != (level == 38 && ex)) return false;
+            if (!bot || bot->fastestWays != fastest || bot->exFlip != flip) return false;
             report << (rematch ? "local rematch" : "settings") << " seat " << seat + 1 << " Lv" << level << (quiet ? " quiet" : ex ? "Ex" : "") << " saved, reloaded, active\n";
         }
         return bool(report.flush());
@@ -891,7 +893,7 @@ struct App {
             if (fallback) continue;
 #endif
             m.row = RealGameMode::ROW_LEVEL;
-            for (int level = 36; level <= 38; ++level) {
+            for (int level = 36; level <= ai::LAST_LEVEL; ++level) {
                 m.level = level, m.ex = false;
                 for (int ex = 0; ex <= 1; ++ex) {
                     if (ex && level == 36) { m.change(1); if (!m.style) return false; }
@@ -902,8 +904,8 @@ struct App {
                     m.beginDriver(std::move(v.agent[m.seat]));
                     const auto* bot = dynamic_cast<const ai::X3Agent*>(m.driver.agent.get());
                     if (!bot || m.driver.me != m.seat || bot->tapHold != 2 || !bot->spareFrame ||
-                        bot->fastestWays != bool(ex) || m.driver.rules.cancel != bool(ex) ||
-                        bot->exFlip != (level == 38 && ex)) return false;
+                        bot->fastestWays != (ex || (level == 39 && ai::LV39_FASTEST_WAYS)) || m.driver.rules.cancel != bool(ex) ||
+                        bot->exFlip != ((level == 38 && ex) || (level == 39 && (ex || ai::LV39_EX_FLIP)))) return false;
                     out << "seat " << m.seat << " fallback " << fallback << " level " << level << " ex " << ex
                         << " agent " << v.seatLog[m.seat].name << " hold " << bot->tapHold << " spare " << bot->spareFrame
                         << " fastest " << bot->fastestWays << " E2 " << bot->exFlip << '\n';
@@ -2359,13 +2361,13 @@ struct App {
             bool good = realGame.style == style && realGame.level == level && realGame.row == RealGameMode::ROW_LEVEL;
             const auto frame = [&](unsigned held) { selfNav = held, updateRealGame(), selfNavWas = selfNav; };
             const unsigned right = 1u << NAV_RIGHT, left = 1u << NAV_LEFT, below = 1u << NAV_DOWN, above = 1u << NAV_UP;
-            bool quiet = false, seenEx[3]{};
+            bool quiet = false, seenEx[ai::LAST_LEVEL - LEVEL_EX_FROM + 1]{};
             for (int k = 0; k < levelPicks(true) + 1; ++k) {
                 frame(right), frame(0);
                 quiet |= realGame.style && realGame.shownLevel() == 36;
                 if (realGame.cancels()) seenEx[realGame.level - 36] = true;
             }
-            good = good && quiet && seenEx[0] && seenEx[1] && seenEx[2] && realGame.style == style && realGame.level == level;
+            good = good && quiet && std::all_of(std::begin(seenEx), std::end(seenEx), [](bool seen) { return seen; }) && realGame.style == style && realGame.level == level;
             frame(left), frame(0), frame(right), frame(0), frame(left | right), frame(0);
             good = good && realGame.level == level && screen == Screen::RealGame && realGame.seat == 1;
             frame(below), frame(0);
@@ -2471,6 +2473,10 @@ struct App {
                 good = good && settings.aiLevel == 37 && settings.aiEx == 0;
                 at(2, true), mouseDown = false, updateVersus();
                 good = good && settings.aiLevel == 37 && settings.aiEx == 1;
+                at(2, true), mouseDown = false, updateVersus();
+                good = good && settings.aiLevel == 38 && settings.aiEx == 0;
+                at(2, true), mouseDown = false, updateVersus();
+                good = good && settings.aiLevel == 38 && settings.aiEx == 1;
                 at(2, true), mouseDown = false, updateVersus();
                 good = good && settings.aiLevel == ai::LAST_LEVEL && settings.aiEx == 0;
                 at(2, true), mouseDown = false, updateVersus();
@@ -3082,7 +3088,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     RegisterClassW(&wc);
     RECT rc{0, 0, 1280, 720};
     AdjustWindowRect(&rc, WS_OVERLAPPEDWINDOW, FALSE);
-    a.window = CreateWindowExW(WS_EX_ACCEPTFILES, wc.lpszClassName, L"Juraic Field 0.9.9.1", WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT,
+    a.window = CreateWindowExW(WS_EX_ACCEPTFILES, wc.lpszClassName, L"Juraic Field 0.9.9.2", WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT,
                                rc.right - rc.left, rc.bottom - rc.top, nullptr, nullptr, instance, nullptr);
     if (!a.window || !a.createTarget()) return 1;
     a.audio.init();

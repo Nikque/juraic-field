@@ -1114,7 +1114,7 @@ private:
 // waited for in the air, and with `cancel` the ways over soonest.
 inline void preparePrimaryAgent14(juraic::ai::Agent* agent, bool cancel) {
     if (auto* placing = dynamic_cast<juraic::ai::PlacementAgent*>(agent)) {
-        placing->tapHold = 1, placing->holdSecond = true, placing->holdLevel = true, placing->waitQuickLock = true, placing->askInAir = true, placing->fastestWays = cancel;
+        placing->tapHold = 1, placing->holdSecond = true, placing->holdLevel = true, placing->waitQuickLock = true, placing->askInAir = true, placing->fastestWays = cancel || placing->ordinaryFastest;
         // The search for the way over soonest is made ahead, on a thread of its own, once the placement of the pair
         // to come is chosen (PlacementAgent::fastestAhead). One made in the frame the buttons are for - the pair
         // put right in the air, a placement chosen as the pair appears - is kept short: a search of 4000 states

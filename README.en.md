@@ -2,7 +2,7 @@
 
 [日本語 README](README.md)
 
-[Changes from v0.9.7 to v0.9.9.1 (Japanese)](docs/changes-since-0.9.7.md)
+[Changes from v0.9.7 to v0.9.9.2 (Japanese)](docs/changes-since-0.9.7.md)
 
 Juraic Field is a falling-block puzzle program for versus and solo play. It has solo chain building ("toko"), two players on one PC, matches against the versus AI "Juraic", AI-versus-AI matches to watch, network matches between two people, saving and playing back replays, and a generator of chain boards. It runs on Windows 10 / 11 (64-bit), Linux (x86-64), macOS (Apple silicon) and Android (arm64). The screens are in Japanese.
 
@@ -153,7 +153,7 @@ During a match, the number won is shown between the two fields: up to five as a 
 - There are two kinds, with different play styles:
   - **Juraic 催促（小）**: once its field fills up, it attacks with small chains while keeping its main chain (the default).
   - **Juraic 催促（極小）**: it hardly attacks on its own, and grows its main chain before firing it.
-- Juraic 催促（小） has 38 levels and defaults to Lv 38 on a new installation. Lv 37 reads the opponent's possible replies before making a midgame poke. Juraic 催促（極小） is fixed at Lv 36.
+- Juraic 催促（小） has 39 levels and defaults to Lv 39 on a new installation. Lv 37 reads the opponent's possible replies before making a midgame poke. Juraic 催促（極小） is fixed at Lv 36.
   - Lv 1 to 9: for complete beginners
   - Lv 10 to 20: for beginners
   - Lv 21 to 25: beginner to intermediate
@@ -161,7 +161,7 @@ During a match, the number won is shown between the two fields: up to five as a 
   - Lv 31 to 35: advanced to expert
   - Levels 36 through 38 are for experts
 - The lower the level, the slower it places pairs, the later it sees the opponent's field, and the less it reads ahead.
-- Settings and the arrows after a local match use the same level list. After Lv35 the choices are Lv36催促小, Lv36催促極小, Lv36Ex, Lv37, Lv37Ex, Lv38 and Lv38Ex. Choosing Ex enables cancels for the next match.
+- Settings and the arrows after a local match use the same level list. After Lv35 the choices are Lv36催促小, Lv36催促極小, Lv36Ex, Lv37, Lv37Ex, Lv38, Lv38Ex, Lv39 and Lv39Ex before the list wraps to Lv1. Choosing Ex enables cancels for the next match.
 - In matches against the AI and in AI-versus-AI matches, you can change the AI level using a single selector on the screen shown after the match. The change applies from the next match. Holding the button down on a level keeps changing it.
 - It uses up to 24 CPU threads: two fewer than the logical cores of the PC, or one fewer on PCs with fewer than eight logical cores.
 - Each decision is kept within 180 ms; on a slow PC the search is made narrower. After a round in which the AI was short of time, the top of the screen shows 処理落ち: AI が弱くなった可能性 ("slowdown: the AI may have played weaker").

@@ -46,8 +46,7 @@ constexpr int reversePlacement(int id) {
     return (id + PLACEMENTS / 2) % PLACEMENTS;
 }
 
-class InputPlanner {
-public:
+struct InputSettings {
     int maxStates = 1024;
     int tapHold = 1; // frames a tap is pressed, and let go before the next (1: the fastest)
     // With tapHold above 1: the frames each kind of tap held as the way begins (turns, moves) has been held so far; it
@@ -66,25 +65,29 @@ public:
     // the pair is shown elsewhere than a way has it by which a way from where it is then begins.
     uint8_t unsure13 = 0, unsure14 = 0;
     int seenAfter = 0;
-    int64_t sureWays = 0, steadyWays = 0, probingWays = 0, seenWays = 0, blindWays = 0; // planSure's ways of each kind (for tools)
     // With tapHold above 1: planSure gives no way in which a frame a tap begins in, taking the buttons of the frame before
     // instead (a frame its sender is not called in), leaves the pair no way to the target (lostBySkip), when the way that
     // holds the down button only once the pair is turned and moved where it goes (downWhenPlaced) is not lost so.
     bool spareFrame = false;
-    int64_t spareWays = 0; // ways planSure took so (for tools)
     // planSure gives the way whose landing animation is over soonest among the buttons of every frame (ai/fastest.h:
     // turns that push the pair aside as it falls, a pair moved on the ground, a pair turned over in a groove) when that
     // is sooner than with the way above. With taps of one frame and every cell of the field sure only. false: the way
     // above as it is.
     bool fastest = false;
     int fastestStates = 50000;                  // (FastestSearch::maxStates of a search made in planSure itself)
-    int64_t fasterWays = 0, framesSaved = 0;    // ways the search made shorter, and by how many frames in all (for tools)
     // prepareFastest: the search for the way over soonest of a pair that is still to come, on a thread of its own, so
     // that planSure has it when the pair appears (a search can take longer than the frame its buttons are for).
     int fastestAhead = 0;                       // (FastestSearch::maxStates of a search made ahead; 0: none is made)
     // planSure waits for a search made ahead for its pair that is still under way (for tests and tools that play frames
     // faster than the clock: the same ways whatever the threads do). false: it searches itself within fastestStates.
     bool aheadWaits = false;
+};
+
+class InputPlanner : public InputSettings {
+public:
+    int64_t sureWays = 0, steadyWays = 0, probingWays = 0, seenWays = 0, blindWays = 0; // planSure's ways of each kind (for tools)
+    int64_t spareWays = 0; // ways planSure took so (for tools)
+    int64_t fasterWays = 0, framesSaved = 0;    // ways the search made shorter, and by how many frames in all (for tools)
     int64_t aheadUsed = 0, aheadMissed = 0;     // ways planSure took from a search made before / searched itself (for tools)
 
     // The search planSure would make for these, begun now on a thread of its own (nothing with `fastest` off). Asked

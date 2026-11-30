@@ -61,7 +61,7 @@ struct Settings {
     // opponent of a person, and one of two AIs that are watched; aiStyle1: the 1P side when two AIs are watched.
     int aiStyle = 0, aiStyle1 = 0;
     // The stored normal level for each seat. Quiet AI is always Lv36.
-    int aiLevel = juraic::ai::LAST_LEVEL, aiLevel1 = juraic::ai::LAST_LEVEL;
+    int aiLevel = juraic::ai::DEFAULT_LEVEL, aiLevel1 = juraic::ai::DEFAULT_LEVEL;
     // With Rules::cancel the levels from LEVEL_EX_FROM up come twice (play/level_ex.h): 1 = the seat plays the "Ex" of
     // its level - the way to a placement that is over soonest among the buttons of every frame (ai/agent.h,
     // PlacementAgent::fastestWays: a pair moved on the ground before it locks, turns that push the pair aside) -,

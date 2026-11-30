@@ -19,10 +19,17 @@ inline Params quietPoke(Params p) {
 
 inline bool explicitLv38Ex(const std::string& name) { return name == "lv38ex" || name == "lv38Ex"; }
 
-// The level a name asks for: "lv1" to "lv38" (ai/level.h), and "lv1q" to "lv36q" for the same levels of the AI that
+inline bool explicitLv39Ex(const std::string& name) { return name == "lv39ex" || name == "lv39Ex"; }
+inline bool namedEx(const std::string& name) { return explicitLv38Ex(name) || explicitLv39Ex(name); }
+
+constexpr bool LV39_EX_FLIP = true;
+constexpr bool LV39_FASTEST_WAYS = false;
+
+// The level a name asks for: "lv1" to "lv39" (ai/level.h), and "lv1q" to "lv36q" for the same levels of the AI that
 // hardly pokes. 0: the name is no level.
 inline int levelOf(const std::string& name) {
-    if (explicitLv38Ex(name)) return DEVELOPMENT_LEVEL;
+    if (explicitLv38Ex(name)) return 38;
+    if (explicitLv39Ex(name)) return 39;
     const bool quiet = !name.empty() && name.back() == 'q';
     const size_t digits = name.size() - int(quiet);
     if (digits < 3 || digits > 4 || name[0] != 'l' || name[1] != 'v' || name[2] == '0') return 0;
@@ -31,7 +38,7 @@ inline int levelOf(const std::string& name) {
         if (name[i] < '0' || name[i] > '9') return 0;
         level = level * 10 + (name[i] - '0');
     }
-    return level >= 1 && level <= (quiet ? LEVELS : DEVELOPMENT_LEVEL) ? level : 0;
+    return level >= 1 && level <= (quiet ? LEVELS : LAST_LEVEL) ? level : 0;
 }
 // Is that name the AI that hardly pokes, at its top (x3q) or at a level (lv1q to lv36q)?
 inline bool quietOf(const std::string& name) { return name == "x3q" || (levelOf(name) && name.back() == 'q'); }
@@ -44,20 +51,25 @@ inline Params namedDefaults(const std::string& name) {
     Params p;
     const int level = levelOf(name);
     p.x3PokeNet = defaultPokeNet(level);
-    if (level == 38) {
+    if (level == 38 || level == 39) {
         p.lv38FastSoft = p.lv38FastBusy = p.lv38TakeSmall = p.lv38TwoWaveReselect = 1;
         p.lv38FastStates = 4000;
-        if (explicitLv38Ex(name)) {
+        if (explicitLv38Ex(name) || level == 39) {
             p.lv38TailMin = 560;
             p.lv38CutAhead = 2;
             p.lv38CutNear = 200;
-            p.lv38ExFlip = 1;
+            p.lv38ExFlip = name != "lv39" || LV39_EX_FLIP;
+        }
+        if (level == 39) {
+            p.lv38ShortClear = 1;
+            p.holdLevelOff = 1;
+            p.evTearFrame = 16;
         }
     }
     return p;
 }
 inline Params applyNamedDefaults(const std::string& name, Params params) {
-    if (levelOf(name) != DEVELOPMENT_LEVEL) return params;
+    if (levelOf(name) < 38) return params;
     const Params raw;
     const Params named = namedDefaults(name);
     for (const auto& entry : PARAM_ITEMS)
@@ -80,10 +92,11 @@ inline std::unique_ptr<Agent> makeConfiguredAgent(const std::string& name, const
     if (name == "x3" || name == "x3q" || levelOf(name)) {
         const Params configured = configuredParams(name, params);
         auto agent = std::make_unique<X3Agent>(configured);
-        agent->namedLv38Ex = explicitLv38Ex(name);
-        agent->fastestWays = agent->namedLv38Ex;
+        agent->namedLv38Ex = explicitLv38Ex(name) || levelOf(name) == 39;
+        agent->ordinaryFastest = name == "lv39" && LV39_FASTEST_WAYS;
+        agent->fastestWays = namedEx(name) || agent->ordinaryFastest;
         agent->exFlip = agent->namedLv38Ex && configured.lv38ExFlip > 0;
-        agent->fastQuietInput = name == "lv38" && params.lv38FastInput;
+        agent->fastQuietInput = (name == "lv38" || name == "lv39") && !agent->fastestWays && params.lv38FastInput;
         if (agent->fastQuietInput) {
             agent->fastSoft = params.lv38FastSoft != 0;
             agent->fastStates = params.lv38FastStates;
@@ -98,6 +111,6 @@ inline std::unique_ptr<Agent> makeAgent(const std::string& name, const Params& p
     return makeConfiguredAgent(name, applyNamedDefaults(name, params));
 }
 inline std::unique_ptr<Agent> makeAgent(const std::string& name) { return makeConfiguredAgent(name, namedDefaults(name)); }
-inline const char* agentNames() { return "x3, x3q, lv1 to lv38, lv38ex, lv1q to lv36q, random"; }
+inline const char* agentNames() { return "x3, x3q, lv1 to lv39, lv38ex, lv39ex, lv1q to lv36q, random"; }
 
 } // namespace juraic::ai

@@ -118,6 +118,7 @@ struct Params {
     int lv38FastBusy = 0;
     int lv38ExFlip = 0;          // Try both input routes for a quiet same-colour pair.
     int lv38ExSetupSaved = 0;    // Minimum saved frames for a nearby quiet setup; 0 uses the usual threshold.
+    int lv38ShortClear = 0;
     int lv38TakeSmall = 0;
     int lv38FireOrLose = 0; // Minimum number of coloured pieces before checking a fleeting main-chain fire.
     int lv38Plan11 = 0; // Apply lv38ResponseKeep to the existing short-offset replacement.
@@ -260,6 +261,7 @@ struct Params {
     // with 1; against the fixed Ama, 240 rounds each, 174 and 166 wins with 0, 181 and 169 with 1. The frames a pair is
     // in the hands differ by a tenth of a frame, and second choices no buttons led to are as rare with either
     // (0 to 1.3 % of them). Sideways first should make fewer mistakes, so the default is 0.
+    int holdLevelOff = 0;
     int thinkHold = 0;
     // Another stream of X3's own random numbers (ties, the little chance in its choices, the first
     // pairs of a round): the same AI in every respect, playing other rounds on the same seeds. For
@@ -588,6 +590,7 @@ inline constexpr ParamItem PARAM_ITEMS[] = {
     {"thinkAgainFrames", &Params::thinkAgainFrames},
     {"thinkAgainWidth", &Params::thinkAgainWidth},
     {"thinkLate", &Params::thinkLate},
+    {"holdLevelOff", &Params::holdLevelOff},
     {"thinkHold", &Params::thinkHold},
     {"x3Salt", &Params::x3Salt},
     {"handWait", &Params::handWait},
@@ -741,6 +744,7 @@ inline constexpr ParamItem PARAM_ITEMS[] = {
     {"lv38FastBusy", &Params::lv38FastBusy},
     {"lv38ExFlip", &Params::lv38ExFlip},
     {"lv38ExSetupSaved", &Params::lv38ExSetupSaved},
+    {"lv38ShortClear", &Params::lv38ShortClear},
     {"lv38TakeSmall", &Params::lv38TakeSmall},
     {"lv38FireOrLose", &Params::lv38FireOrLose},
     {"lv38Plan11", &Params::lv38Plan11},

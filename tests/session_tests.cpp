@@ -72,6 +72,18 @@ static void testSeatPokeNet() {
     }
 }
 
+static void testSeat39() {
+    for (int seat : {0, 1}) for (bool ex : {false, true}) {
+        Settings s;
+        s.rules.cancel = s.aiEx = s.aiEx1 = ex;
+        Versus versus;
+        versus.seat(seat, aiOfLevel(39, 0), s, false);
+        const auto* bot = dynamic_cast<const juraic::ai::X3Agent*>(versus.agent[seat].get());
+        check(versus.seatLog[seat].name == (ex ? "lv39ex" : "lv39") && bot && bot->holdLevelOff &&
+              bot->fastestWays == (ex || juraic::ai::LV39_FASTEST_WAYS), "Lv39 local and replay seating");
+    }
+}
+
 static void testSettingsFile() {
     Settings settings;
     SettingsTable table(settings);
@@ -131,6 +143,7 @@ int main() {
     try {
         testSeatBudget();
         testSeatPokeNet();
+        testSeat39();
         testSettingsFile();
         testResultWritten();
         std::cout << "session tests passed\n";

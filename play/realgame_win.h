@@ -99,7 +99,7 @@ struct RealGameMode {
         ROW_BACK, ROWS };
     int row = ROW_LEVEL;
     int style = 0;                 // 0: Juraic 催促（小）, 1: Juraic 催促（極小） (as Settings::aiStyle)
-    int level = juraic::ai::LAST_LEVEL; // stored normal level
+    int level = juraic::ai::DEFAULT_LEVEL; // stored normal level
     // The seat is marked "Ex" (as Settings::aiEx, play/level_ex.h): from Lv 36 up, with the real game read by its memory
     // first and the row of the screen on the cancels, the AI takes the ways over soonest; the same level without the
     // mark takes the straight ways there. The row of the level steps through both.

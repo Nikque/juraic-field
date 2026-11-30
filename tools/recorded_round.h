@@ -166,6 +166,14 @@ bool runRecordedRound(const Options& opt, const RoundRequest& request) {
             !saveClosedText(request.directory / "cut_ranks.csv", ranks.str()) ||
             !saveClosedText(request.directory / "cut_answers.csv", answers.str())) return false;
 
+        std::ostringstream shortCounts;
+        shortCounts << "seat,adopted,locked\n";
+        for (int seat = 0; seat < 2; ++seat) {
+            const auto* placing = dynamic_cast<const ai::PlacementAgent*>(agents[seat]);
+            shortCounts << seat << ',' << (placing ? placing->shortClearAdopted : 0) << ',' << result.shortLocked[seat] << '\n';
+        }
+        if (!saveClosedText(request.directory / "short_clear.csv", shortCounts.str())) return false;
+
         std::ostringstream calls;
         calls << "seat,known_poke_calls\n";
         for (int seat = 0; seat < 2; ++seat) {

@@ -408,6 +408,15 @@ static bool testExReadsRival() {
     int own = -1, rival = -1;
     const bool ex = read(true, own, rival) && own == ai::Observation::FASTEST_OWN && rival == ai::Observation::FASTEST_BOUND;
     const bool straight = read(false, own, rival) && own == 0 && rival == 0;
+    for (const bool cancel : {false, true}) {
+        auto agent = ai::makeAgent(cancel ? "lv39ex" : "lv39");
+        auto* placing = dynamic_cast<ai::PlacementAgent*>(agent.get());
+        preparePrimaryAgent14(placing, cancel);
+        if (!placing || !placing->holdLevelOff || placing->tapHold != 1 || !placing->holdLevel ||
+            placing->holdKeepsWay != cancel || placing->searchWhileSecond != cancel ||
+            placing->fastestAgain != (cancel ? PRIMARY_FASTEST_AGAIN14 : 0) ||
+            placing->fastestWays != (cancel || ai::LV39_FASTEST_WAYS)) return false;
+    }
     return ex && straight;
 }
 

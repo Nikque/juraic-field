@@ -41,6 +41,7 @@ struct Plan {
     int points = 0;       // score gained on the way (the chain, and the drop bonus)
     int used = 0;         // coloured pieces that were cleared
     int fallen = 0;       // garbage that fell on the own field on the way, and what still waits above it when the next pair appears
+    int finalOffsetLoss = -1;
     int64_t lockFrame = 0; // the frame the last placement locks
     int64_t endFrame = 0;  // the frame after the one in which the next pair appears
     int64_t confirmFrame = 0; // the frame the landing or chain of the last placement is over in: what the chain sent is confirmed then (0: not known)
@@ -51,6 +52,7 @@ inline bool samePlacements(const Plan& a, const Plan& b) { return a.count == b.c
 
 struct PlanSet {
     int who = 0;
+    int arrivingAfterChain = -1;
     Pair pair[MAX_KNOWN]{};
     int pairCount = 0; // exhaustive plans
     int knownCount = 0; // beam search
@@ -212,6 +214,7 @@ private:
                  const Builder::Clock::time_point* deadline, ThirdPair::Seat* third = nullptr) {
         const Player& player = o.player[who];
         set.who = who;
+        set.arrivingAfterChain = -1;
         set.plans.clear();
         set.keeping.clear();
         set.tactical.clear();
@@ -272,6 +275,9 @@ private:
         baseColoured = colouredPieces(d.player[who].field);
         retainOffset = p.readMidgame && p.checkKnownExchange && who == o.me && chainShown(o.opponent());
         if (!set.midAir && !toPairOf(d, who, limit)) return true;
+        if (p.lv38ShortClear && who != o.me && !set.midAir && (chainRunning(o, who) ||
+            ((player.phase == Phase::Land || player.phase == Phase::Split) && d.player[who].chain.chains > 0)))
+            set.arrivingAfterChain = d.player[o.me].incoming.total();
         if (third) {
             third->order.reserve(PLACEMENTS * PLACEMENTS);
             third->next.reserve(PLACEMENTS * PLACEMENTS);
@@ -394,6 +400,7 @@ private:
                     finalLoss = self.fallen + self.incoming.total();
                 }
             }
+            plan.finalOffsetLoss = finalLoss;
             if (third) {
                 // Replace each extendable two-placement leaf by its children
                 // at the same point in the original depth-first traversal.

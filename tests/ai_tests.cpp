@@ -1701,7 +1701,44 @@ static void testKnownSearchPairs() {
     }
 }
 
+static void testShortClearRead() {
+    ai::ShortClearRead read;
+    for (int incoming : {0, 1, 29, 30}) {
+        read.arriving = incoming;
+        check(read.open() == (incoming == 1 || incoming == 29), "short offset attack size");
+    }
+    read.legal = 7;
+    ai::Plan fire;
+    fire.chains = 4;
+    fire.fireDepth = 1;
+    read.consider(fire, 0, 9, 50);
+    fire.id[0] = 1;
+    read.consider(fire, 0, 8, 500);
+    fire.id[0] = 2;
+    read.consider(fire, 0, 8, 501);
+    const auto any = [](int) { return true; };
+    check(read.reachable(any) == 0 && read.reachable([](int id) { return id != 0; }) == 2,
+          "short offset ranks reachable roots by surplus then score");
+    read.scored(fire, 1, 12, 99);
+    check(!read.hasCandidate(), "ordinary answer scores replace the plan scores even when no full offset remains");
+    fire.chains = 5;
+    read.scored(fire, 0, 12, 99);
+    fire.chains = 1;
+    fire.fireDepth = 2;
+    read.scored(fire, 0, 12, 99);
+    fire.fireDepth = 1;
+    fire.id[0] = 3;
+    read.scored(fire, 0, 12, 99);
+    check(read.reachable(any) == -1, "short offset needs a legal immediate fire of at most four waves");
+    fire.id[0] = 1;
+    read.scored(fire, 0, 7, 10);
+    fire.id[0] = 0;
+    read.scored(fire, 0, 7, 10);
+    check(read.reachable(any) == 1, "equal short offsets retain their search order");
+}
+
 static void testLevelTable() {
+    testShortClearRead();
     const auto standard = ai::namedDefaults("x3");
     check(ai::levelOf("lv37") == 37 && !ai::makeAgent("lv37q") &&
           ai::agentParams("lv37", standard).knownPairs == ai::MAX_KNOWN &&
@@ -1711,7 +1748,7 @@ static void testLevelTable() {
           "the names of the levels are not read");
     check(ai::levelOf("lv38") == 38 && ai::makeAgent("lv38") && ai::agentParams("lv38", standard).lv38Midgame == 1 &&
           !ai::agentParams("lv37", standard).lv38Midgame && !ai::agentParams("lv36", standard).lv38Midgame &&
-          !standard.lv38Midgame && ai::LAST_LEVEL == 38, "Lv 38 の明示指定と画面の上限");
+          !standard.lv38Midgame && ai::LAST_LEVEL == 39, "Lv 38 の明示指定と画面の上限");
     {
         ai::Params off = standard;
         off.lv38AnswerLegal = off.lv38WinRecheck = off.lv38FullOffsetNext = 0;
@@ -1720,6 +1757,34 @@ static void testLevelTable() {
               lv38.lv38FullOffsetNext == 1 && lv38ex.lv38FullOffsetNext == 1 && given.lv38FullOffsetNext == 0 &&
               given.lv38AnswerLegal == 0 && given.lv38WinRecheck == 0 && !ai::agentParams("lv37", standard).lv38Midgame,
               "Lv 38 (lv38, lv38ex) checks every win it picks again and keeps the tactical answers to the placements the input reaches; a given 0 turns them off");
+    }
+    for (const char* name : {"lv39", "lv39ex", "lv39Ex"}) {
+        const bool ex = std::string(name) != "lv39";
+        const auto params = ai::agentParams(name, standard);
+        check(ai::levelOf(name) == 39 && ai::namedEx(name) == ex && params.lv38Midgame &&
+              params.lv38ShortClear == 1 && params.holdLevelOff == 1 && params.evTearFrame == 16 &&
+              params.lv38TailMin == 560 && params.lv38CutAhead == 2 && params.lv38CutNear == 200,
+              "Lv39 named defaults");
+        auto expected = ai::agentParams("lv38ex", standard);
+        expected.lv38ShortClear = expected.holdLevelOff = 1;
+        expected.evTearFrame = 16;
+        expected.lv38ExFlip = ex || ai::LV39_EX_FLIP;
+        for (const auto& item : ai::PARAM_ITEMS)
+            check(params.*item.member == expected.*item.member, "Lv39 inherited parameters");
+        const auto made = ai::makeAgent(name);
+        const auto* bot = dynamic_cast<const ai::X3Agent*>(made.get());
+        const bool fastest = ex || ai::LV39_FASTEST_WAYS;
+        check(bot && bot->namedLv38Ex && bot->holdLevelOff && bot->exFlip == bool(expected.lv38ExFlip) &&
+              bot->fastestWays == fastest && bot->fastQuietInput == !fastest && bot->fastSoft == !fastest &&
+              bot->fastBusy == !fastest && bot->fastStates == (fastest ? 0 : 4000), "Lv39 input settings");
+        auto off = ai::namedDefaults(name);
+        off.lv38ShortClear = off.holdLevelOff = 0;
+        auto configured = ai::configuredParams(name, off);
+        check(!configured.lv38ShortClear && !configured.holdLevelOff, "Lv39 explicit overrides");
+    }
+    for (const char* name : {"x3", "lv36", "lv36q", "lv37", "lv38", "lv38ex"}) {
+        const auto p = ai::agentParams(name, standard);
+        check(!p.lv38ShortClear && !p.holdLevelOff && p.evTearFrame == 7, "legacy speed and offset defaults");
     }
     const auto development = ai::agentParams("lv38", standard);
     check(standard.lv38Plan5 == -1 && development.lv38Plan5 == 1 && development.lv38FastInput &&
@@ -1745,7 +1810,7 @@ static void testLevelTable() {
     auto inherited = ai::agentParams("lv38", standard);
     for (const char* name : {"lv36", "lv37", "x3", "x3q", "lv36q"})
         check(!ai::agentParams(name, inherited).lv38Midgame, "Lv 38 から切り替えた後に中盤判断を引き継いでいます");
-    for (const char* name : {"lv", "lv0", "lv01", "lv39", "lv100", "lv1a", "x3", "x3q", "random", "", "LV1", "q", "lvq", "lv0q", "lv37q", "lv38q", "lv100q", "lv1qq"})
+    for (const char* name : {"lv", "lv0", "lv01", "lv40", "lv40ex", "lv39q", "lv100", "lv1a", "x3", "x3q", "random", "", "LV1", "q", "lvq", "lv0q", "lv37q", "lv38q", "lv100q", "lv1qq"})
         check(!ai::levelOf(name), std::string("a level is read from the name ") + name);
     check(!ai::quietOf("x3") && ai::quietOf("x3q") && !ai::quietOf("lv12") && ai::quietOf("lv12q") && ai::quietOf("lv36q") && !ai::quietOf("random") && !ai::quietOf("q"), "which names are the AI that hardly pokes");
     const auto text = [](const ai::Params& p) {
@@ -1757,7 +1822,7 @@ static void testLevelTable() {
           "the top level is not X3 as it is");
     // (the two switches of the top level, which the levels below it play without: level.h)
     check(standard.x3Enough == 110 && standard.x3Guard == 10 && standard.x3GuardNear == 20 && standard.x3GuardMost == 50, "the top level does not play with x3Enough 110 and the guard 10, 20, 50");
-    check(text(ai::levelParams(standard, 0)) == text(standard) && text(ai::levelParams(standard, 39)) == text(standard), "a number that is no level changes the settings");
+    check(text(ai::levelParams(standard, 0)) == text(standard) && text(ai::levelParams(standard, 40)) == text(standard), "a number that is no level changes the settings");
     check(text(ai::agentParams("x3q", standard)) == text(ai::quietPoke(standard)) && text(ai::agentParams("lv36q", standard)) == text(ai::quietPoke(standard)),
           "agentParams does not give x3q the settings of quietPoke");
     // (either AI at every level: the level of the AI that hardly pokes is its eight settings and the fourteen of the level)
@@ -1821,7 +1886,7 @@ static void testLevelTable() {
         frames += buttons[0].size();
     }
     check(std::string(ai::agentNames()).find("lv1") != std::string::npos, "the levels are not among the names of the agents");
-    std::cout << "the levels: 36 names, six groups, the table as measured, twelve settings a level and no other, and lv12 and lv30 press the buttons of X3 given their settings over "
+    std::cout << "the levels: 39 numbered levels, six groups, the table as measured, twelve settings a level and no other, and lv12 and lv30 press the buttons of X3 given their settings over "
               << frames << " frames\n";
 }
 
@@ -5964,10 +6029,10 @@ static void testKnownPokeReserve() {
         return ai::known_poke::prefer(o, legal, 70, 1, params, own, enemy, poke, room, false, 0, [] { return false; });
     };
     check(select(3) == 7, "Lv37 holds a visible 14-chain when every known exchange is at least as good");
-    for (const char* name : {"lv36", "lv36q", "lv37", "lv38", "lv38ex"}) {
+    for (const char* name : {"lv36", "lv36q", "lv37", "lv38", "lv38ex", "lv39", "lv39ex"}) {
         const bool upper = ai::levelOf(name) >= 37;
         for (bool cancel : {false, true}) {
-            if (ai::explicitLv38Ex(name) && !cancel) continue;
+            if (ai::namedEx(name) && !cancel) continue;
             o.rules.cancel = cancel;
             const auto named = ai::agentParams(name, {});
             const auto choose = [&](const ai::Params& p) {

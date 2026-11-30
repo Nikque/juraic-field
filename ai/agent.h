@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <future>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -53,9 +54,14 @@ public:
     uint64_t diagnosticRound=0, diagnosticSerial=0, diagnosticMain=0, diagnosticSecond=0, diagnosticSelected=0;
     uint64_t diagnosticTargetDecision=0;
     int diagnosticTargetPair=-1,diagnosticMainPair=-1,diagnosticSecondPair=-1;
+    struct ShortClearOffer {
+        int id = -1, ordinaryKind = 0, noteIndex = -1;
+        std::optional<PairControl> aheadPose{};
+    };
     struct Choice {
         int id = -1;
         bool setup = false;
+        ShortClearOffer shortClear{};
     };
     // The settings of the ways a choice reads its own seat by, as they stand when the choice begins (taken on the thread
     // of frame(): a choice on a thread of its own reads these, not the members, which frame() may set meanwhile).
@@ -83,7 +89,7 @@ public:
         const auto begin=inputdiag::clock();const int result=choose(o,pair,legal);
         inputdiag::trace.emit(inputdiag::CHOSEN,{int64_t(diagnosticAgent),int64_t(diagnosticRound),int64_t(decision),o.frame,
             o.self().nextPair+1,reason,result,(inputdiag::clock()-begin)/10});
-        return {result, equivalentSetupRoute && setupChoice()};
+        return {result, equivalentSetupRoute && setupChoice(), shortClearOffer()};
     }
     void diagnosticTarget(const Observation& o,int reason,uint64_t decision,int previous){
         const int observedPair=o.self().nextPair+(o.self().phase==Phase::Next?1:0);
@@ -92,6 +98,11 @@ public:
         diagnosticTargetDecision=decision;
         inputdiag::trace.emit(inputdiag::TARGET,{int64_t(diagnosticAgent),int64_t(diagnosticRound),int64_t(decision),o.frame,
             diagnosticTargetPair,target,reason,previous,observedPair});
+    }
+    int64_t shortClearAdopted = 0;
+    bool shortClearLocked(const Player& p) const {
+        return shortDecision && diagnosticTargetDecision == shortDecision && diagnosticTargetPair == p.moves &&
+               target == shortTarget && p.pair.locked && placementId(p.pair.placement()) == shortTarget;
     }
     int choicePairLimit = 3; // immutable for the configured agent
     int ahead = 1;
@@ -175,6 +186,7 @@ public:
     bool spareFrame = false;
     // The way to the placement chosen is the one of the fewest frames among the buttons of every frame, when that is
     // shorter than the straight way (InputPlanner::fastest). false: the straight way (the default).
+    bool ordinaryFastest = false;
     bool fastestWays = false;
     bool exFlip = false;
     bool fastQuietInput = false; // Explicit Lv38, ordinary controls only.
@@ -196,6 +208,7 @@ public:
     // none - no button is pressed in that frame, when that keeps them all (on the real game a pair gone down beside a
     // column on its way to the first choice went up again by turns for a second choice behind it, or could not).
     bool holdLevel = false;
+    bool holdLevelOff = false;
     // holdSecond, keepsWays: when a pair may go down while the second choice is awaited. 0: whenever every placement
     // keeps a way (the pair may then have to go back up - over a column, by a kick or a quick turn - when the choice
     // comes). 1: not where a way would then be two frames longer, or a frame longer and go back up. 2: not where a way
@@ -235,7 +248,7 @@ public:
     void steer(const Observation& o) {
         tune();
         if (o.self().phase != Phase::Control || late || target < 0) return;
-        step = 0, againAt = -1;
+        step = 0, againAt = -1, verifiedShortRoute = false;
         reach(o, o.self().pair, target, ~0u);
     }
     // The pair in play taken up again where it is, after it had been taken as put (play/realgame_drive.h: the game stopped
@@ -279,7 +292,8 @@ public:
         path.buttons.clear();
         step = 0, last = 0, target = -1, idle = 0, appearedPair = -1, againAt = -1;
         heldRun[0] = heldRun[1] = 0;
-        revising = targetSetup = false;
+        revising = targetSetup = verifiedShortRoute = false;
+        shortDecision = 0;
     }
 
     uint8_t frame(const Observation& o) override {
@@ -353,6 +367,7 @@ public:
                     PairControl pair = appearingPair(p, o.rules, o.timing);
                     pair.held = 0; // (as the frame before a pair appears leaves it: no button of the way before)
                     planner.prepareFastest(p.field, pair, placement(chosen.id), o.timing, o.rules.speedPercent);
+                    if (fastestWaits && chosen.shortClear.id >= 0) chosen.shortClear.aheadPose = pair;
                 }
             }
             if (p.wait == 1) {
@@ -386,25 +401,15 @@ public:
                 againAsIs = false;
             }
             if (second && (++secondFrames, secondHere(true))) {
-                // The second choice has come while the pair is in the air: there, if a path still leads there.
-                int nextTarget = secondChoice.id;
-                const bool same = nextTarget == target ||
-                    (targetSetup && secondChoice.setup && nextTarget >= 0 && reversePlacement(nextTarget) == target &&
-                     planner.canReverse(currentColors(o)));
-                if (same) targetSetup = secondChoice.setup;
-                else if (nextTarget >= 0) {
-                    InputPath other;
-                    if (planTarget(o, p.pair, nextTarget, other, secondChoice.setup)) {
-                        const int previous=target;path = other, step = 0, target = nextTarget, ++againSwitched;
-                        targetSetup = secondChoice.setup;
-                        diagnosticSelected=diagnosticSecond;diagnosticTarget(o,2,diagnosticSecond,previous);
-                    }
-                    else ++againNoPath;
+                if (takeShortClear(o, p.pair, secondChoice, diagnosticSecond, 2)) {
+                    chosen = secondChoice;
+                    endSecond(secondFrames);
+                } else {
+                    receiveOrdinarySecond(o);
                 }
-                endSecond(secondFrames);
-                if ((same || nextTarget == target) && step == 0) searchAgain(o);
             }
             if (step >= path.frames() && target >= 0) {
+                verifiedShortRoute = false;
                 // The path is over and the pair is still in the air (not seen): from where it is now.
                 step = 0;
                 const int previous = target;
@@ -446,7 +451,7 @@ public:
             }
             idle = 0;
         }
-        if (second && holdSecond && target >= 0 && (p.phase == Phase::Control || (p.phase == Phase::Next && p.wait == 1 && step == 0))) {
+        if (!verifiedShortRoute && second && holdSecond && target >= 0 && (p.phase == Phase::Control || (p.phase == Phase::Next && p.wait == 1 && step == 0))) {
             // A second choice is on its way: straight down, if nothing is lost by it (holdSecond). (holdKeepsWay: the way
             // itself goes straight down in this frame - it is followed.)
             const bool onWay = holdKeepsWay && step < path.frames() && path.buttons[size_t(step)] == BTN_DOWN;
@@ -454,7 +459,7 @@ public:
                 path.buttons.clear(), step = 0; // (the way is planned again from where the pair is then)
                 return ++againHeld, last = BTN_DOWN;
             }
-            if (holdLevel && p.phase == Phase::Control && step < path.frames()) {
+            if (holdLevel && !holdLevelOff && p.phase == Phase::Control && step < path.frames()) {
                 const PairControl next = stepped(o, p.pair, path.buttons[size_t(step)]);
                 if (!next.locked && !keepsWays(o, p.pair, next, -1)) {
                     const PairControl rest = stepped(o, p.pair, 0);
@@ -474,6 +479,8 @@ protected:
     // The placement (0..21) for `pair`, the pair that appears next (with `ahead` 1: in the next frame).
     // `legal` = legalPlacements of the own field, not zero.
     virtual int choose(const Observation& o, Pair pair, unsigned legal) = 0;
+    virtual ShortClearOffer shortClearOffer() const { return {}; }
+    virtual void adoptShortClear(const ShortClearOffer&) {}
     virtual bool setupChoice() const { return false; }
     virtual void noteEquivalentSetup(const Observation&, Pair, int, int) {}
 
@@ -590,7 +597,7 @@ private:
         return pair;
     }
     // The way of the pair in play is to be planned again (from where it is then).
-    void dropWay() { path.buttons.clear(), step = 0; }
+    void dropWay() { path.buttons.clear(), step = 0, verifiedShortRoute = false; }
     // The pair of the player `p` begins to wait for its choice (lateLog).
     void logLate(const Player& p) { lateLog.push_back(int(p.moves)), lateLog.push_back(0); }
     // `o` with the pair in the air taken for the pair that is about to appear: a choice made for it now.
@@ -738,6 +745,69 @@ private:
             if (secondAt < 0) second = false; // (in the round played again it did not come while the pair was in the air)
         }
     }
+    void receiveOrdinarySecond(const Observation& o) {
+        // The second choice has come while the pair is in the air: there, if a path still leads there.
+        int nextTarget = secondChoice.id;
+        const bool same = nextTarget == target ||
+            (targetSetup && secondChoice.setup && nextTarget >= 0 && reversePlacement(nextTarget) == target &&
+             planner.canReverse(currentColors(o)));
+        if (same) {
+            targetSetup = secondChoice.setup;
+            shortDecision = 0;
+        } else if (nextTarget >= 0) {
+            InputPath other;
+            if (planTarget(o, o.self().pair, nextTarget, other, secondChoice.setup)) {
+                verifiedShortRoute = false;
+                const int previous=target;path = other, step = 0, target = nextTarget, ++againSwitched;
+                targetSetup = secondChoice.setup;
+                diagnosticSelected=diagnosticSecond;diagnosticTarget(o,2,diagnosticSecond,previous);
+            }
+            else ++againNoPath;
+        }
+        endSecond(secondFrames);
+        if (!verifiedShortRoute && (same || nextTarget == target) && step == 0) searchAgain(o);
+    }
+
+    static bool locksAt(const Observation& o, PairControl pose, const InputPath& route, int first, int id) {
+        for (int i = first; i < route.frames(); ++i) {
+            if (pose.locked) return false;
+            pose = stepped(o, pose, route.buttons[size_t(i)]);
+        }
+        return pose.locked && placementId(pose.placement()) == id;
+    }
+
+    bool takeShortClear(const Observation& o, const PairControl& pose, Choice& choice, uint64_t decision, int reason) {
+        const auto& offer = choice.shortClear;
+        const int id = offer.id;
+        if (id < 0 || id >= PLACEMENTS || (reason != 2 && !(legalPlacements(o.self().field) >> id & 1u))) return false;
+        InputPlanner trial;
+        static_cast<InputSettings&>(trial) = planner;
+        if (offer.aheadPose && *offer.aheadPose == pose)
+            trial.prepareFastest(o.self().field, pose, placement(id), o.timing, o.rules.speedPercent);
+        InputPath route;
+        if (!trial.planSure(o.self().field, pose, placement(id), o.timing, o.rules.speedPercent, route) ||
+            !locksAt(o, pose, route, 0, id)) return false;
+
+        // A repeat may still be updating the selection state on its worker.
+        if (again_.valid()) again_.wait();
+        adoptShortClear(offer);
+        const int previous = target;
+        if (id != previous || !locksAt(o, pose, path, step, id)) {
+            path = std::move(route);
+            step = 0;
+        }
+        if (reason == 2 && id != previous) ++againSwitched;
+        choice = {id, false};
+        target = shortTarget = id;
+        targetSetup = false;
+        verifiedShortRoute = true;
+        againAt = -1;
+        diagnosticSelected = shortDecision = decision;
+        diagnosticTarget(o, reason, decision, previous);
+        ++shortClearAdopted;
+        return true;
+    }
+
     // Has the second choice come? Free: its thread has ended. Otherwise: before the pair appears
     // when it comes at once, and in the air when its frame is here.
     bool secondHere(bool air) {
@@ -895,6 +965,11 @@ private:
     // fallen: the pair has been in the air without a choice (Free).
     void route(const Observation& o, const PairControl& pair, bool fallen = false) {
         if (job.valid()) chosen = job.get(); // (kept: a second choice in the air stands on it)
+        if (takeShortClear(o, pair, chosen, diagnosticMain, fallen ? 1 : 0)) {
+            thought = false;
+            return;
+        }
+        chosen.shortClear = {};
         int id = chosen.id;
         targetSetup = chosen.setup;
         diagnosticSelected=diagnosticMain;
@@ -997,7 +1072,9 @@ private:
     bool lowWays = true; // keepLow holds for the ways of the pair in play
     InputPath path;
     int step = 0, target = -1;
-    bool targetSetup = false;
+    bool targetSetup = false, verifiedShortRoute = false;
+    uint64_t shortDecision = 0;
+    int shortTarget = -1;
     int idle = 0; // handWait: the frames the pair in the air is still left alone
     uint8_t last = 0;
     bool thought = false; // the pair that appears next has its placement, or a thread at work on it

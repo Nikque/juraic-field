@@ -60,7 +60,7 @@ def main():
         config.write_text('[Generator]\ntarget_chain=3\ntarget_success_count=1\ninitial_seed=191\n'
                           'color_count=4\nbeam_width=24\nrestarts=500\ncandidates_per_parent=4\nthreads=1\n')
         run(build / 'random_19_chain', config)
-    for level in (36, 38):
+    for level in (36, 38, 39):
         for ex in (0, 1):
             directory = target / f'lv{level}-ex{ex}'
             if not args.recheck:
@@ -69,7 +69,7 @@ def main():
                 ledger.touch()
                 seed = 857100 + 10 * level + ex
                 width, depth, queues, fixed = 40, 10, 3, 2
-                name = f'lv{level}' + ('ex' if ex and level == 38 else '')
+                name = f'lv{level}' + ('ex' if ex and level >= 38 else '')
                 flags = ('--ex-a', '--ex-b') if ex else ()
                 run(build / 'ai_match', '--record-round', 0, 0, directory, ledger, 'training',
                     '--max-frames', 1600, '--threads', 1, '--seed', seed, '--a', name, '--b', 'lv37', '--own-tsumo',

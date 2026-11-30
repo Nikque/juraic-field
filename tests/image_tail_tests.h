@@ -78,17 +78,25 @@ static void testImageTail() {
         check(sixth >= 0, "fixture placement");
         const unsigned target = 1u << sixth;
         play::Settings menu;
-        check(menu.aiLevel == 38 && menu.aiLevel1 == 38, "new settings start at Lv38");
+        check(menu.aiLevel == 39 && menu.aiLevel1 == 39, "new settings start at Lv39");
         menu.rules.cancel = !ex;
         menu.aiEx = !ex;
         play::Versus session;
-        session.seat(1, play::aiOfLevel(menu.aiLevel, 0), menu, false, ex);
+        session.seat(1, play::aiOfLevel(38, 0), menu, false, ex);
         auto* actual = dynamic_cast<ai::X3Agent*>(session.agent[1].get());
         check(actual && actual->namedLv38Ex == ex && actual->exFlip == ex &&
               session.seatLog[1].name == (ex ? "lv38ex" : "lv38"), "the real-game menu must select the named AI independently of the internal game rules");
         const auto configured = ai::namedDefaults(ex ? "lv38ex" : "lv38");
         check(configured.lv38TwoWaveReselect == 1 && configured.lv38CutAhead == (ex ? 2 : 0) &&
               configured.lv38TailMin == (ex ? 560 : 920) && configured.lv38CutNear == (ex ? 200 : 100), "measured ordinary and Ex tails");
+        session.seat(1, play::aiOfLevel(39, 0), menu, false, ex);
+        auto* next = dynamic_cast<ai::X3Agent*>(session.agent[1].get());
+        auto picture = std::make_unique<Driver>();
+        Driver::prepare(next);
+        picture->setPictureRules(next);
+        check(next && session.seatLog[1].name == (ex ? "lv39ex" : "lv39") &&
+              next->holdLevelOff && next->tapHold == 2 && next->spareFrame && picture->rules.cancel == ex &&
+              next->fastestWays == (ex || ai::LV39_FASTEST_WAYS), "Lv39 real-game picture controls");
         ai::Params settings = ai::agentParams(ex ? "lv38ex" : "lv38", configured);
         settings.searchThreads = 1;
         Probe agent(settings);

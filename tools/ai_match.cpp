@@ -88,8 +88,8 @@ struct Options {
 
 void configureRoutes(ai::Agent* agent, bool ex, bool primaryRoutes) {
     if (auto* placing = dynamic_cast<ai::PlacementAgent*>(agent)) {
-        placing->fastestWays = ex;
-        if (ex && primaryRoutes) placing->fastestStates = play::realgame::PRIMARY_FASTEST_NOW14;
+        placing->fastestWays = ex || placing->ordinaryFastest;
+        if (placing->fastestWays && primaryRoutes) placing->fastestStates = play::realgame::PRIMARY_FASTEST_NOW14;
     }
 }
 
@@ -157,6 +157,7 @@ struct RoundResult {
     RoundState state = RoundState::Playing; // Playing = stopped at maxFrames
     int64_t frames = 0;
     int score[2]{}, moves[2]{}, maxChain[2]{}, sent[2]{};
+    int shortLocked[2]{};
     int chains[2]{}, smallChains[2]{}; // chains fired, and those of them with three waves or fewer
     int fallen[2]{};                   // garbage that fell on the player's field
     int64_t bigAt[2] = {-1, -1};       // the frame the player's first chain of five waves or more began in (-1: none)
@@ -191,6 +192,11 @@ RoundResult playRound(const Rules& rules, uint64_t seed, ai::Agent* agent[2], co
         const int cellsBefore[2] = {r.player[0].field.f.count(), r.player[1].field.f.count()};
         const int movesBefore[2] = {r.player[0].moves, r.player[1].moves};
         r.step(buttons, e);
+        for (int i = 0; i < 2; ++i) {
+            if (r.player[i].moves == movesBefore[i]) continue;
+            const auto* placing = dynamic_cast<const ai::PlacementAgent*>(agent[i]);
+            if (placing && placing->shortClearLocked(r.player[i])) ++result.shortLocked[i];
+        }
         int dropped[2] = {0, 0};
         for (int i = 0; i < 2; ++i)
             if (e[i].waveStarted) {
@@ -303,6 +309,7 @@ struct MatchResult {
     std::vector<RoundResult> rounds; // 2k: A in seat 0; 2k + 1: B in seat 0
     double seconds = 0;
     uint64_t checksum = 0;
+    int64_t shortAdopted[2]{};
     int64_t kinds[2][ai::X3Pace::KINDS]{}; // --kinds: the choices of A and of B by kind
     ai::X3Agent::CrushCounts crush[2];     // ... and how far the crush got in them
 };
@@ -364,6 +371,7 @@ bool runMatch(const Options& opt, MatchResult& match) {
         const std::lock_guard<std::mutex> hold(kindsLock);
         for (int who = 0; who < 2; ++who)
             if (const auto* x3 = dynamic_cast<const ai::X3Agent*>(who ? b.get() : a.get())) {
+                match.shortAdopted[who] += x3->shortClearAdopted;
                 for (int k = 0; k < ai::X3Pace::KINDS; ++k) match.kinds[who][k] += x3->counts[k];
                 ai::X3Agent::CrushCounts& c = match.crush[who];
                 const ai::X3Agent::CrushCounts& n = x3->crushCounts;
@@ -509,6 +517,7 @@ void report(const Options& opt, const MatchResult& match) {
     int64_t frames = 0, longest = 0;
     int64_t chainSum[2]{}, sentSum[2]{}, moveSum[2]{}, scoreSum[2]{}, firedSum[2]{}, smallSum[2]{}, fallenSum[2]{};
     int chainMax[2]{};
+    int64_t shortLocked[2]{};
     for (int k = 0; k < opt.pairs; ++k) {
         double pairScore = 0;
         for (int game = 0; game < 2; ++game) {
@@ -523,6 +532,7 @@ void report(const Options& opt, const MatchResult& match) {
                 const int seat = who == 0 ? seatA : 1 - seatA;
                 chainSum[who] += r.maxChain[seat], sentSum[who] += r.sent[seat], moveSum[who] += r.moves[seat], scoreSum[who] += r.score[seat];
                 firedSum[who] += r.chains[seat], smallSum[who] += r.smallChains[seat], fallenSum[who] += r.fallen[seat];
+                shortLocked[who] += r.shortLocked[seat];
                 chainMax[who] = std::max(chainMax[who], r.maxChain[seat]);
             }
         }
@@ -555,6 +565,7 @@ void report(const Options& opt, const MatchResult& match) {
             std::cout << "AB"[who] << " choices:";
             for (int k = 0; k < ai::X3Pace::KINDS; ++k) std::cout << (k ? ", " : " ") << names[k] << ' ' << match.kinds[who][k];
             std::cout << '\n';
+            std::cout << "AB"[who] << " short clear adopted " << match.shortAdopted[who] << ", locked " << shortLocked[who] << '\n';
             const ai::X3Agent::CrushCounts& c = match.crush[who];
             if (c.asked)
                 std::cout << "AB"[who] << " crush looked for in " << c.asked << " choices: no chain of the pairs it may use large enough " << c.none
@@ -678,10 +689,10 @@ int main(int argc, char** argv) {
         }
     }
     table.apply(opt.settings);
-    const bool namedExA = ai::explicitLv38Ex(opt.a), namedExB = ai::explicitLv38Ex(opt.b);
+    const bool namedExA = ai::namedEx(opt.a), namedExB = ai::namedEx(opt.b);
     if (namedExA || namedExB) {
         if (cancelSet && !opt.settings.rules.cancel) {
-            std::cerr << "lv38ex requires cancel=1\n";
+            std::cerr << (namedExA ? opt.a : opt.b) << " requires cancel=1\n";
             return 2;
         }
         opt.settings.rules.cancel = true;
