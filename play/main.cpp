@@ -976,7 +976,14 @@ struct App {
             std::wifstream kept(userDirectory / RealGameMode::WINDOW_FILE);
             std::wstring program;
             std::getline(kept, program);
+#if JURAIC_REALGAME_MEMORY
+            // (a program kept that is not the real game's build is passed over, and the real game's window is looked for)
+            if (!realgame::verifiedFieldProgramFile14(program)) program.clear();
+            HWND w = program.empty() ? nullptr : findProgramWindow(program);
+            if (!w) w = findVerifiedGameWindow();
+#else
             const HWND w = program.empty() ? nullptr : findProgramWindow(program);
+#endif
             if (w && w != m.notTheGame) {
                 beginReading(w,false);
                 return;
@@ -992,8 +999,15 @@ struct App {
         }
         if (seen) {
             m.confirmed = true;
-            std::wofstream keep(userDirectory / RealGameMode::WINDOW_FILE);
-            keep << windowProgram(m.capture.window()) << L"\n";
+            const std::wstring program = windowProgram(m.capture.window());
+#if JURAIC_REALGAME_MEMORY
+            // (only the real game's build is kept: another program that shows its pictures is read now, not kept)
+            if (realgame::verifiedFieldProgramFile14(program))
+#endif
+            {
+                std::wofstream keep(userDirectory / RealGameMode::WINDOW_FILE);
+                keep << program << L"\n";
+            }
         } else if (RealGameMode::clockFrame() - m.readSince > RealGameMode::NOT_THE_GAME) {
 #if JURAIC_REALGAME_MEMORY
             // A user-selected window or previously identified program may legitimately show a
@@ -1014,9 +1028,20 @@ struct App {
     // The window brought to the front and kept there for half a second (this window is not brought back by itself);
     // found by itself, it has the shape of the real game's window (16:9) and is not one let go.
     HWND chosenFront = nullptr;
-    int chosenFor = 0;
+    int chosenFor = 0, chosenLook = 0;
     void chooseRealGame() {
         RealGameMode& m = realGame;
+#if JURAIC_REALGAME_MEMORY
+        // (the window of the real game's build, once it is there, without being brought to the front: looked for twice a second)
+        if (++chosenLook >= 30) {
+            chosenLook = 0;
+            const HWND game = findVerifiedGameWindow();
+            if (game && game != m.notTheGame) {
+                beginReading(game, false);
+                return;
+            }
+        }
+#endif
         const HWND front = GetForegroundWindow();
         RECT inside{};
         const bool shaped = gameLikeWindow(front, inside) && std::abs(float(inside.bottom) / float(inside.right) - 9.f / 16.f) < 0.02f;

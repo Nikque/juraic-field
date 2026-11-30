@@ -86,6 +86,34 @@ inline HWND findProgramWindow(const std::wstring& program) {
         LPARAM(&s));
     return s.found;
 }
+#if JURAIC_REALGAME_MEMORY
+// The window of a program whose file is the build of the real game read by its memory
+// (realgame::verifiedFieldProgramFile14), the largest inside (nullptr: none). The file of each program is read once.
+inline HWND findVerifiedGameWindow() {
+    struct Search {
+        HWND found = nullptr;
+        long area = 0;
+        std::vector<std::pair<std::wstring, bool>> programs;
+    } s;
+    EnumWindows(
+        [](HWND w, LPARAM data) -> BOOL {
+            auto& s = *reinterpret_cast<Search*>(data);
+            RECT inside{};
+            if (!gameLikeWindow(w, inside)) return TRUE;
+            const std::wstring program = windowProgram(w);
+            if (program.empty()) return TRUE;
+            bool verified = false, known = false;
+            for (const auto& [name, good] : s.programs)
+                if (_wcsicmp(name.c_str(), program.c_str()) == 0) verified = good, known = true;
+            if (!known) s.programs.emplace_back(program, verified = realgame::verifiedFieldProgramFile14(program));
+            const long area = long(inside.right) * long(inside.bottom);
+            if (verified && area > s.area) s.found = w, s.area = area;
+            return TRUE;
+        },
+        LPARAM(&s));
+    return s.found;
+}
+#endif
 
 struct RealGameMode {
     enum Row { ROW_LEVEL,
@@ -493,7 +521,9 @@ struct RealGameMode {
     // program read last time (WINDOW_FILE in the folder of one's own files), otherwise the window the person brings to
     // the front, of the shape of the real game's (16:9). A window read is the real game's once a menu of it or a round
     // has been read (confirmed: its program is kept in WINDOW_FILE); one in which neither is read for NOT_THE_GAME frames
-    // is let go, and another is looked for.
+    // is let go, and another is looked for. With the memory read, only the real game's own build is kept in WINDOW_FILE
+    // and a program kept there that is not is passed over: the window of the real game's build is found by itself, as
+    // the mode opens and while the person is to bring a window to the front (findVerifiedGameWindow).
     static constexpr const wchar_t* WINDOW_FILE = L"realgame_window.txt";
     // The way the buttons go to the real game as it was last chosen (RealPad::WAY_RECORD_NAMES), in the same folder.
     static constexpr const wchar_t* INPUT_FILE = L"realgame_input.txt";

@@ -2,6 +2,7 @@
 #include "../play/memory/follow14_win.h"
 #include "../play/memory/service14.h"
 #include "../play/memory/regionplan14.h"
+#include "../play/memory/window_watch14.h"
 #include <cstdio>
 #include <map>
 using namespace play::realgame;
@@ -221,6 +222,22 @@ int main() {
         check(!service.tick(f.c,&e,50,regions,f.read) && service.scanning(),"service cancels partial scan at restart");
         f.c.roundKnown=false;e=f.evidence(6);const auto n=f.reads;
         check(!service.tick(f.c,&e,60,regions,f.read) && !service.scanning() && f.reads==n,"service stops scanning on uncertain lifecycle");
+    }
+    {
+        // Only the real game's build is a program kept as the real game's (window_watch14.h).
+        const auto dir=std::filesystem::temp_directory_path()/("juraic-program-file-"+std::to_string(GetCurrentProcessId()));
+        std::filesystem::create_directories(dir);
+        const auto write=[&](const wchar_t* name,uint32_t stamp){
+            std::array<uint8_t,4096> b{};const auto put=[&](size_t at,uint32_t v,int n){for(int i=0;i<n;++i)b[at+size_t(i)]=uint8_t(v>>(8*i));};
+            put(0,0x5a4d,2);put(0x3c,0x80,4);put(0x80,0x4550,4);put(0x84,0x8664,2);put(0x86,1,2);put(0x88,stamp,4);
+            put(0x94,0xf0,2);put(0x98,0x20b,2);put(0x80+24+56,0x6fd000,4);
+            const auto path=dir/name;std::ofstream(path,std::ios::binary).write(reinterpret_cast<const char*>(b.data()),std::streamsize(b.size()));
+            return path.wstring();
+        };
+        check(verifiedFieldProgramFile14(write(L"game.exe",0x66a8c684)),"the real game's build is kept");
+        check(!verifiedFieldProgramFile14(write(L"other.exe",0x66a8c685)),"another program is not kept");
+        check(!verifiedFieldProgramFile14((dir/L"missing.exe").wstring()) && !verifiedFieldProgramFile14(L""),"no file is not kept");
+        std::error_code ignored;std::filesystem::remove_all(dir,ignored);
     }
     std::printf("address following: %d checks, %d failures\n",checks,failures);return failures?1:0;
 }
