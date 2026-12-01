@@ -1026,22 +1026,20 @@ struct App {
         }
     }
     // The window brought to the front and kept there for half a second (this window is not brought back by itself);
-    // found by itself, it has the shape of the real game's window (16:9) and is not one let go.
+    // found by itself, it has the shape of the real game's window (16:9) and is not one let go. With the memory read,
+    // only the window of the real game's build is read: looked for twice a second until it is there, and no window
+    // brought to the front is chosen (another program that shows the real game's pictures is not the real game).
     HWND chosenFront = nullptr;
     int chosenFor = 0, chosenLook = 0;
     void chooseRealGame() {
         RealGameMode& m = realGame;
 #if JURAIC_REALGAME_MEMORY
-        // (the window of the real game's build, once it is there, without being brought to the front: looked for twice a second)
         if (++chosenLook >= 30) {
             chosenLook = 0;
             const HWND game = findVerifiedGameWindow();
-            if (game && game != m.notTheGame) {
-                beginReading(game, false);
-                return;
-            }
+            if (game && game != m.notTheGame) beginReading(game, false);
         }
-#endif
+#else
         const HWND front = GetForegroundWindow();
         RECT inside{};
         const bool shaped = gameLikeWindow(front, inside) && std::abs(float(inside.bottom) / float(inside.right) - 9.f / 16.f) < 0.02f;
@@ -1049,9 +1047,17 @@ struct App {
         chosenFor = fits && front == chosenFront ? chosenFor + 1 : 0;
         chosenFront = fits ? front : nullptr;
         if (chosenFor >= 30) beginReading(front,true);
+#endif
     }
     void beginReading(HWND w,bool userSelected) {
         RealGameMode& m = realGame;
+#if JURAIC_REALGAME_MEMORY
+        // (a window of any program but the real game's build is never read)
+        if (!realgame::verifiedFieldProgramFile14(windowProgram(w))) {
+            m.reading = RealGameMode::Reading::Choosing, chosenLook = 0;
+            return;
+        }
+#endif
         RECT inside{};
         GetClientRect(w, &inside);
         std::wstring error;
