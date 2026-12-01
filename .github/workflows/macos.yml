@@ -19,9 +19,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: c7c2ba00ce854e549ba53e0908c673e4ff53175b
+          ref: 8f56996aa325fb3d8b1167804e488dbe1172641c
       - name: Verify release source
-        run: test "$(git rev-parse HEAD)" = "c7c2ba00ce854e549ba53e0908c673e4ff53175b"
+        run: test "$(git rev-parse HEAD)" = "8f56996aa325fb3d8b1167804e488dbe1172641c"
 
       - name: SDL 3
         run: |
