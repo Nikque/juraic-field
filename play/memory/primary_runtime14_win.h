@@ -57,7 +57,7 @@ public:
         stop();
         {
             std::lock_guard<std::mutex> hold(lock_);
-            stop_ = false, program_ = std::move(program), sample_.reset(), recent_.clear(), status_ = {};
+            stop_ = false, program_ = std::move(program), generation_ = 0, sample_.reset(), recent_.clear(), status_ = {};
         }
         worker_ = std::thread([this] {
             // (an exception - no memory for a scan, say - ends one run, not the reader: it begins anew half a second later)
@@ -211,6 +211,7 @@ private:
     std::thread worker_;
     bool stop_ = true;
     std::wstring program_;
+    uint64_t generation_ = 0; // (of the bindings: kept by the worker across a run begun anew after an exception)
     std::optional<PrimarySample14> sample_;
     std::deque<PrimarySample14> recent_;
     Status status_;
@@ -244,7 +245,7 @@ private:
         PrimaryBinding14 binding;
         Status status;
         PrimaryFollow14 follow;
-        uint64_t generation = 0, pollAt = 0, scanAt = 0, patientAt = 0;
+        uint64_t pollAt = 0, scanAt = 0, patientAt = 0;
         uint64_t lookedUs = 0, quickUntil = 0;
         PrimaryRebind14 rebind;
         std::vector<uint64_t> tables;                                    // the tables of the board's format the last scan found
@@ -336,7 +337,7 @@ private:
                 context.process = current, context.round = 1, context.roundKnown = true;
                 const auto plan = planFieldRegions14(current, memory.regions());
                 // (the program's data whole when the region its objects are kept in is not told apart: a larger bound)
-                FieldScan14 scan(context, ++generation, plan.regions, plan.profiled ? uint64_t(4) << 30 : uint64_t(32) << 30, 4096, 16u << 20);
+                FieldScan14 scan(context, ++generation_, plan.regions, plan.profiled ? uint64_t(4) << 30 : uint64_t(32) << 30, 4096, 16u << 20);
                 const FieldRead14 bulk = [&](uint64_t a, void* b, size_t n) { return data.checked(a, b, n); };
                 // (the player objects too, by the mark of their class: for a seat whose board has no owner beside it)
                 scan.findAlso(current.imageBase + 0x2ac500);
@@ -372,7 +373,7 @@ private:
             lookedUs = clockUs();
             ++status.polls;
             const uint64_t absentBefore = fast.timing.absent;
-            const PrimaryFollow14::Look look = follow.look(binding, generation, quick, [] { return clockUs(); });
+            const PrimaryFollow14::Look look = follow.look(binding, generation_, quick, [] { return clockUs(); });
             // (a page the look asked for was not in the working set: both seats are read once with such pages read as well,
             //  which brings them back for the looks to come - at most every quarter of a second, the result not used)
             if (fast.timing.absent != absentBefore && clockMs() >= patientAt) {

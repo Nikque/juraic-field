@@ -1325,6 +1325,17 @@ private:
             t.changedAt > t.shiftedAt && knows(s, comes) && knows(s, comes + 1) && pairOf(s, comes).axis != pairOf(s, comes + 1).axis &&
             readPair(field, resting, pairOf(s, comes + 1)).seen)
             ++comes, alikeOn = true;
+        // (... or the one after the one that comes, when the window moved on for that one under a light since the pair before
+        //  appeared, and the pieces at rest are those that pair appeared over and, besides them, the pieces of that pair
+        //  and of the one that comes, nothing else: that one was put unseen under the light - the window, two pairs alike
+        //  in it, moved on for it showing much as it did (its move read, or not at all), and its move for the pair seen is
+        //  read after it, if at all. On the real game 1P put pairs so in lights of 30 and 70 frames, and the one after was
+        //  taken for it. The pair seen of the colours of the one after, where those are known.)
+        bool putUnseen = false, windowUnread = false;
+        if (!alikeOn && !t.inHand && t.pairs >= 1 && comes == t.pairs && t.dealt <= t.pairs + 1 && t.unclearAt > t.spawnedAt &&
+            knows(s, t.pairs - 1) && knows(s, comes) && putOver(t.under, resting, pairOf(s, t.pairs - 1), pairOf(s, comes)) &&
+            (!knows(s, comes + 1) || readPair(field, resting, pairOf(s, comes + 1)).seen))
+            windowUnread = t.dealt == t.pairs, ++comes, putUnseen = true;
         // A new pair where pairs appear, on a field that stood still before it with nothing above it in the
         // last clear reading (pieces of a chain falling past the place are no pair).
         const juraic::Pair coming = knows(s, comes) ? pairOf(s, comes) : juraic::Pair{};
@@ -1405,6 +1416,8 @@ private:
              (((fresh.childHidden || longAfter) ? settledLate : settled) && hidden)) &&
             !samePair && windowMoved) {
             if (alikeOn) t.dealt = std::max(t.dealt, comes + 1), t.standAt = std::max(t.standAt, comes + 1);
+            // (its window not read moving on for the one put unseen: it moves on for the pair seen from what it showed)
+            if (putUnseen) t.dealt = std::max(t.dealt, comes + 1), t.standAt = windowUnread ? std::max(t.standAt, comes) : t.standAt;
             newPair(s, fresh, resting, field, seenBefore ? t.strayAt : at, hidden, alikeOn), late[s] = hidden;
         } else if (there && !samePair) {
             t.strayAt = at, t.strayAxis = fresh.colors.axis;
@@ -1522,6 +1535,26 @@ private:
     // The number of the pair that comes on side t: the one the window moved on for last, not seen yet, or else the one
     // after the pair taken last.
     static int comesOf(const SideTrack& t) { return t.dealt > t.pairs ? t.dealt - 1 : t.pairs; }
+    // The pieces at rest `resting` are those of `under` and, besides them, the pieces of pairs a and b, nothing else.
+    static bool putOver(const juraic::GameField& under, const juraic::GameField& resting, juraic::Pair a, juraic::Pair b) {
+        int left[8] = {};
+        for (juraic::Cell c : {a.axis, a.child, b.axis, b.child}) {
+            if (unsigned(c) >= 8) return false;
+            ++left[unsigned(c)];
+        }
+        int added = 0;
+        for (int y = 0; y < 13; ++y)
+            for (int x = 0; x < 6; ++x) {
+                const juraic::Cell u = under.f.get(x, y), r = resting.f.get(x, y);
+                if (u != juraic::EMPTY) {
+                    if (r != u) return false;
+                } else if (r != juraic::EMPTY) {
+                    if (unsigned(r) >= 8 || --left[unsigned(r)] < 0) return false;
+                    ++added;
+                }
+            }
+        return added == 4;
+    }
     // Points that show a piece above the field the pair moves over (or above the pieces at rest), the pair's own left out.
     static int looseOf(const SideRead& read, const SideTrack& t) { return looseOver(read, t.inHand ? t.under : t.resting, t.pair); }
     // ... above `base`, those of `pair` (if seen) left out.
@@ -1711,12 +1744,14 @@ private:
 // still.
 //
 // observeWith: the same with the own side as the caller follows it (`own`, the engine's player) at the frame `at` of
-// the clock; null: as observeSpawn shows it.
+// the clock; null: as observeSpawn shows it. The frame counts are the tracker's, and with the cancels (Rules::cancel: the
+// ways over soonest) the rules read off records of the real game on them, as the own seat is played with
+// (Driver::ownTiming).
 inline void observeWith(const Tracker& t, int me, const juraic::Rules& rules, const juraic::Player* own, int64_t at, juraic::ai::Observation& o) {
     using namespace juraic;
     o = ai::Observation{};
     o.rules = rules;
-    o.timing = t.timing;
+    o.timing = rules.cancel ? recordedRules(t.timing) : t.timing;
     o.players = 2;
     o.me = me;
     o.frame = t.roundFrame(at);
@@ -1767,8 +1802,9 @@ inline void observeWith(const Tracker& t, int me, const juraic::Rules& rules, co
             // (counted on from the reading to the frame `at`, not past the end of the landing - a chain may begin there,
             //  which the pictures tell - nor past the frame before the next pair)
             const int since = int(t.frame - side.changedAt), ahead = int(std::max<int64_t>(0, at - t.frame));
-            p.phase = since < t.timing.landFrames ? Phase::Land : Phase::Next;
-            p.wait = since < t.timing.landFrames ? std::max(1, t.timing.landFrames - since - ahead) : std::max(1, t.timing.landFrames + t.timing.nextFrames - since - ahead);
+            const int land = t.timing.lockToCheck(0, 0);
+            p.phase = since < land ? Phase::Land : Phase::Next;
+            p.wait = since < land ? std::max(1, land - since - ahead) : std::max(1, land + t.timing.nextFrames - since - ahead);
         } else {
             p.field = fallenField(t.last.side[s]);
             p.phase = Phase::Land;

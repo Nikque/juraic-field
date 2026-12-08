@@ -17,7 +17,7 @@ int offset(const Observation& o, const Duel& afterChain, const PlanSet& mine, co
     const auto& rival = afterChain.player[1 - o.me];
     const int me = o.me;
     if (o.players != 2 || p.handWait || arriving < W || arriving > 5 * W ||
-        o.self().incoming.confirmed || o.self().scoring.allClear || o.opponent().scoring.allClear ||
+        o.self().incoming.settled() || o.self().scoring.allClear || o.opponent().scoring.allClear ||
         o.opponent().incoming.total() || o.busyLeft[me] || !mine.knownCount ||
         rival.chain.chains < 1 || rival.chain.chains > 4 || rival.scoring.allClear || rival.fallen ||
         rival.phase != DuelPhase::Control || rival.spawnFrame <= o.frame || stop()) return -1;
@@ -106,7 +106,7 @@ int prefer(const Observation& o, const Duel& afterChain, const PlanSet& mine, co
     metrics::Scope scope(metrics::Part::Response);
     const int me = o.me, him = 1 - me;
     if (o.players != 2 || p.handWait || ordinary < 0 || !(legal >> ordinary & 1u) || !mine.knownCount ||
-        arriving < W || arriving > 5 * W || o.self().incoming.confirmed || o.opponent().incoming.total() ||
+        arriving < W || arriving > 5 * W || o.self().incoming.settled() || o.opponent().incoming.total() ||
         o.self().scoring.allClear || o.opponent().scoring.allClear || o.busyLeft[me] ||
         afterChain.player[him].chain.chains < 1 || afterChain.player[him].chain.chains > 4 || stop()) return ordinary;
 

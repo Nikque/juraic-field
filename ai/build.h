@@ -16,6 +16,7 @@
 #include "params.h"
 #include "../core/rng.h"
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -431,6 +432,22 @@ struct BuildResult {
     unsigned shortOffset[PLACEMENTS]{}; // queue bits: a short full offset was found
     unsigned shortReturn[PLACEMENTS]{}; // queue bits: the offset also sends a row back
     unsigned cutQueues[PLACEMENTS][HORIZONS]{}; // queue bits for a cut that keeps the main, by depth
+    // Params::reach, reachSoon (timed): over the queues, the frame (from the pair in hand) the largest chain found below
+    // each first placement is fired in, the soonest of equal ones; a queue that found none counts the search's window.
+    bool timed = false;
+    int64_t soon[PLACEMENTS]{};
+    // Params::reachSoon: of the placements of `among` whose sums (with what `added` adds to each) are those of `pick`,
+    // the one whose chains are fired soonest; `pick` on equal frames.
+    int soonest(int pick, unsigned among, const int64_t* added = nullptr) const {
+        if (!timed || pick < 0) return pick;
+        const auto total = [&](int id) { return sum[id] + (added ? added[id] : 0); };
+        const int64_t top = total(pick);
+        int best = pick;
+        for (int id = 0; id < PLACEMENTS; ++id)
+            if ((among >> id & 1) && (alive >> id & 1) && total(id) == top && soon[id] < soon[best])
+                best = id;
+        return best;
+    }
 
     // In how many of the queues told the largest chain found below first placement id is worth `goal` points or
     // more: the queues in which a chain of that size can be fired within the depth of the search. (Params::x3Enough)
@@ -438,6 +455,32 @@ struct BuildResult {
         int n = 0;
         for (int q = 0; q < told; ++q) n += each[q][id] >= goal;
         return n;
+    }
+};
+
+// The parts of Params::reach in one search. on: the lines count their frames (and carry what waits: Reach). window: a chain counts for the sum when
+// it is fired within `total` frames (the tables by depth, BuildResult::sumBy and pointsBy, count every chain by the
+// placements, as without reach). soon: the frames the largest chains are fired in are told (BuildResult::soon).
+struct ReachWindows {
+    bool on = false, window = false, soon = false;
+    int64_t total = INT64_MAX;
+    int64_t none = 0; // soon: what a queue that found no chain counts (the window, or the time of the depth)
+    int clearBonus = 0; // Params::reachClear: what the chain after an all clear the rule takes counts more
+    int cells = 0;      // the pieces of the root (Params::allClearTaken)
+    // Builder::reachFirst: the frames of the pair in hand by its first placement, where they are fewer than the straight
+    // way's (0: Timing::straightFrames).
+    std::array<int, PLACEMENTS> first{};
+    ReachWindows(const GameField& root, const Timing& timing, const Params& p, const Rules& rules, const int* firstFrames = nullptr) {
+        if (firstFrames) std::copy_n(firstFrames, PLACEMENTS, first.begin());
+        clearBonus = p.reach ? int(int64_t(rules.allClearBonus) * p.reachClear / 1000) : 0;
+        const int depth = p.depth();
+        cells = root.f.count();
+        window = p.reach && (p.reachTime > 0 || p.reachFrames > 0);
+        soon = p.reach && p.reachSoon;
+        on = window || soon || clearBonus > 0; // (the lines carry the all clear bonus that waits: Reach)
+        if (soon && !window) none = reachWindow(timing, cells, depth);
+        if (!window) return;
+        none = total = p.reachFrames > 0 ? p.reachFrames : reachWindow(timing, cells, depth) * p.reachTime / 1000;
     }
 };
 
@@ -563,6 +606,10 @@ public:
     // (until() may be called while a search of this Builder runs on another thread: it then ends at the new time.)
     void until(Clock::time_point time) { stopAt.store(time.time_since_epoch().count(), std::memory_order_relaxed), timed.store(true, std::memory_order_relaxed); }
     void untimed() { timed.store(false, std::memory_order_relaxed); }
+    // Params::reach for a seat that takes the ways over soonest: the frames of the pair in hand for each first placement
+    // as the choice counts them (reachFirstFrames, ai/setup_speed.h; 0: the straight way), read by the searches of this
+    // Builder while it is set. Null: Timing::straightFrames for every pair.
+    const int* reachFirst = nullptr;
 
     // known[0] is the pair to place now; after the known pairs each queue goes
     // on with its own. `seed` makes the random queues (the caller builds it from
@@ -585,15 +632,16 @@ public:
         const int limit = cores ? int(cores - 1) : 0;
         const int helpers = threads > 1 ? std::min(threads - 1, limit) : 0;
         Crew* help = helpers ? &Crew::shared(helpers) : nullptr;
+        const ReachWindows reach(root, timing, p, rules, reachFirst);
         if (shared) {
             start(common, root, p, slots);
-            layers(common, 0, shared, known, knownCount, rules, timing, p, seed, 0, stop, help, helpers, answer, cutDepth, slots);
+            layers(common, 0, shared, known, knownCount, rules, timing, p, seed, 0, stop, help, helpers, answer, cutDepth, slots, reach);
         }
         const auto run = [&](size_t q) {
             Work& w = work[q];
             if (shared) resume(w, common, p, slots);
             else start(w, root, p, slots);
-            layers(w, shared, depth, known, knownCount, rules, timing, p, seed, int(q), stop, help, helpers, answer, cutDepth, slots);
+            layers(w, shared, depth, known, knownCount, rules, timing, p, seed, int(q), stop, help, helpers, answer, cutDepth, slots, reach);
         };
         // (a queue is a long part: begun by a thread with nothing else to do, see Crew::each)
         if (help && queues > 1) help->each(size_t(queues), run, false, helpers);
@@ -622,6 +670,7 @@ public:
                     continue;
                 }
                 r.sum[id] += w.best[id];
+                if (reach.soon) r.soon[id] += w.best[id] > 0 ? w.bestAt[id] : reach.none;
                 if (w.best[id] > r.points[id]) r.points[id] = w.best[id];
                 int by = 0;
                 for (int n = 0; n < HORIZONS; ++n) {
@@ -640,6 +689,8 @@ public:
             }
         for (int id = 0; id < PLACEMENTS; ++id) // equal sums: the smaller number
             if ((r.alive >> id & 1) && (r.best < 0 || r.sum[id] > r.sum[r.best])) r.best = id;
+        r.timed = reach.soon;
+        r.best = r.soonest(r.best, ~0u);
         return r;
     }
 
@@ -722,6 +773,13 @@ private:
         int8_t first = -1;
         bool extra = false;
     };
+    // Params::reach: what a line of the search counts besides its field, by the order its node was made in
+    // (Work::reachLayer). Of two ways to one field the node is the first made, as without reach; this is of the way
+    // with fewer frames among those below the node's first placement.
+    struct Reach {
+        int frames = 0;     // the frames of the way here, to the next pair
+        bool bonus = false; // Params::reachClear: the all clear bonus waits for the next chain
+    };
     struct CutValue {
         int cutMain, fullValue;
         bool cutShape;
@@ -731,15 +789,17 @@ private:
         Node node;
         uint64_t key = 0;
         int64_t spawn = 0;
+        Reach reach;
     };
     struct Tally {
         int best[PLACEMENTS]; // as Work::best, of the fields of this part alone
         int at[PLACEMENTS];   // as Work::at at the depth of the layer
+        int64_t bestAt[PLACEMENTS]; // as Work::bestAt
         int64_t nodes = 0;
         unsigned shortOffset = 0, shortReturn = 0;
         bool late = false;    // the clock was up before the part began: nothing made
         Tally() {
-            for (int id = 0; id < PLACEMENTS; ++id) best[id] = -1, at[id] = 0;
+            for (int id = 0; id < PLACEMENTS; ++id) best[id] = -1, at[id] = 0, bestAt[id] = 0;
         }
     };
     struct Work {
@@ -748,6 +808,7 @@ private:
         std::array<unsigned, HORIZONS> cutPlacements{};
         std::vector<Node> layer, next;
         std::vector<int64_t> answerLayer, answerNext;
+        std::vector<Reach> reachLayer, reachNext; // (Params::reach, by Node::order)
         std::vector<CutValue> cutValues;
         std::vector<int> floor;
         std::vector<std::vector<Made>> made; // the fields of a layer by the part that made them (with a Crew)
@@ -759,7 +820,9 @@ private:
             occupied.clear();
             seen.resize(slots);
         }
+        std::vector<int> seenAt; // (Params::reach: the place in `next` of the field of each key of `seen`)
         int best[PLACEMENTS]{}; // -1 = this first placement was not made or loses at once
+        int64_t bestAt[PLACEMENTS]{}; // Params::reach: the frame that chain is fired in (the soonest of equal ones)
         int at[PLACEMENTS][HORIZONS]{}; // the largest chain fired with the placement of that number below it
         int deepest[PLACEMENTS]{}; // the best value of a field below it in the deepest layer that has one; INT32_MIN = none
         int64_t nodes = 0;
@@ -788,6 +851,23 @@ private:
             }
         }
     }
+    // The same with the place in the layer of each field: -1 when the key is new (its field goes to `index`), else the
+    // place of the field that has it.
+    static int insertAt(Work& w, uint64_t key, int index) {
+        auto& seen = w.seen;
+        if (w.seenAt.size() != seen.size()) w.seenAt.resize(seen.size());
+        key |= 1;
+        const size_t mask = seen.size() - 1;
+        for (size_t i = size_t(key >> 20) & mask;; i = (i + 1) & mask) {
+            if (seen[i] == key) return w.seenAt[i];
+            if (!seen[i]) {
+                w.occupied.push_back(i);
+                seen[i] = key;
+                w.seenAt[i] = index;
+                return -1;
+            }
+        }
+    }
 
     static size_t slotsFor(const Params& p, int cutSlots) {
         const int width = p.width() + cutSlots;
@@ -803,11 +883,16 @@ private:
         w.clearSeen(slotsFor(p, cutSlots));
         w.nodes = 0, w.cut = false, w.layers = 0;
         for (int id = 0; id < PLACEMENTS; ++id) {
-            w.best[id] = -1, w.deepest[id] = INT32_MIN;
+            w.best[id] = -1, w.deepest[id] = INT32_MIN, w.bestAt[id] = 0;
             for (int& points : w.at[id]) points = 0;
         }
         w.layer.clear();
         w.layer.push_back(Node{root});
+        if (p.reach) {
+            Reach r;
+            r.bonus = p.reachClear > 0 && p.reachClearHeld;
+            w.reachLayer.assign(1, r);
+        }
     }
     // A search that goes on from the layers another has made. (The placements tried there count
     // for every queue, as when each made them itself.)
@@ -819,11 +904,12 @@ private:
         w.clearSeen(slotsFor(p, cutSlots));
         w.nodes = from.nodes, w.cut = from.cut, w.layers = from.layers;
         for (int id = 0; id < PLACEMENTS; ++id) {
-            w.best[id] = from.best[id], w.deepest[id] = from.deepest[id];
+            w.best[id] = from.best[id], w.deepest[id] = from.deepest[id], w.bestAt[id] = from.bestAt[id];
             for (int n = 0; n < HORIZONS; ++n) w.at[id][n] = from.at[id][n];
         }
         w.layer = from.layer;
         w.answerLayer = from.answerLayer;
+        if (p.reach) w.reachLayer = from.reachLayer;
     }
 
     static bool betterNode(const Node& a, const Node& b) {
@@ -884,7 +970,7 @@ private:
     // valued afterwards, every field by itself: what is found does not depend on who does which part.
     static void layers(Work& w, int from, int to, const Pair* known, int knownCount, const Rules& rules, const Timing& timing, const Params& p,
                        uint64_t seed, int q, const std::atomic<Clock::rep>* stop, Crew* crew, int helpers,
-                       const BuildAnswerWindow* answer, int cutDepth, int slots) {
+                       const BuildAnswerWindow* answer, int cutDepth, int slots, const ReachWindows& reach) {
         const int width = p.width();
         // beamSift: the key piece part is most of the time a field takes (about 2.5 of 4.1 microseconds).
         // A layer is valued without it first, and in full only for the best beamSift x width fields.
@@ -898,6 +984,7 @@ private:
             const Pair pair = queuePair(known, knownCount, rules, p, q, depth, rng);
             w.next.clear();
             if (answer) w.answerNext.clear();
+            if (reach.on) w.reachNext.clear();
             if (depth) w.clearSeen(w.seen.size());
             // Params::beamLastValues = 0: the fields of the last layer are made for the chains their
             // placements fire, and for nothing else: no field comes after them, so they need not be
@@ -909,21 +996,48 @@ private:
             // of the next layer (it loses, its third column is too high, or its chain ends the line).
             // What the chain is worth goes to t whenever the field does not lose.
             const auto child = [&](const Node& n, int id, const int (&heights)[W], Node& c, Tally& t
-                                   , int64_t& nextSpawn
+                                   , int64_t& nextSpawn, Reach& cr, int twin
                                    ) {
                 c.g = n.g;
                 c.first = n.first;
                 c.extra = n.extra;
+                static const Reach none;
+                const Reach& nr = reach.on ? w.reachLayer[size_t(n.order)] : none; // (reach: the way to field n)
                 const Placement target = placement(id);
                 const PlaceResult placed = placeAtHeights(c.g, target, pair, heights[target.x], heights[target.childX()]);
                 Trial chain;
-                resolveBuildChild(c.g.f, rules, timing, chain);
+                resolveBuildChild(c.g.f, rules, timing, chain, reach.on);
                 if (c.g.dead()) return false;
                 if (p.beamThirdMax < 12 && detail::countBits(c.g.f.occupied().column(DEATH_X)) > p.beamThirdMax) return false;
                 if (depth == 0) c.first = int8_t(id);
-                const int worth = chain.chains >= rules.chainRequirement ? chain.points : 0; // (a chain of fewer waves than Rules::chainRequirement makes no garbage)
-                if (worth > t.best[c.first]) t.best[c.first] = worth;
-                if (worth > t.at[c.first]) t.at[c.first] = worth;
+                const int plain = chain.chains >= rules.chainRequirement ? chain.points : 0; // (a chain of fewer waves than Rules::chainRequirement makes no garbage)
+                int worth = plain;
+                int64_t fired = 0; // (reach: the frame the pair is placed in, counted from the pair in hand)
+                if (reach.on) {
+                    if (reach.clearBonus) {
+                        cr.bonus = nr.bonus;
+                        if (chain.chains) {
+                            if (cr.bonus && worth) worth += reach.clearBonus;
+                            cr.bonus = c.g.f.empty() && p.allClearTaken(chain.chains, reach.cells, depth + 1); // (chainEnd)
+                        }
+                    }
+                    // (the pair in hand: fewer frames where the choice counts them so, ReachWindows::first)
+                    const auto own = [&](int at, int straight) {
+                        return depth == 0 && reach.first[size_t(at)] > 0 ? std::min(straight, reach.first[size_t(at)]) : straight;
+                    };
+                    int frames = own(id, timing.straightFrames(target.x, placed.lockY, placed.split));
+                    if (twin >= 0) // (the other way to this field: down for up, left on the next column for right)
+                        frames = std::min(frames, own(twin, twin < 17 ? timing.straightFrames(target.x, placed.lockY + 1, placed.split)
+                                                                      : timing.straightFrames(target.x + 1, placed.lockY, placed.split)));
+                    fired = nr.frames + frames;
+                    cr.frames = int(fired + chain.frames);
+                    const int counted = fired <= reach.total ? worth : 0;
+                    if (counted > t.best[c.first]) t.best[c.first] = counted, t.bestAt[c.first] = fired;
+                    else if (counted == t.best[c.first] && fired < t.bestAt[c.first]) t.bestAt[c.first] = fired;
+                } else if (worth > t.best[c.first]) {
+                    t.best[c.first] = worth;
+                }
+                if (plain > t.at[c.first]) t.at[c.first] = plain; // (the tables by depth: every chain, by the placements)
                 if (chain.points >= p.beamEndPoints) return false; // a big chain ends the line
                 if (answer) {
                     int64_t& spawn = nextSpawn;
@@ -934,8 +1048,7 @@ private:
                         if (spawn - timing.nextFrames >= answer->confirm) spawn = 0;
                     } else if (previousSpawn > 0) {
                         const auto x = placement(id).x;
-                        const int move = timing.placeFrames(x, placed.lockY);
-                        spawn = previousSpawn + move + timing.splitFrames(placed.split, x, placed.lockY);
+                        spawn = previousSpawn + timing.straightFrames(x, placed.lockY, placed.split);
                         if (chain.chains >= rules.chainRequirement && chain.chains <= 4 && c.g.f.count() &&
                                    chain.points >= answer->offsetPoints && !(t.shortReturn >> c.first & 1u)) {
                             int reserve = 0;
@@ -955,22 +1068,29 @@ private:
                 }
                 c.lost = n.lost + p.evWaste * chain.chains;
                 // A torn pair takes longer (the table of game/timing.h): in that time the other side places more.
-                if (placed.split) c.lost += p.evTearFrame * timing.splitFrames(placed.split, placement(id).x, placed.lockY);
+                if (placed.split) c.lost += p.evTearFrame * timing.splitFrames(placed.split, placed.lockY);
                 return true;
             };
             // Every placement of the pair on field n, into c: made(c) for each field of the next layer (none when the
-            // layer is blind).
+            // layer is blind). A pair of one colour is put once of the two ways that give one field (differentFields);
+            // under reach the line takes the frames of the faster of the two.
             const auto children = [&](const Node& n, Node& c, Tally& t, const auto& made
-                                       , int64_t& spawn
+                                       , int64_t& spawn, Reach& cr
                                        ) {
                 int heights[W];
                 n.g.heights(heights);
-                const unsigned legal = differentFields(legalPlacements(n.g, heights), pair);
+                const unsigned every = legalPlacements(n.g, heights), legal = differentFields(every, pair);
+                const bool twins = reach.on && pair.axis == pair.child;
                 for (int id = 0; id < PLACEMENTS; ++id) {
                     if (!(legal >> id & 1)) continue;
                     ++t.nodes;
+                    int twin = -1;
+                    if (twins) {
+                        twin = id < 6 ? 11 + id : 17 + (id - 6); // (up on x: down on x; right on x: left on x + 1)
+                        if (!(every >> twin & 1)) twin = -1;
+                    }
                     if (child(n, id, heights, c, t
-                              , spawn
+                              , spawn, cr, twin
                               ) && !blind) made(c);
                 }
             };
@@ -979,14 +1099,36 @@ private:
                 w.shortOffset |= t.shortOffset;
                 w.shortReturn |= t.shortReturn;
                 for (int id = 0; id < PLACEMENTS; ++id) {
-                    if (t.best[id] > w.best[id]) w.best[id] = t.best[id];
+                    if (t.best[id] > w.best[id]) w.best[id] = t.best[id], w.bestAt[id] = t.bestAt[id];
+                    else if (t.best[id] == w.best[id] && t.bestAt[id] < w.bestAt[id]) w.bestAt[id] = t.bestAt[id];
                     if (depth < HORIZONS && t.at[id] > w.at[id][depth]) w.at[id][depth] = t.at[id];
+                }
+            };
+            // A field made into the next layer, once (the first made). Under reach, of two ways to it below the same first
+            // placement the one whose frames are fewer (the first of equal ones) is what the field counts on (Reach).
+            const auto keepField = [&](Node& made, uint64_t key, int64_t spawn, const Reach& cr) {
+                if (!reach.on) {
+                    if (!insert(w, key)) return;
+                    made.order = int(w.next.size());
+                    w.next.push_back(made);
+                    if (answer) w.answerNext.push_back(spawn);
+                    return;
+                }
+                const int at = insertAt(w, key, int(w.next.size()));
+                if (at < 0) {
+                    made.order = int(w.next.size());
+                    w.next.push_back(made);
+                    if (answer) w.answerNext.push_back(spawn);
+                    w.reachNext.push_back(cr);
+                } else if (cr.frames < w.reachNext[size_t(at)].frames && w.next[size_t(at)].first == made.first) {
+                    w.reachNext[size_t(at)] = cr;
                 }
             };
             const size_t parents = w.layer.size();
             if (!crew || parents < MAKE_FROM) {
                 Tally t;
                 Node c;
+                Reach cr;
                 int64_t spawn = 0;
                 for (const Node& n : w.layer) {
                     if (depth && expired(stop)) {
@@ -995,12 +1137,7 @@ private:
                         w.cut = true;
                         break;
                     }
-                    children(n, c, t, [&](Node& made) {
-                        if (!insert(w, fieldKey(made.g))) return;
-                        made.order = int(w.next.size());
-                        w.next.push_back(made);
-                        if (answer) w.answerNext.push_back(spawn);
-                    }, spawn);
+                    children(n, c, t, [&](Node& made) { keepField(made, fieldKey(made.g), spawn, cr); }, spawn, cr);
                 }
                 take(t);
             } else {
@@ -1023,7 +1160,7 @@ private:
                             children(w.layer[i], c.node, t, [&](const Node& made) {
                                 c.key = fieldKey(made.g);
                                 out.push_back(c);
-                            }, c.spawn);
+                            }, c.spawn, c.reach);
                     }
                     w.tally[k] = t;
                 }, true, helpers);
@@ -1033,12 +1170,7 @@ private:
                 }
                 if (!w.cut)
                     for (size_t k = 0; k < parts; ++k)
-                        for (Made& c : w.made[k]) {
-                            if (!insert(w, c.key)) continue;
-                            c.node.order = int(w.next.size());
-                            w.next.push_back(c.node);
-                            if (answer) w.answerNext.push_back(c.spawn);
-                        }
+                        for (Made& c : w.made[k]) keepField(c.node, c.key, c.spawn, c.reach);
             }
             if (w.cut) break;
             if (blind) {
@@ -1165,6 +1297,7 @@ private:
             if (slots) keepCutSlots(w.next, marked, slots);
             w.layer.swap(w.next);
             if (answer) w.answerLayer.swap(w.answerNext);
+            if (reach.on) w.reachLayer.swap(w.reachNext);
             w.layers = depth + 1;
             {
                 unsigned here = 0;

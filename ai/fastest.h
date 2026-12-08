@@ -73,8 +73,6 @@ private:
 class FastestSearch {
 public:
     int maxStates = 50000; // states taken from the queue before the search gives up
-    // No quick turn, and the axis never in the 13th row (InputPlanner::keepLow).
-    bool low = false;
     int states = 0;  // states the last search took from the queue
     bool gaveUp = false; // the last search stopped at maxStates (it found no way, and there may be one)
     // Set from another thread, the search gives up at once (a search made ahead whose pair is no longer the one to come).
@@ -208,7 +206,6 @@ public:
                         const uint8_t b = uint8_t(side | turn | down);
                         PairControl q = node.p;
                         const ControlEvents e = stepPair(q, cells, b, timing, speedPercent);
-                        if (low && (e.quickTurned || q.y >= ROW_14 - 1)) continue;
                         if (noRise && e.quickTurned && q.dir == DOWN) continue;
                         const int taps = node.taps + (side && side != oldSide) + (turn && turn != oldTurn);
                         if (!q.locked) push(q, n, node.frames + 1, taps, b, false, changed);
@@ -324,7 +321,7 @@ private:
     int moveLoss[W][W] = {}; // [from][to]: frames lost to moves that cannot be made by turning
 
     // The frames of the landing animation left when `p` has locked (game/player.h).
-    static int after(const PairControl& p, const Timing& timing) { return std::max(timing.landFrames - restedFrames(p, timing), timing.lockWait); }
+    static int after(const PairControl& p, const Timing& timing) { return timing.landAfterLock(restedFrames(p, timing)); }
 
     // (every field of a pair on the way that what follows depends on: `queued` and `repeat` are 0 from the second frame
     //  on - a direction is never held -, the down button of the frame before changes nothing, and with
@@ -379,7 +376,7 @@ private:
         const auto top = [&](int n) { return n < 0 || n >= W || field.row14[size_t(n)] ? ROW_14 + 1 : h[n]; };
         const auto quick = [&](int c, int rest) {
             const int depth = 2 * (std::min(top(c - 1), top(c + 1)) - rest);
-            return low || depth <= 0 ? 0 : std::min(depth, 3 + faster + (other ? 3 * (depth / 8) : 0));
+            return depth <= 0 ? 0 : std::min(depth, 3 + faster + (other ? 3 * (depth / 8) : 0));
         };
         sunk = target.dir == UP ? quick(x, restY) : target.dir == DOWN ? (other ? quick(x, restY) : std::min(1, quick(x, restY))) : 0;
         // (Timing::firstOwnLanding: where the pair can lie over its own column - with its child below it at the highest;

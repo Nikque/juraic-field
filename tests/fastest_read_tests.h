@@ -60,7 +60,7 @@ static void testDuelOwnWay() {
     check(end == 17, "空中の組の試験: 床を滑る経路が17フレームで終わらない (" + std::to_string(end) + ")");
     Observation o = ai::observe(r, 0);
     o.fastestRead[0] = Observation::FASTEST_OWN;
-    o.ownWayTarget = placementId(target), o.ownWayCheck = o.frame + end - 1, o.ownWayLock = o.frame + int64_t(way.size()) - 1;
+    o.ownWayTarget = placementId(target), o.ownWayCheck = o.frame + end - 1 + t.checkFrames, o.ownWayLock = o.frame + int64_t(way.size()) - 1;
     {
         PairControl c = q;
         int soft = 0;

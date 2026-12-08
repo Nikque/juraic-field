@@ -58,8 +58,9 @@ public:
     // real game has the two buttons of the pad).
     // false: the virtual pad did not take them; by keys, they were not sent (the real game's window not in front) or the
     // system did not take them all.
-    bool press(uint8_t buttons) {
-        if (!byKeys()) return pad.press(buttons);
+    // `play`: the buttons of the AI's play (KeySender::hold: the real game's window is brought to the front).
+    bool press(uint8_t buttons, bool play = false) {
+        if (!byKeys()) return (!buttons || !keys.releasePending()) && pad.press(buttons);
         const GameKeys& k = keys.keys;
         std::vector<int> held;
         unsigned b = 0;
@@ -71,14 +72,14 @@ public:
         if (buttons & juraic::BTN_CCW) held.push_back(k.turnRight), b |= XUSB_GAMEPAD_B;
         // (keys not sent - the real game's window not in front - or not all taken by the system: the buttons held are
         //  those of the keys that are down, and the next buttons asked for are sent again)
-        const bool took = keys.hold(held);
+        const bool took = keys.hold(held, play);
         last_ = took ? USHORT(b) : heldOf(false);
         return took;
     }
     // Holds buttons of the pad as they are (XUSB_GAMEPAD_*), for the menus of the real game: by keys, A is the key
     // that says yes in the menus, B the one that goes back, Start the key of the pause.
     bool hold(USHORT buttons) {
-        if (!byKeys()) return pad.hold(buttons);
+        if (!byKeys()) return (!buttons || !keys.releasePending()) && pad.hold(buttons);
         const GameKeys& k = keys.keys;
         std::vector<int> held;
         if (buttons & XUSB_GAMEPAD_DPAD_LEFT) held.push_back(k.left);

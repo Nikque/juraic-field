@@ -570,6 +570,11 @@ struct PrimarySeat14 {
     // round followed frame by frame it became 1 in the frame the chain that emptied the field was over, for both seats,
     // and 0 again in the frame the pair of the next chain was put, and it was 0 as each round began.
     bool bonusKnown = false, bonusWaits = false;
+    // The points of one garbage piece the game counts by now (`rateKnown`: read): two bytes at 0x1a4 of the player object.
+    // [M] 70, then 52, 35 and 26, both seats changing in one sample, in the frames of the round the margin time has them
+    // (Rules::rateAt).
+    bool rateKnown = false;
+    int rate = 0;
 };
 // A bound seat read once: the pose, then the board, then the pose again - they must agree, so that the board is the one
 // the pose belongs to (no frame of the game went by in between). Nothing when a read fails or the objects have changed.
@@ -613,6 +618,9 @@ inline std::optional<PrimarySeat14> readPrimarySeat14(const PrimaryBinding14& bi
             out.counted = true, out.pieces = counts[0], out.garbagePieces = counts[1], out.sixthHeight = sixth, out.chainGarbage = chain;
         uint8_t bonus = 0;
         if (read(b.field + 0xd0, &bonus, 1) && bonus <= 1) out.bonusKnown = true, out.bonusWaits = bonus == 1;
+        uint16_t rate = 0;
+        if (primaryHeap14(binding.context.process, b.player, 0x1a6) && read(b.player + 0x1a4, &rate, 2) && rate >= 1 && rate <= 9999)
+            out.rateKnown = true, out.rate = rate;
         // (the pieces of each column: not where the object that operates the pair lies, nor in the program's own image)
         uint64_t columns = 0;
         std::array<uint8_t, 8> eight{};
@@ -712,6 +720,7 @@ struct PrimarySample14 {
     uint64_t observedMs = 0;                 // the reader's clock when the last seat was read
     uint64_t observedUs = 0;                 // the same clock in microseconds
     std::array<std::optional<PrimarySeat14>, 2> seat;
+    bool overNetwork = false;                // the other seat is played over a network (a reader that reads it from the seat sets it; taken from the first sample of a round)
 };
 
 // Following two bound seats frame by frame, a look at a time (a reader looks every millisecond). A look reads the two

@@ -131,10 +131,10 @@ inline void drawField(Gfx& gfx, const Player& p, const View& v, float x0, float 
         const int fx = axisFalls ? p.pair.x : p.pair.childX(), fy = axisFalls ? p.placed.axisY : p.placed.childY;
         drawCells(gfx, p.field, x0, y0, FieldBits::cell(fx, fy < H ? fy : H - 1) | landed);
         // It has fallen k cells when splitFall(k) frames have passed (see Timing);
-        // in between it moves evenly. A split near the top starts later.
+        // in between it moves evenly.
         const Timing& t = DEFAULT_TIMING;
         const int distance = p.placed.split;
-        const int time = elapsed - (v.total - t.splitFrames(distance, 0, 0));
+        const int time = elapsed - (v.total - t.splitTime(distance));
         float fallen = 0;
         for (int k = 0; k < distance && time > t.splitFall(k); ++k)
             fallen = float(k) + std::min(1.f, float(time - t.splitFall(k)) / float(t.splitFall(k + 1) - t.splitFall(k)));

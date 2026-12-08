@@ -20,10 +20,10 @@ template<class Stop>
 int smallReceive(const Observation& o, const PlanSet& mine, const PlanSet& theirs, const Plan& immediate,
                  unsigned legal, int arriving, const Params& p, uint64_t seed, Stop stop, int preferred = -1) {
     const int me = o.me, him = 1 - me;
-    const int garbage = o.self().incoming.confirmed;
+    const int garbage = o.self().incoming.settled();
     if (!p.readMidgame || p.handWait > 0 || o.state != RoundState::Playing || o.self().field.f.count() < 48 ||
         garbage <= 0 || garbage > W || garbage > o.rules.maxGarbagePerDrop || arriving != garbage ||
-        o.self().incoming.pending || o.opponent().incoming.total() || o.self().scoring.allClear || o.opponent().scoring.allClear ||
+        o.self().incoming.running() || o.opponent().incoming.total() || o.self().scoring.allClear || o.opponent().scoring.allClear ||
         immediate.fireDepth != 1 || immediate.count != 1 || immediate.chains < 5 || immediate.allClear ||
         immediate.mainAfter >= immediate.points / 2 || mine.knownCount < 2 || theirs.knownCount < 2 || stop()) return -1;
     if (!mine.midAir && (o.self().phase != Phase::Next || o.busyLeft[me])) return -1;
@@ -57,7 +57,7 @@ int smallReceive(const Observation& o, const PlanSet& mine, const PlanSet& their
 
     Duel own = initial;
     if (!mine.midAir && !toPairOf(own, me, limit)) return -1;
-    if (own.player[me].incoming.confirmed != garbage || own.player[me].incoming.pending) return -1;
+    if (own.player[me].incoming.settled() != garbage || own.player[me].incoming.running()) return -1;
     const unsigned firstPlaces = legal & places(own, mine, 0);
     if (preferred >= 0 && (!(firstPlaces >> preferred & 1) || clears(own.player[me].field, mine.pair[0], preferred))) return -1;
     Duel firing = own;
@@ -84,7 +84,7 @@ int smallReceive(const Observation& o, const PlanSet& mine, const PlanSet& their
         if (sent > alreadySent) {
             strongest = std::max(strongest, sent);
             // No garbage is incoming to him, so there is only the next delay.
-            firstConfirmed = std::min(firstConfirmed, attack.player[him].spawnFrame - o.timing.nextFrames);
+            firstConfirmed = std::min(firstConfirmed, chainConfirmFrame(attack.player[him], o.timing));
         }
         return true;
     };

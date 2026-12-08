@@ -31,10 +31,11 @@
 #include "realgame_pace.h"
 #include "realgame_input_win.h"
 #include "realgame_pad_win.h"
+#include "realgame_round_keys.h"
+#include "memory/window_watch14.h"
 #if JURAIC_REALGAME_MEMORY
 #include "memory/primary_drive14_win.h"
 #include "memory/runtime14_win.h"
-#include "memory/window_watch14.h"
 #endif
 #include <mmsystem.h>
 #include <atomic>
@@ -86,34 +87,26 @@ inline HWND findProgramWindow(const std::wstring& program) {
         LPARAM(&s));
     return s.found;
 }
-#if JURAIC_REALGAME_MEMORY
-// The window of a program whose file is the build of the real game read by its memory
-// (realgame::verifiedFieldProgramFile14), the largest inside (nullptr: none). The file of each program is read once.
+// The window of a program whose file is the real game's build (realgame::pickGameWindow14), the largest inside
+// (nullptr: none): the only window the mode reads, with or without the memory read.
 inline HWND findVerifiedGameWindow() {
     struct Search {
-        HWND found = nullptr;
-        long area = 0;
-        std::vector<std::pair<std::wstring, bool>> programs;
+        std::vector<HWND> windows;
+        std::vector<realgame::GameWindowCandidate14> candidates;
     } s;
     EnumWindows(
         [](HWND w, LPARAM data) -> BOOL {
             auto& s = *reinterpret_cast<Search*>(data);
             RECT inside{};
             if (!gameLikeWindow(w, inside)) return TRUE;
-            const std::wstring program = windowProgram(w);
-            if (program.empty()) return TRUE;
-            bool verified = false, known = false;
-            for (const auto& [name, good] : s.programs)
-                if (_wcsicmp(name.c_str(), program.c_str()) == 0) verified = good, known = true;
-            if (!known) s.programs.emplace_back(program, verified = realgame::verifiedFieldProgramFile14(program));
-            const long area = long(inside.right) * long(inside.bottom);
-            if (verified && area > s.area) s.found = w, s.area = area;
+            s.windows.push_back(w);
+            s.candidates.push_back({windowProgram(w), long(inside.right) * long(inside.bottom)});
             return TRUE;
         },
         LPARAM(&s));
-    return s.found;
+    const int found = realgame::pickGameWindow14(s.candidates);
+    return found < 0 ? nullptr : s.windows[size_t(found)];
 }
-#endif
 
 struct RealGameMode {
     enum Row { ROW_LEVEL,
@@ -177,7 +170,7 @@ struct RealGameMode {
         stopPlaying(), stopPress();
         style = settingsStyle ? 1 : 0;
         level = settingsLevel < 1 ? 1 : settingsLevel > juraic::ai::LAST_LEVEL ? juraic::ai::LAST_LEVEL : settingsLevel;
-        stopReading();
+        stopReading("the mode is opened");
     }
     void useSettingsEx(bool selected) {
         ex = !style && selected;
@@ -204,6 +197,7 @@ struct RealGameMode {
             // (the screen, the memory under the pictures, the memory first without and with the cancels; changed while
             //  the AI plays, the AI stops and is begun again by whoever shows the screen: restartWanted)
             source=((source+by)%SOURCES+SOURCES)%SOURCES;
+            clearPadSeat2();
             if(playing){stopPlaying();restartWanted=true;}
             memoryEnabled=source==SOURCE_UNDER;memory.enabled(memoryEnabled);follow.clearMemoryFields();memoryUsed=false;
         }
@@ -248,6 +242,25 @@ struct RealGameMode {
     RealPad pad;
     realgame::Driver driver;
     bool playing = false; // the AI plays 2P
+    // A round under way while Juraic plays: a pair of the round seen in the pictures, or the memory bound in a round.
+    // The keys of this program's window are then only Esc (roundKeys, play/realgame_round_keys.h).
+    bool roundUnderway() {
+        const Hold hold(state);
+        if (reading != Reading::On || !playing) return false;
+        bool underway = tracker.side[0].pair.seen || tracker.side[1].pair.seen;
+#if JURAIC_REALGAME_MEMORY
+        if (primaryPlaying) {
+            const auto status = primary.status();
+            underway = underway || (status.reader.state == "bound" && status.round);
+        }
+#endif
+        return underway;
+    }
+    realgame::RoundKeys roundKeys;
+    void note(const std::string& line) {
+        const Hold hold(state);
+        if (record.isOpen()) record.event(tracker.frame, line);
+    }
 
     // A press of a button of the pad, asked for to pick it for 2P in the real game's menus (there a pad becomes 2P by a
     // press of its own): PRESS_WAIT frames after it is asked, the button is held PRESS_HOLD frames. In the wait the
@@ -264,7 +277,20 @@ struct RealGameMode {
     // The real game's menus read from its screen (play/realgame_menu.h): the pad of 2P presses A where 2P has to pick
     // its row, its character and its way of play, so that the person need not.
     // Keyboard menu confirmation is shared and cannot be sent to just the second seat.
-    bool automaticMenuInput() const { return !pad.byKeys(); }
+    // By keys only once the screen of the players has shown that the keyboard is 2P's alone (realgame::KeyboardSeat2).
+    realgame::KeyboardSeat2 keyboardSeat2;
+    bool automaticMenuInput() const { return !pad.byKeys() || keyboardSeat2.open(tracker.frame); }
+    // By the virtual pad: A on the screen of the characters only once the screen of the players has shown the virtual pad
+    // as the one pad of 2P (realgame::VirtualPadSeat2). `otherPads`: the pads other than the virtual one this program
+    // counts (-1: not known), set by its frames.
+    std::atomic<int> otherPads{-1};
+    realgame::VirtualPadSeat2 virtualPadSeat2;
+    bool padSeat2CharacterPress = false;
+    int otherPadsForSeat2() const { return pad.running() && pad.xinputSlot() >= 0 ? otherPads.load() : -1; }
+    void clearPadSeat2() {
+        virtualPadSeat2 = {};
+        if (padSeat2CharacterPress) stopPress();
+    }
     bool padOnReading = true; // the pad is plugged in as reading begins (a test of the reading alone plugs in none)
     const realgame::MenuLayout menus = realgame::measuredMenus();
     realgame::Menu menu = realgame::Menu::None; // as last read
@@ -338,7 +364,7 @@ struct RealGameMode {
                 // (a press asked for by hand comes first: the menus; and while the driver of the pictures has taken
                 //  over, the pad is its own. Buttons held back so are told so: the play sends them again with the next
                 //  sample, so that the pad has the play's buttons as soon as it is the play's again)
-                return realgame::pressShared14(handPress.load() || primaryFallback.load(), [&] { return pad.press(b); });
+                return realgame::pressShared14(handPress.load() || primaryFallback.load(), [&] { return pad.press(b, true); });
             };
             spareAgent = std::move(spare), primaryFallback = false, primaryLost = 0;
             primary.notice = [this] { return std::array<int, 2>{noticeShown[0].load(), noticeShown[1].load()}; };
@@ -429,6 +455,7 @@ struct RealGameMode {
         if (pressLeft >= 0) pad.hold(0);
         pressLeft = -1;
         presser.cancel();
+        padSeat2CharacterPress = false;
 #if JURAIC_REALGAME_MEMORY
         handPress = false;
         primary.resend(); // (the pad was the press's: the play's buttons go to it again)
@@ -438,7 +465,7 @@ struct RealGameMode {
     // (stopPlaying and stopPress only let its buttons go): a pad pulled out and plugged in again is a new pad to the
     // real game, which no longer has it as the pad of 2P.
     void leave() {
-        stopReading();
+        stopReading("the mode is left");
         const Hold hold(state);
         stopPlaying(), stopPress();
         pad.stop();
@@ -452,16 +479,21 @@ struct RealGameMode {
         diagnosticGateCalls=0;int64_t diagnosticDriverTime=0;
 #if JURAIC_REALGAME_MEMORY
         refreshMemory();
+        noteKeys(now);
 #endif
         const auto diagnosticRefreshEnd=juraic::inputdiag::clock();
         realgame::PadRecord held{now, 0, 0, 0};
+        // (the A of the virtual pad on the screen of the characters: let go as soon as that screen or what confirmed the
+        //  pad's seat is gone)
+        if (padSeat2CharacterPress && (pressLeft < 0 || why == 3 || menu != realgame::Menu::Characters ||
+            virtualPadSeat2.menuForPress(menu, otherPadsForSeat2(), now) != realgame::Menu::Characters)) stopPress();
         realgame::SentRecord sent{0, 0, why};
         if (pressLeft >= 0) {
             --pressLeft;
             const USHORT buttons = pressLeft >= 0 && pressLeft < PRESS_HOLD ? pressBits : USHORT(0);
             const bool delivered = pad.hold(buttons);
             if (buttons) presser.noteDelivery(delivered);
-            if (pressLeft < 0) presser.cancel();
+            if (pressLeft < 0) presser.cancel(), padSeat2CharacterPress = false;
             held.by = 2;
 #if JURAIC_REALGAME_MEMORY
             handPress = pressLeft >= 0;
@@ -513,18 +545,14 @@ struct RealGameMode {
     }
 
     // ---- the reading of the real game's screen ----
-    // Off; Choosing: the person is to bring the real game's window to the front (the window that comes to the front
-    // is the one read); On: its pictures are read.
+    // Off; Choosing: the window of the real game's build is looked for until it is there; On: its pictures are read.
     enum class Reading { Off, Choosing, On };
     Reading reading = Reading::Off;
-    // The real game's window is found by this program as the screen of the mode opens (autoRead): the window of the
-    // program read last time (WINDOW_FILE in the folder of one's own files), otherwise the window the person brings to
-    // the front, of the shape of the real game's (16:9). A window read is the real game's once a menu of it or a round
-    // has been read (confirmed: its program is kept in WINDOW_FILE); one in which neither is read for NOT_THE_GAME frames
-    // is let go, and another is looked for. With the memory read, only the real game's own build is kept in WINDOW_FILE
-    // and a program kept there that is not is passed over: the window of the real game's build is found by itself, as
-    // the mode opens and while the person is to bring a window to the front (findVerifiedGameWindow).
-    static constexpr const wchar_t* WINDOW_FILE = L"realgame_window.txt";
+    // The real game's window is found by this program as the screen of the mode opens (autoRead) and twice a second
+    // until it is there: only the window of the real game's own build, with or without the memory read
+    // (findVerifiedGameWindow); no window is chosen for being in front, and no program is written down. A window read
+    // is the real game's once a menu of it or a round has been read (confirmed); one in which neither is read for
+    // NOT_THE_GAME frames is let go, and another is looked for.
     // The way the buttons go to the real game as it was last chosen (RealPad::WAY_RECORD_NAMES), in the same folder.
     static constexpr const wchar_t* INPUT_FILE = L"realgame_input.txt";
     static constexpr int NOT_THE_GAME = 20 * 60;
@@ -571,6 +599,8 @@ struct RealGameMode {
     void changeWay(int to) {
         const Hold hold(state);
         const bool played = playing;
+        clearPadSeat2();
+        otherPads = -1;
         if (playing) stopPlaying();
         stopPress();
         pad.setWay(to);
@@ -582,6 +612,19 @@ struct RealGameMode {
     }
     realgame::PrimaryDrive14 primary;
     bool primaryPlaying = false;  // the AI plays by the memory first
+    // The keys not sent for the real game's window not being in front, and the times it was brought there: written to
+    // the record as they change, a second apart at the most often.
+    long keysAwayNoted = 0, keysBroughtNoted = 0;
+    int64_t keysNotedAt = -1000000;
+    void noteKeys(int64_t now) {
+        if (!primaryPlaying || !record.isOpen() || !pad.byKeys()) return;
+        const long away = pad.keys.away.load(), brought = pad.keys.brought.load();
+        if ((away != keysAwayNoted || brought != keysBroughtNoted) && (now - keysNotedAt >= 60 || now < keysNotedAt)) {
+            record.event(now, "keys: not sent with the real game's window not in front " + std::to_string(away) +
+                                  " times, the window brought to the front " + std::to_string(brought) + " times (in all)");
+            keysAwayNoted = away, keysBroughtNoted = brought, keysNotedAt = now;
+        }
+    }
     // The play by the memory first has no seats to read (a round whose objects are not found, another version of the
     // program) while the pictures show 2P with a pair in its hands: after PRIMARY_LOST such frames the driver of the
     // pictures takes over with the spare agent (primaryFallback), and gives the pad back once both seats are read in a
@@ -594,14 +637,18 @@ struct RealGameMode {
     std::unique_ptr<juraic::ai::Agent> spareAgent;
     void watchPrimary() {
         const auto s = primary.status();
+        const auto now = realgame::PrimaryRuntime14::clockUs();
         // (bound, and the seat read in a sample of late: a reader stays bound for seconds while it reads nothing)
-        if (s.cpuSeat || (s.reader.state == "bound" && realgame::primarySeatFresh14(s.seatReadUs, realgame::PrimaryRuntime14::clockUs()))) primaryLost = 0;
+        if (s.cpuSeat || (s.reader.state == "bound" && realgame::primarySeatFresh14(s.seatReadUs, now))) primaryLost = 0;
         else if (tracker.side[driver.me].inHand) ++primaryLost;
         if (primaryLost < PRIMARY_LOST || !spareAgent) return;
+        // (what the reading had as the driver of the pictures takes over, for the record)
+        const std::string detail = "seat read " + (s.seatReadUs && now >= s.seatReadUs ? std::to_string(now - s.seatReadUs) : std::string("-1")) +
+                                   " us ago, " + std::to_string(primaryLost) + " checks without the seat";
         beginDriver(std::move(spareAgent));
         primaryFallback = true, primaryLost = 0, ++primaryFallbacks;
         pad.press(0);
-        record.event(tracker.frame, "the memory is not read (" + s.reader.state + ") and " + seatName() + " has a pair in its hands: the driver of the pictures takes over");
+        record.event(tracker.frame, "the memory is not read (" + s.reader.state + ") and " + seatName() + " has a pair in its hands: the driver of the pictures takes over (" + detail + ")");
     }
     // The driver of the pictures has taken over: true once the memory is read again in a round - the driver stops, its
     // agent is the spare one again, and the pad is the memory's play's.
@@ -706,6 +753,7 @@ struct RealGameMode {
         pad.aim(w, windowProgram(w)); // (keys go to this window, and are those of this program's settings)
         if (padOnReading && !pad.running() && !pad.start(padError)) padError = L"入力方式を開始できません: " + padError;
         menu = realgame::Menu::None, presser = realgame::MenuPresser{};
+        keyboardSeat2 = {};
         const realgame::Layout table = layout; // (the capture's own copy: it reads on its thread)
         recordError.clear();
         const std::time_t now = std::time(nullptr);
@@ -742,10 +790,16 @@ struct RealGameMode {
         return started;
     }
     // (the threads of the capture and of the play end first, this holding nothing they wait for)
-    void stopReading() {
+    void stopReading(const char* why = "a reading begins anew") {
+        {
+            const Hold hold(state);
+            if (reading == Reading::On && record.isOpen()) record.event(tracker.frame, std::string("the reading stops: ") + why);
+        }
         capture.stop();
         stopPlayer();
         const Hold hold(state);
+        clearPadSeat2();
+        otherPads = -1;
         if (playing) stopPlaying();
 #if JURAIC_REALGAME_MEMORY
         memory.stop();follow.clearMemoryFields();memoryUsed=false;
@@ -869,6 +923,10 @@ private:
         int width, height;
         realgame::Menu menu;
         int64_t shown, came, read; // the time it was shown (as the capture gives it), came in, was read (clockTime)
+        bool keyboardSeat2 = false; // (realgame::keyboardAssignedToSeat2)
+        bool padSeat2 = false;      // the screen of the players with a pad in the row of 2P
+        // (realgame::playersScreen, realgame::virtualPadShownInSeat2; a screen read that is none of those menus)
+        bool playersForPadSeat2 = false, solePadShownInSeat2 = false, leftPadSeat2Menus = false;
     };
     // Which pictures the play follows and when it drives the pad (play/realgame_pace.h), and the time the pad is to be
     // driven by when no picture comes (for the wait of the thread of the play, which takes `lock` and not `state`).
@@ -935,10 +993,31 @@ private:
             if (t.menu != menu) record.event(frame, std::string("menu: ") + realgame::menuName(t.menu));
             menu = t.menu;
             menuFor = menu == realgame::Menu::None ? 0 : menuFor + 1;
+            const bool seat2WasOpen = keyboardSeat2.open(frame);
+            keyboardSeat2.step(t.keyboardSeat2, t.padSeat2, menu == realgame::Menu::Characters || menu == realgame::Menu::Decided, frame);
+            if (!pad.byKeys()) {
+                if (t.leftPadSeat2Menus) clearPadSeat2();
+                virtualPadSeat2.step(menu, t.playersForPadSeat2, t.solePadShownInSeat2, otherPadsForSeat2(), frame);
+            }
+            // (an assignment read anew: the presses of its screen of the characters begin anew)
+            if (!seat2WasOpen && keyboardSeat2.open(frame)) {
+                presser = realgame::MenuPresser{};
+                record.event(frame, "the screen of the players: the keyboard is 2P's alone");
+            }
         }
         // (in the menus the pad of 2P presses A where 2P has to; a press asked for by hand comes first)
-        if (!now.empty() && automaticMenuInput() && pad.running() && pressLeft < 0 && presser.step(menu)) {
+        // (by keys never to take a row of the screen of the players, only with the game in front, and twice at the most)
+        auto menuForPress = pad.byKeys() && menu == realgame::Menu::PlayersWaiting ? realgame::Menu::None : menu;
+        // (by the virtual pad, on the screen of the characters only once the pad is known to be 2P's)
+        if (!pad.byKeys()) menuForPress = virtualPadSeat2.menuForPress(menuForPress, otherPadsForSeat2(), pace.last());
+        if (!now.empty() && automaticMenuInput() && pad.running() && pressLeft < 0 &&
+            (!pad.byKeys() || (GetForegroundWindow() == capture.window() && presser.presses < 2)) &&
+            presser.step(menuForPress)) {
             pressLeft = PRESS_HOLD, pressBits = XUSB_GAMEPAD_A;
+            padSeat2CharacterPress = !pad.byKeys() && menuForPress == realgame::Menu::Characters;
+#if JURAIC_REALGAME_MEMORY
+            handPress = true; // (the thread of the play by the memory first does not let the key go)
+#endif
             record.event(now.back().frame, std::string("the pad of 2P presses A: ") + realgame::menuName(menu));
         }
     }
@@ -1064,6 +1143,11 @@ private:
         const int64_t came = clockTime();
         Taken t{realgame::read(p, table), realgame::frameShown(time), p.width, p.height, realgame::readMenu(p, menuTable), time, came, 0};
         t.read = clockTime();
+        t.keyboardSeat2 = realgame::keyboardAssignedToSeat2(p, menuTable);
+        t.padSeat2 = (t.menu == realgame::Menu::Players || t.menu == realgame::Menu::PlayersWaiting) && realgame::allNear(p, menuTable.padded, menuTable.distance);
+        t.playersForPadSeat2 = realgame::playersScreen(p, menuTable);
+        t.solePadShownInSeat2 = realgame::virtualPadShownInSeat2(p, menuTable);
+        t.leftPadSeat2Menus = t.menu == realgame::Menu::None && !t.playersForPadSeat2 && realgame::mainMenuScreen(p);
         record.offer(p, t.frame);
         if (DEBUG_PARTS) film.take(p, t.frame, t.reading, table), topFilm.take(p, t.frame, t.reading, table);
         std::lock_guard<std::mutex> hold(lock);

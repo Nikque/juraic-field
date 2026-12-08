@@ -294,7 +294,7 @@ static void testRule() {
     with.start(rules, 1);
     check(!without.timing.landThenLock && !without.timing.firstOwnLanding && without.timing.turnLockFrames == 0, "a round without the rule has rules of the other model");
     check(with.timing.landThenLock && with.timing.firstOwnLanding && with.timing.restBoth && with.timing.turnDropsRest && with.timing.turnLockFrames == 7 &&
-              with.timing.lockWait == 6 && !with.timing.readyOnGround && with.timing.quickFallFrames == 8 && with.timing.quickFallUpOnly,
+              with.timing.lockWait == LOCK_WAIT_FLOOR && without.timing.lockWait == LOCK_WAIT_FLOOR && !with.timing.readyOnGround && with.timing.quickFallFrames == 8 && with.timing.quickFallUpOnly,
           "a round with the rule has not the rules read off the records of the real game");
     check(with.timing.landFrames == without.timing.landFrames && with.timing.lockGain == without.timing.lockGain, "the rule changes the frame counts of the round");
     // (a pair dropped with the down button: locked in the frame it lands without the rule, a frame later with it)
@@ -476,7 +476,7 @@ static void testRecordedTurns() {
             stepPair(p, g, uint8_t(v.buttons), t);
         }
         check(p.locked, "実機記録と固定のフレームが一致");
-        check(int(std::size(frames)) + std::max(t.landFrames - restedFrames(p,t), t.lockWait) + t.nextFrames == 52, "実機記録と次の組までの時間が一致");
+        check(int(std::size(frames)) + t.landAfterLock(restedFrames(p, t)) + t.checkFrames + t.nextFrames == 52, "実機記録と次の組までの時間が一致");
     }
     {
         // 20261117-162513/primary-2 r0 p29: 実機で記録した盤面・入力・位置・固定。
@@ -514,7 +514,7 @@ static void testRecordedTurns() {
             stepPair(p, g, uint8_t(v.buttons), t);
         }
         check(p.locked, "実機記録と固定のフレームが一致");
-        check(int(std::size(frames)) + std::max(t.landFrames - restedFrames(p,t), t.lockWait) + t.nextFrames == 40, "実機記録と次の組までの時間が一致");
+        check(int(std::size(frames)) + t.landAfterLock(restedFrames(p, t)) + t.checkFrames + t.nextFrames == 40, "実機記録と次の組までの時間が一致");
     }
     {
         // 20261117-162513/primary-2 r6 p27: 実機で記録した盤面・入力・位置・固定。
@@ -552,7 +552,7 @@ static void testRecordedTurns() {
             stepPair(p, g, uint8_t(v.buttons), t);
         }
         check(p.locked, "実機記録と固定のフレームが一致");
-        check(int(std::size(frames)) + std::max(t.landFrames - restedFrames(p,t), t.lockWait) + t.nextFrames == 46, "実機記録と次の組までの時間が一致");
+        check(int(std::size(frames)) + t.landAfterLock(restedFrames(p, t)) + t.checkFrames + t.nextFrames == 46, "実機記録と次の組までの時間が一致");
     }
     {
         // 20261117-162513/primary-2 r6 p41: 実機で記録した盤面・入力・位置・固定。
@@ -590,7 +590,7 @@ static void testRecordedTurns() {
             stepPair(p, g, uint8_t(v.buttons), t);
         }
         check(p.locked, "実機記録と固定のフレームが一致");
-        check(int(std::size(frames)) + std::max(t.landFrames - restedFrames(p,t), t.lockWait) + t.nextFrames == 41, "実機記録と次の組までの時間が一致");
+        check(int(std::size(frames)) + t.landAfterLock(restedFrames(p, t)) + t.checkFrames + t.nextFrames == 41, "実機記録と次の組までの時間が一致");
     }
     {
         // 20261117-162513/primary-2 r8 p42: 実機で記録した盤面・入力・位置・固定。
@@ -621,7 +621,7 @@ static void testRecordedTurns() {
             stepPair(p, g, uint8_t(v.buttons), t);
         }
         check(p.locked, "実機記録と固定のフレームが一致");
-        check(int(std::size(frames)) + std::max(t.landFrames - restedFrames(p,t), t.lockWait) + t.nextFrames == 35, "実機記録と次の組までの時間が一致");
+        check(int(std::size(frames)) + t.landAfterLock(restedFrames(p, t)) + t.checkFrames + t.nextFrames == 35, "実機記録と次の組までの時間が一致");
     }
     {
         // 20261117-162513/primary-2 r9 p7: 実機で記録した盤面・入力・位置・固定。
@@ -655,7 +655,7 @@ static void testRecordedTurns() {
             stepPair(p, g, uint8_t(v.buttons), t);
         }
         check(p.locked, "実機記録と固定のフレームが一致");
-        check(int(std::size(frames)) + std::max(t.landFrames - restedFrames(p,t), t.lockWait) + t.nextFrames == 37, "実機記録と次の組までの時間が一致");
+        check(int(std::size(frames)) + t.landAfterLock(restedFrames(p, t)) + t.checkFrames + t.nextFrames == 37, "実機記録と次の組までの時間が一致");
     }
     {
         // 20261117-162513/primary-2 r11 p34: 実機で記録した盤面・入力・位置・固定。
@@ -690,7 +690,7 @@ static void testRecordedTurns() {
             stepPair(p, g, uint8_t(v.buttons), t);
         }
         check(p.locked, "実機記録と固定のフレームが一致");
-        check(int(std::size(frames)) + std::max(t.landFrames - restedFrames(p,t), t.lockWait) + t.nextFrames == 43, "実機記録と次の組までの時間が一致");
+        check(int(std::size(frames)) + t.landAfterLock(restedFrames(p, t)) + t.checkFrames + t.nextFrames == 43, "実機記録と次の組までの時間が一致");
     }
     {
         // 20261117-162513/primary-2 r11 p46: 実機で記録した盤面・入力・位置・固定。
@@ -758,7 +758,7 @@ static void testRecordedTurns() {
             stepPair(p, g, uint8_t(v.buttons), t);
         }
         check(p.locked, "実機記録と固定のフレームが一致");
-        check(int(std::size(frames)) + std::max(t.landFrames - restedFrames(p,t), t.lockWait) + t.nextFrames == 77, "実機記録と次の組までの時間が一致");
+        check(int(std::size(frames)) + t.landAfterLock(restedFrames(p, t)) + t.checkFrames + t.nextFrames == 77, "実機記録と次の組までの時間が一致");
     }
     {
         // 20261117-162513/primary-2 r11 p47: 実機で記録した盤面・入力・位置・固定。
@@ -884,7 +884,7 @@ static void testRecordedTurns() {
             stepPair(p, g, uint8_t(v.buttons), t);
         }
         check(p.locked, "実機記録と固定のフレームが一致");
-        check(int(std::size(frames)) + std::max(t.landFrames - restedFrames(p,t), t.lockWait) + t.nextFrames == 50, "実機記録と次の組までの時間が一致");
+        check(int(std::size(frames)) + t.landAfterLock(restedFrames(p, t)) + t.checkFrames + t.nextFrames == 50, "実機記録と次の組までの時間が一致");
     }
     {
         // 20261117-135519/primary r3 p32: 実機で記録した盤面・入力・位置・固定。
@@ -922,7 +922,7 @@ static void testRecordedTurns() {
             stepPair(p, g, uint8_t(v.buttons), t);
         }
         check(p.locked, "実機記録と固定のフレームが一致");
-        check(int(std::size(frames)) + std::max(t.landFrames - restedFrames(p,t), t.lockWait) + t.nextFrames == 46, "実機記録と次の組までの時間が一致");
+        check(int(std::size(frames)) + t.landAfterLock(restedFrames(p, t)) + t.checkFrames + t.nextFrames == 46, "実機記録と次の組までの時間が一致");
     }
     {
         // 20261117-134022/primary-26 r5 p34: 実機で記録した盤面・入力・位置・固定。
@@ -976,7 +976,7 @@ static void testRecordedTurns() {
             stepPair(p, g, uint8_t(v.buttons), t);
         }
         check(p.locked, "実機記録と固定のフレームが一致");
-        check(int(std::size(frames)) + std::max(t.landFrames - restedFrames(p,t), t.lockWait) + t.nextFrames == 38, "実機記録と次の組までの時間が一致");
+        check(int(std::size(frames)) + t.landAfterLock(restedFrames(p, t)) + t.checkFrames + t.nextFrames == 38, "実機記録と次の組までの時間が一致");
     }
     {
         // 20261117-135519/primary r0 p22: 実機で記録した盤面・入力・位置・固定。
@@ -1011,7 +1011,7 @@ static void testRecordedTurns() {
             stepPair(p, g, uint8_t(v.buttons), t);
         }
         check(p.locked, "実機記録と固定のフレームが一致");
-        check(int(std::size(frames)) + std::max(t.landFrames - restedFrames(p,t), t.lockWait) + t.nextFrames == 44, "実機記録と次の組までの時間が一致");
+        check(int(std::size(frames)) + t.landAfterLock(restedFrames(p, t)) + t.checkFrames + t.nextFrames == 44, "実機記録と次の組までの時間が一致");
     }
     {
         // 20261117-135519/primary r3 p65: 実機で記録した盤面・入力・位置・固定。
@@ -1044,7 +1044,7 @@ static void testRecordedTurns() {
             stepPair(p, g, uint8_t(v.buttons), t);
         }
         check(p.locked, "実機記録と固定のフレームが一致");
-        check(int(std::size(frames)) + std::max(t.landFrames - restedFrames(p,t), t.lockWait) + t.nextFrames == 41, "実機記録と次の組までの時間が一致");
+        check(int(std::size(frames)) + t.landAfterLock(restedFrames(p, t)) + t.checkFrames + t.nextFrames == 41, "実機記録と次の組までの時間が一致");
     }
     {
         // 20261117-135519/primary r3 p68: 実機で記録した盤面・入力・位置・固定。
@@ -1075,14 +1075,15 @@ static void testRecordedTurns() {
             stepPair(p, g, uint8_t(v.buttons), t);
         }
         check(p.locked, "実機記録と固定のフレームが一致");
-        check(int(std::size(frames)) + std::max(t.landFrames - restedFrames(p,t), t.lockWait) + t.nextFrames == 39, "実機記録と次の組までの時間が一致");
+        check(int(std::size(frames)) + t.landAfterLock(restedFrames(p, t)) + t.checkFrames + t.nextFrames == 39, "実機記録と次の組までの時間が一致");
     }
 }
 
 // ---- the estimate of a pair that lies (Timing::fallOnGround, the rules of the records) ----
 // A pair that has lain thirteen frames on a ledge one row high, its clock of the landing running (ownFrames 14), moved off
 // it with the down button: the step its fall came to while it lay is made in the frame of the move, it lands in the third
-// frame and locks in the fourth - over in ten frames. The estimate counts on no more, and a search with ten frames finds it.
+// frame and locks in the fourth, then the rest of its landing (Timing::landAfterLock). The estimate counts on no more, and a
+// search with that limit finds it.
 static void testGroundCountBound() {
     const Timing t = recordedRules(Timing{});
     for (const bool mirror : {false, true}) {
@@ -1096,14 +1097,17 @@ static void testGroundCountBound() {
         const uint8_t side = mirror ? BTN_LEFT : BTN_RIGHT;
         const std::vector<uint8_t> buttons = {uint8_t(side | BTN_DOWN), BTN_DOWN, BTN_DOWN, BTN_DOWN};
         const std::string where = mirror ? " (列3の段から列2へ)" : " (列2の段から列3へ)";
-        check(ai::FastestSearch::ends(g, p, buttons, t, 100) == 10, "段を下りる4フレームの入力が10フレームで終わらない" + where);
+        PairControl q = p;
+        for (const uint8_t b : buttons) stepPair(q, g, b, t);
+        const int over = int(buttons.size()) + t.landAfterLock(restedFrames(q, t)); // (the lock in the fourth frame, then the landing)
+        check(q.locked && ai::FastestSearch::ends(g, p, buttons, t, 100) == over, "段を下りる4フレームの入力が固定と着地で終わらない" + where);
         ai::FastestSearch search;
         const int estimate = search.estimate(g, p, target, t, 100);
-        check(estimate <= 10, "接地中に数えた落下を見積もりが数えない: " + std::to_string(estimate) + where);
+        check(estimate <= over, "接地中に数えた落下を見積もりが数えない: " + std::to_string(estimate) + where);
         std::vector<uint8_t> found;
         int soft = 0, end = 0;
-        const bool ok = search.find(g, p, target, t, 100, 10, found, soft, end);
-        check(ok && end == 10, "上限10フレームで最速の経路が見つからない" + where);
+        const bool ok = search.find(g, p, target, t, 100, over, found, soft, end);
+        check(ok && end == over, "上限のフレームで最速の経路が見つからない" + where);
     }
     std::cout << "接地中に数えた落下: 段を下りる組の見積もりが下限\n";
 }

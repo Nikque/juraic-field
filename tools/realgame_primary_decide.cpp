@@ -93,7 +93,12 @@ static GameField fieldOf(const std::string& digits) {
     return g;
 }
 
-// The boards of boards.bin as they stood at `serial`: the cells of each table (84 digits), by its address.
+static bool recordedField(const std::string& digits) {
+    return digits.size() == 84 && digits.find_first_not_of("0123456") == digits.npos;
+}
+
+// The boards of boards.bin as they stood at `serial`: the cells of each table (84 digits), by its address. A table
+// whose last row at `serial` is not a board is left out (not taken as the board it held before).
 static std::map<uint64_t, std::string> boardsAt(const std::string& folder, long long serial) {
     std::map<uint64_t, std::string> latest;
     std::ifstream in(folder + "/boards.bin", std::ios::binary);
@@ -101,11 +106,15 @@ static std::map<uint64_t, std::string> boardsAt(const std::string& folder, long 
     while (in.read(rec.data(), std::streamsize(rec.size()))) {
         uint64_t at = 0, address = 0;
         std::memcpy(&at, rec.data(), 8), std::memcpy(&address, rec.data() + 24, 8);
-        if ((long long)at > serial) continue;
+        if (serial < 0 || at > static_cast<uint64_t>(serial)) continue;
         std::string cells;
         for (int r = 0; r < 14; ++r)
-            for (int x = 0; x < 6; ++x) cells.push_back(char('0' + (uint8_t(rec[size_t(32 + r * 32 + x * 4)]) & 255)));
-        latest[address] = cells;
+            for (int x = 0; x < W; ++x) {
+                const auto colour = uint8_t(rec[size_t(32 + r * 32 + x * 4)]);
+                cells.push_back(colour <= GARBAGE ? char('0' + colour) : '?');
+            }
+        if (recordedField(cells)) latest[address] = std::move(cells);
+        else latest.erase(address);
     }
     return latest;
 }
@@ -299,10 +308,7 @@ int main(int argc, char** argv) {
         if (!shown[size_t(i)]) count = i;
     if (count <= put) return std::cout << "the pair to come is not in the rows of the round\n", 1;
 
-    const auto validField = [](const std::string& cells) {
-        return cells.size() == 84 && cells.find_first_not_of("0123456") == cells.npos;
-    };
-    if (!validField(at->field)) return std::cerr << "own field is missing from this frame\n", 1;
+    if (!recordedField(at->field)) return std::cerr << "own field is missing from this frame\n", 1;
     const GameField mine = fieldOf(at->field);
     GameField other;
     {
@@ -319,7 +325,7 @@ int main(int argc, char** argv) {
         // (the other seat's table: the one the seats were bound to then; not told, any table that is not the own)
         const uint64_t his = boundBoard(folder, otherRow->us, 1 - me);
         for (const auto& [address, cells] : boards)
-            if ((his ? address == his : address != own) && validField(cells)) other = fieldOf(cells), found = true;
+            if ((his ? address == his : address != own) && recordedField(cells)) other = fieldOf(cells), found = true;
         if (!his) std::cout << "(the board the other seat was bound to is not told by primary-reader.tsv: a table of boards.bin that is not the own)\n";
         if (!found) return std::cout << "boards.bin has no table of the other seat at serial " << otherRow->serial << "\n", 1;
         if (bestSame != 84) std::cout << "(the own table of boards.bin is not as the field of the row: " << bestSame << " of 84 cells the same)\n";

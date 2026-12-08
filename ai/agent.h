@@ -116,7 +116,6 @@ public:
     const std::vector<int>* lateScript = nullptr;
     int64_t rerouted = 0;   // pairs whose chosen placement had no path from where they appeared, and that went to another (for tools)
     int64_t steered = 0;    // pairs sent to the nearest placement they could still reach, no way leading to the chosen one any more (steer, a late choice; for tools)
-    int64_t steeredLow = 0; // ... of them, those a way through the 13th row still led to the chosen one (keepLow; for tools)
     // true: a placement is offered to choose() only when the pair has a path to it from where it
     // appears. (legalPlacements follows the rule of reach of core/reach.h; on a field with columns
     // twelve high it allows placements beyond them that InputPlanner finds no buttons for. Counted:
@@ -176,9 +175,6 @@ public:
     // The down button held only once the pair is turned and moved where it goes, and not while the choice is late
     // (InputPlanner::downWhenPlaced): for a pair whose field is not known for certain.
     bool downWhenPlaced = false;
-    // The ways keep the pairs below the 13th row and turn none quickly (InputPlanner::keepLow), and with pathCheck only
-    // placements reached so are chosen - when every one of those fills the 12th row of the third column, any reached.
-    bool keepLow = false;
     // No turn is pressed while a quick turn's lock lasts (InputPlanner::waitQuickLock).
     bool waitQuickLock = false;
     // No way to the placement chosen is lost by a frame its sender is not called in, when one with the down button held
@@ -225,8 +221,6 @@ public:
     uint8_t unsure13 = 0, unsure14 = 0;
     int seenAfter = 0;
     const InputPlanner& ways() const { return planner; } // (for tools: InputPlanner::sureWays and the others)
-    int64_t climbs = 0;    // pairs for which every placement reached below the 13th row filled it (for tools)
-    std::vector<int> climbing; // ... and the pairs whose ways were let go up into the 13th row so, by their number (for tools)
     int64_t againHeld = 0; // frames in which a pair went straight down for that reason
     int64_t againLevel = 0; // frames in which a pair was left alone, waiting for its second choice (holdLevel)
     int64_t againWays = 0; // ways of pairs in the air planned once more where a search begun for them had them (fastestAgain; for tools)
@@ -288,7 +282,6 @@ public:
         rng = Rng(seed, AGENT_STREAM);
         lateLog.clear();
         againLog.clear();
-        climbing.clear();
         path.buttons.clear();
         step = 0, last = 0, target = -1, idle = 0, appearedPair = -1, againAt = -1;
         heldRun[0] = heldRun[1] = 0;
@@ -337,7 +330,11 @@ public:
         }
         if (p.phase == Phase::Next && !p.field.dead()) {
             // (a pair whose colours are not known - not read on the screen of another program - is chosen once they are)
-            if (!thought && (p.wait == 1 || p.wait <= ahead) && o.mine().known(p.nextPair)) {
+            // (the own field busy only with what falls on it - garbage, the pair put landing: Observation::busyLeft without
+            //  busyChain -: begun as when its pair is nextFrames + 1 frames away, however many it still is)
+            const bool falling = o.busyLeft[o.me] > 0 && !o.busyChain[o.me];
+            const int away = falling ? std::min(p.wait, o.timing.nextFrames + 1) : p.wait;
+            if (!thought && (p.wait == 1 || away <= ahead) && o.mine().known(p.nextPair)) {
                 think(o);
             } else if (thought && !asked && o.mine().count() > shownAtThink) {
                 // The screen shows a pair the choice did not know. The second choice is made with what
@@ -360,6 +357,20 @@ public:
                 againAsIs = false;
             }
             if (second && secondHere(false)) {chosen = secondChoice;diagnosticMain=diagnosticSecond;diagnosticMainPair=diagnosticSecondPair;endSecond(0);} // (it takes the place of the first before the pair appears)
+            // (the picture ways: the way of the pair to come is made ahead once its placement is chosen -
+            //  InputPlanner::preparePicture)
+            if (InputPlanner::pictureAhead && fastestWays && tapHold == 2 && spareFrame && p.wait > 1 && thought && !pending &&
+                !revising && !second && made()) {
+                if (job.valid()) chosen = job.get();
+                if (chosen.id >= 0 && (legalPlacements(p.field) >> chosen.id & 1)) {
+                    const PairControl pose = appearingPair(p, o.rules, o.timing);
+                    const InputSettings settings = planner;
+                    planner.heldFor[0] = planner.heldFor[1] = 0; // (as a pair appears after the frames between pairs)
+                    const bool reverse = (exFlip || chosen.setup) && planner.canReverse(currentColors(o), true);
+                    planner.preparePicture(p.field, pose, o.timing, o.rules.speedPercent, chosen.id, p.nextPair + 1, reverse);
+                    static_cast<InputSettings&>(planner) = settings;
+                }
+            }
             // (the ways over soonest: the way of the pair to come is searched ahead once its placement is chosen)
             if (fastestWays && fastestAhead > 0 && p.wait > 1 && thought && !pending && !revising && !second && made()) {
                 if (job.valid()) chosen = job.get();
@@ -536,10 +547,12 @@ private:
     // The settings of the ways the planner makes.
     void tune() {
         planner.tapHold = tapHold, planner.heldFor[0] = tapsHeldFor[0], planner.heldFor[1] = tapsHeldFor[1], planner.downWhenPlaced = downWhenPlaced;
-        planner.keepLow = keepLow && lowWays;
         planner.waitQuickLock = waitQuickLock, planner.spareFrame = spareFrame;
         planner.fastest = fastestWays, planner.fastestStates = fastestStates, planner.fastestAhead = fastestAhead, planner.aheadWaits = fastestWaits;
         planner.unsure13 = unsure13, planner.unsure14 = unsure14, planner.seenAfter = seenAfter;
+        // (played live, the picture ways are made shorter only on the thread of InputPlanner::preparePicture: that search,
+        //  made on this thread, can take longer than the frame)
+        planner.pictureAsIs = thinking == Thinking::Free;
         for (WaysFrom& w : waysFrom) w.frame = -1;
     }
     // A way of the pair `from` on the own field to placement `id` (InputPlanner::plan), and one that holds where the
@@ -612,30 +625,22 @@ private:
         before.busyLeft[before.me] = 0;
         return before;
     }
-    // The placements choose() is offered for the pair `colors` (counted: a first choice, for climbs).
-    unsigned offered(const Observation& o, Pair colors, bool counted) {
+    // The placements choose() is offered.
+    unsigned offered(const Observation& o) {
         const Player& p = o.self();
         unsigned legal = legalPlacements(p.field);
-        lowWays = true;
         tune();
         if (legal && pathCheck) {
-            // (only a field with a column eleven high or more can stand in the pair's way - kept low, a quick turn is
-            //  needed between two higher columns anywhere)
+            // (only a field with a column eleven high or more can stand in the pair's way)
             int h[W], top = 0;
             p.field.heights(h);
             for (int x = 0; x < W; ++x) top = h[x] > top ? h[x] : top;
             // (a choice made in mid-air, ownPairInAir - a second choice, or the pair chosen anew: on any field, the pair
             //  may be below a column it would have to pass)
             const PairControl* air = ownPairInAir(o);
-            if (top >= 11 || keepLow || air) {
+            if (top >= 11 || air) {
                 const PairControl pair = air ? *air : spawnPair(o.timing);
-                unsigned reached = reachedFrom(o, pair, legal);
-                if (keepLow && !survives(p.field, reached, colors)) {
-                    lowWays = false, climbs += counted;
-                    letClimb(p.nextPair);
-                    tune();
-                    reached = reachedFrom(o, pair, legal);
-                }
+                const unsigned reached = reachedFrom(o, pair, legal);
                 if (reached) legal = reached;
             }
         }
@@ -648,17 +653,6 @@ private:
         for (int id = 0; id < PLACEMENTS; ++id)
             if ((legal >> id & 1) && wayTo(o, pair, id, there)) reached |= 1u << id;
         return reached;
-    }
-    // Does a placement of `ids` leave the 12th row of the third column empty once its chain has run?
-    static bool survives(const GameField& field, unsigned ids, Pair colors) {
-        for (int id = 0; id < PLACEMENTS; ++id) {
-            if (!(ids >> id & 1)) continue;
-            GameField g = field;
-            place(g, placement(id), colors);
-            runChain(g.f);
-            if (!g.dead()) return true;
-        }
-        return false;
     }
     // Observation::ownWayTarget, ownWayCheck: the pair in mid-air and its buttons, as they stand when a choice begins
     // (taken on the thread of frame(), read by the choice).
@@ -680,7 +674,7 @@ private:
         PairControl q = pair;
         int soft = 0;
         for (const uint8_t b : rest) soft += stepPair(q, p.field, b, o.timing, o.rules.speedPercent).dropBonus;
-        wayTarget = target, wayCheck = o.frame + end - 1, wayLock = o.frame + int64_t(rest.size()) - 1, waySoft = soft;
+        wayTarget = target, wayCheck = o.frame + end - 1 + o.timing.checkFrames, wayLock = o.frame + int64_t(rest.size()) - 1, waySoft = soft;
     }
     // Chooses the placement of the pair that appears next.
     void think(const Observation& o) {
@@ -691,7 +685,7 @@ private:
         askedFresh = secondBegun = false;
         const Player& p = o.self();
         const Pair colors = o.mine().pair(p.nextPair);
-        const unsigned legal = offered(o, colors, true);
+        const unsigned legal = offered(o);
         const auto diagnosticRequest=diagnosticMain=++diagnosticSerial;
         diagnosticMainPair=p.nextPair+1;
         inputdiag::trace.emit(inputdiag::THINK,{int64_t(diagnosticAgent),int64_t(diagnosticRound),int64_t(diagnosticRequest),
@@ -723,7 +717,7 @@ private:
     // The choice of that pair once more (again() said so). The first one stands until this one has come.
     void thinkAgain(const Observation& o) {
         if (job.valid()) chosen = job.get();
-        const unsigned legal = offered(o, coming, false);
+        const unsigned legal = offered(o);
         if (!legal || chosen.id < 0) return;
         ++againBegun;
         const auto diagnosticRequest=diagnosticSecond=++diagnosticSerial;
@@ -915,7 +909,6 @@ private:
         int64_t frame = -1;
         GameField field;
         PairControl from{};
-        bool low = false;
         unsigned asked = 0, has = 0, rise = 0; // (rise: the pair goes up at some frame of the way - rises())
         int frames[PLACEMENTS]{};
     };
@@ -924,13 +917,13 @@ private:
     bool wayFrom(const Observation& o, const PairControl& from, int id, int& frames, bool* up = nullptr) {
         WaysFrom* w = nullptr;
         for (WaysFrom& c : waysFrom)
-            if (c.frame == o.frame && c.low == planner.keepLow && c.from == from && c.field == o.self().field) {
+            if (c.frame == o.frame && c.from == from && c.field == o.self().field) {
                 w = &c;
                 break;
             }
         if (!w) {
             w = &waysFrom[waysNext], waysNext = (waysNext + 1) % 4;
-            w->frame = o.frame, w->field = o.self().field, w->from = from, w->low = planner.keepLow, w->asked = w->has = w->rise = 0;
+            w->frame = o.frame, w->field = o.self().field, w->from = from, w->asked = w->has = w->rise = 0;
         }
         if (!(w->asked >> id & 1)) {
             InputPath way;
@@ -964,6 +957,12 @@ private:
     // The buttons that bring `pair` to the placement chosen (waits for it).
     // fallen: the pair has been in the air without a choice (Free).
     void route(const Observation& o, const PairControl& pair, bool fallen = false) {
+        // (InputPlanner::pictureTurn: the pair as it appears takes a picture way made ahead for it)
+        struct PictureTurn {
+            int& turn;
+            ~PictureTurn() { turn = 0; }
+        } pictureTurn{planner.pictureTurn};
+        planner.pictureTurn = fallen ? 0 : o.self().nextPair + 1;
         if (job.valid()) chosen = job.get(); // (kept: a second choice in the air stands on it)
         if (takeShortClear(o, pair, chosen, diagnosticMain, fallen ? 1 : 0)) {
             thought = false;
@@ -1013,40 +1012,22 @@ private:
         if (id >= 0) reach(o, pair, id, legal,1);
     }
     // The way of `pair` to placement `id` (one of `legal`). No way leads there any more - the choice came, or the pair was
-    // put right, when it had fallen behind a column -: to the placement nearest to it; none: down where it is. Kept below
-    // the 13th row (keepLow) and finding no way at all: any way.
+    // put right, when it had fallen behind a column -: to the placement nearest to it; none: down where it is.
     void reach(const Observation& o, const PairControl& pair, int id, unsigned legal,int diagnosticReason=3) {
-        const Player& p = o.self();
-        for (;;) {
-            int reached = id;
-            if (planTarget(o, pair, reached, path, targetSetup && !second, legal)) {
-                const int previous=target;target = reached;
-                diagnosticTarget(o,diagnosticReason,diagnosticSelected,previous);
-                return;
-            }
-            const int best = nearest(o, pair, id, path);
-            if (best >= 0) {
-                const int previous=target;target = best, ++steered;
-                targetSetup = false;
-                diagnosticTarget(o,4,diagnosticSelected,previous);
-                if (planner.keepLow && (legal >> id & 1)) {
-                    // (for tools: a way through the 13th row leads there still)
-                    InputPath high;
-                    planner.keepLow = false;
-                    steeredLow += wayTo(o, pair, id, high);
-                    planner.keepLow = true;
-                }
-                return;
-            }
-            if (!planner.keepLow) break;
-            lowWays = false, ++climbs;
-            letClimb(p.nextPair - (p.phase == Phase::Control ? 1 : 0));
-            tune();
+        int reached = id;
+        if (planTarget(o, pair, reached, path, targetSetup && !second, legal)) {
+            const int previous=target;target = reached;
+            diagnosticTarget(o,diagnosticReason,diagnosticSelected,previous);
+            return;
+        }
+        const int best = nearest(o, pair, id, path);
+        if (best >= 0) {
+            const int previous=target;target = best, ++steered;
+            targetSetup = false;
+            diagnosticTarget(o,4,diagnosticSelected,previous);
+            return;
         }
         path.buttons.clear();
-    }
-    void letClimb(int pair) {
-        if (climbing.empty() || climbing.back() != pair) climbing.push_back(pair);
     }
     // The placement `pair` can still reach whose two pieces come down nearest to the columns of placement `id`; of equal
     // ones the one with the smaller number, and its way (`way`, left as it was when none) as a chosen placement has it
@@ -1069,7 +1050,6 @@ private:
     }
 
     InputPlanner planner;
-    bool lowWays = true; // keepLow holds for the ways of the pair in play
     InputPath path;
     int step = 0, target = -1;
     bool targetSetup = false, verifiedShortRoute = false;

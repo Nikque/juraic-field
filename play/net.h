@@ -141,6 +141,7 @@ inline uint64_t seatStamp(const juraic::Player& p) {
     const auto mix = [&h](uint64_t v) { h = (h ^ v) * 0x9E3779B97F4A7C15ull, h ^= h >> 29; };
     for (int x = 0; x < juraic::W; ++x) mix(uint64_t(p.field.row14[size_t(x)]));
     mix(uint64_t(p.scoring.score)), mix(uint64_t(p.scoring.pool)), mix(uint64_t(p.incoming.pending)), mix(uint64_t(p.incoming.confirmed));
+    mix(uint64_t(p.incoming.flying())), mix(uint64_t(p.incoming.inAir()));
     mix(uint64_t(p.phase)), mix(uint64_t(p.wait)), mix(uint64_t(p.moves));
     return h;
 }

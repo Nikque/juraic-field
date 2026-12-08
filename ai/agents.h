@@ -11,9 +11,14 @@ inline std::unique_ptr<Agent> (*extraAgent)(const std::string& name, const Param
 // The AI that hardly pokes: X3 with eight settings of its own. It pokes about once in 1,600 choices and builds its main
 // chain undisturbed. Measured with the default of the time: it won 370 of 720 rounds against it for 349, the same
 // random numbers, and as many as it against the fixed Ama over 480. Whatever `params` says about these eight settings
-// is replaced, so a change of the default does not reach it; the rest of `params` is taken as given.
-inline Params quietPoke(Params p) {
-    p.evFireHeight = 300, p.x3PokeGain = 75, p.xWildChance = 0, p.xWildEvery = 2, p.x3PokeNet = 0, p.x3PokeFrom = 0, p.x3KeepMain = 85, p.x3Crowd = 1000;
+// is replaced, so a change of the default does not reach it, unless `given` names it; the rest of `params` is taken as
+// given.
+inline Params quietPoke(Params p, const ParamGiven* given = nullptr) {
+    const auto set = [&](int Params::*member, int value) {
+        if (!paramGiven(given, member)) p.*member = value;
+    };
+    set(&Params::evFireHeight, 300), set(&Params::x3PokeGain, 75), set(&Params::xWildChance, 0), set(&Params::xWildEvery, 2);
+    set(&Params::x3PokeNet, 0), set(&Params::x3PokeFrom, 0), set(&Params::x3KeepMain, 85), set(&Params::x3Crowd, 1000);
     return p;
 }
 
@@ -63,11 +68,14 @@ inline Params namedDefaults(const std::string& name) {
         if (level == 39) {
             p.lv38ShortClear = 1;
             p.holdLevelOff = 1;
-            p.evTearFrame = 16;
+            p.evTearFrame = 20;
+            p.reach = 1;
         }
     }
     return p;
 }
+// `params` with the defaults of the name where a setting holds the default of X3 (a value equal to it is taken as not
+// given). A tool that reads settings starts from namedDefaults and passes what it read as ParamGiven instead.
 inline Params applyNamedDefaults(const std::string& name, Params params) {
     if (levelOf(name) < 38) return params;
     const Params raw;
@@ -77,20 +85,32 @@ inline Params applyNamedDefaults(const std::string& name, Params params) {
     return params;
 }
 
-// The game and arena already applied the named defaults before reading explicit options.
-inline Params configuredParams(const std::string& name, const Params& params) {
-    return levelParams(quietOf(name) ? quietPoke(params) : params, levelOf(name));
+// The game and arena already applied the named defaults before reading explicit options. The settings in `given` keep
+// their values over those of quietPoke and of the level.
+inline Params configuredParams(const std::string& name, const Params& params, const ParamGiven* given = nullptr) {
+    return levelParams(quietOf(name) ? quietPoke(params, given) : params, levelOf(name), given);
+}
+
+// The settings in `given` whose values the name would have replaced (quietPoke, the level): what a tool's --param
+// changed over the name, with the value it has. Empty when none.
+inline std::string givenOverName(const std::string& name, const Params& params, const ParamGiven& given) {
+    const Params kept = configuredParams(name, params, &given), replaced = configuredParams(name, params);
+    std::string out;
+    for (const auto& entry : PARAM_ITEMS)
+        if (kept.*entry.member != replaced.*entry.member)
+            out += (out.empty() ? "" : " ") + std::string(entry.name) + '=' + std::to_string(kept.*entry.member);
+    return out;
 }
 
 // Returns null for an unknown name. `params` is for x3, x3q and the levels.
 inline Params agentParams(const std::string& name, const Params& params) {
     return configuredParams(name, applyNamedDefaults(name, params));
 }
-inline std::unique_ptr<Agent> makeConfiguredAgent(const std::string& name, const Params& params) {
+inline std::unique_ptr<Agent> makeConfiguredAgent(const std::string& name, const Params& params, const ParamGiven* given = nullptr) {
     if (extraAgent)
         if (std::unique_ptr<Agent> extra = extraAgent(name, params)) return extra;
     if (name == "x3" || name == "x3q" || levelOf(name)) {
-        const Params configured = configuredParams(name, params);
+        const Params configured = configuredParams(name, params, given);
         auto agent = std::make_unique<X3Agent>(configured);
         agent->namedLv38Ex = explicitLv38Ex(name) || levelOf(name) == 39;
         agent->ordinaryFastest = name == "lv39" && LV39_FASTEST_WAYS;

@@ -38,6 +38,7 @@
 #include "platform_sdl.h"
 #endif
 #include "../ai/agents.h"
+#include "../ai/route_tables.h"
 #include "../gui/gui_editor.h"
 #include "audio.h"
 #include "input.h"
@@ -53,6 +54,7 @@
 #include "view.h"
 #ifdef _WIN32
 #include "realgame_win.h"
+#include "check_picture_round.h"
 #if JURAIC_REALGAME_DEBUG
 #include "stall_win.h"
 #endif
@@ -197,6 +199,11 @@ struct App {
     std::wstring message; // one line shown at the bottom
     int messageTimer = 0;
     bool keyWas[256]{};
+#ifdef _WIN32
+    // While Juraic plays a round of the real game: of the keyboard of this window only Esc (updateRealGame).
+    bool roundKeysOnly = false;
+    bool roundKeyWas[256]{};
+#endif
     bool focused = true;
     bool selfTest = false; // a self test (--screenshot): no key and no controller of the machine is read, and no settings file is written
     bool clicked = false; // the left mouse button went down since the last frame, at (clickX, clickY) of the canvas
@@ -248,7 +255,12 @@ struct App {
         for (HeldAtStart& h : heldAtStart) h.begin();
     }
 
-    bool down(int vk) const { return focused && keyDown(vk); }
+    bool down(int vk) const {
+#ifdef _WIN32
+        if (roundKeysOnly && screen == Screen::RealGame && vk != VK_ESCAPE) return false;
+#endif
+        return focused && keyDown(vk);
+    }
     // True on the frame the key goes down.
     bool pressed(int vk) {
         const bool now = down(vk), was = keyWas[vk];
@@ -358,6 +370,17 @@ struct App {
         // make a controller useless: such a layout starts again from the defaults.
         for (int l = 0; l < LAYOUT_COUNT; ++l)
             if (input.clashes(l)) input.resetLayout(l);
+    }
+    // The settings of the AI that take effect when the game starts (play/settings.h aiRouteTables, aiReadCaches): no AI
+    // plays yet. Tables not there, or not right, leave the AI searching as without them.
+    void startSpeed() {
+        ai::route::setBigCaches(settings.aiReadCaches != 0);
+        if (settings.aiRouteTables) loadRouteTables(exeDirectory);
+    }
+    // The tables of the folder "route-tables" in `folder` (none there or not right: none taken, the ways searched).
+    static void loadRouteTables(const std::filesystem::path& folder) {
+        std::string error;
+        ai::route::load(folder / "route-tables", error);
     }
     void saveAll() {
         if (selfTest) return;
@@ -721,7 +744,7 @@ struct App {
         m.pump();
         if (!selfTest && m.autoRead) findRealGame();
         if (m.reading == RealGameMode::Reading::Choosing) chooseRealGame();
-        if (m.reading == RealGameMode::Reading::On && !IsWindow(m.capture.window())) m.stopReading(), say(L"読み取り中のウィンドウが閉じられました");
+        if (m.reading == RealGameMode::Reading::On && !IsWindow(m.capture.window())) m.stopReading("the real game's window was closed"), say(L"読み取り中のウィンドウが閉じられました");
         std::vector<uint8_t> pixels;
         int w = 0, h = 0;
         if (m.savedPicture(pixels, w, h)) {
@@ -735,7 +758,28 @@ struct App {
         // The pad: while reading the thread of the play drives it after each picture; otherwise a press asked for is made
         // here, by the frames of this program. Its own pad is not read here.
         if (m.reading != RealGameMode::Reading::On) m.drive(RealGameMode::clockFrame());
+        // (the pads other than the virtual one: counted in this frame with its XInput number left out)
+        const int countedWithout = pads.skipXInput;
         pads.skipXInput = m.pad.running() ? m.pad.xinputSlot() : -1;
+        m.otherPads = realgame::otherPadsCounted(countedWithout, pads.skipXInput, pads.count());
+        // (a round under way: of this window's keys only Esc is taken; the others are let go and noted -
+        //  play/realgame_round_keys.h; the pads as before)
+        {
+            const bool underway = !selfTest && m.roundUnderway();
+            if (m.roundKeys.round(underway)) m.note(m.roundKeys.summary());
+            if (underway != roundKeysOnly) {
+                roundKeysOnly = underway;
+                if (!underway) forgetKeys(); // (a key held through the round is not pressed as it ends)
+            }
+            for (int vk = 8; vk < 256; ++vk) {
+                // (the keys of the left and right hands are counted once, by the key they share)
+                const bool shared = vk >= VK_LSHIFT && vk <= VK_RMENU;
+                const bool now = underway && focused && !shared && vk != VK_ESCAPE && keyDown(vk);
+                if (now && !roundKeyWas[vk] && m.roundKeys.drop(RealGameMode::clockFrame()))
+                    m.note(realgame::RoundKeys::dropLine(vk));
+                roundKeyWas[vk] = now;
+            }
+        }
         const int count = RealGameMode::ROWS;
         const auto moveRow = [&](int by) {
             do m.row = (m.row + count + by) % count; while (!m.showRow(m.row));
@@ -770,7 +814,7 @@ struct App {
             // (reading is begun by itself; this row stops it, and begins it again)
             audio.play(SND_SELECT);
             if (m.reading == RealGameMode::Reading::Off) m.autoRead = true, m.notTheGame = nullptr;
-            else m.autoRead = false, m.stopReading();
+            else m.autoRead = false, m.stopReading("the person stopped it on the screen of the mode");
         }
         if (ok && m.row == RealGameMode::ROW_PLAY) {
             audio.play(SND_SELECT);
@@ -784,7 +828,21 @@ struct App {
             else if (!m.pressLater(error)) say(error);
         }
         if (RealGameMode::DEBUG_PARTS && pressed('S') && m.reading == RealGameMode::Reading::On) m.keepNext();
-        if (nav(NAV_BACK) || (ok && m.row == RealGameMode::ROW_BACK)) {
+        bool back = nav(NAV_BACK);
+        {
+            // (in a round, Esc of the keyboard leaves only as the second within two seconds; a pad's back as before)
+            const unsigned bit = 1u << NAV_BACK;
+            const bool byPad = ((navHeld & bit) && !(navWas & bit)) || ((selfNav & bit) && !(selfNavWas & bit));
+            if (back && roundKeysOnly && !byPad) {
+                if (m.roundKeys.escape(RealGameMode::clockFrame())) m.note("Esc again in the round: the mode is left");
+                else {
+                    back = false;
+                    say(L"もう一度 Esc で止めます");
+                    m.note("Esc in the round: a second Esc within 2 seconds leaves the mode");
+                }
+            }
+        }
+        if (back || (ok && m.row == RealGameMode::ROW_BACK)) {
             audio.play(SND_SELECT);
             m.leave();
             pads.skipXInput = -1;
@@ -925,6 +983,14 @@ struct App {
         ai::Params tried;
         std::string wrong;
         if (!realgame::overlayParams(tried, m.aiSettings, wrong)) return say(L"実機モードの AI の設定が読めません: " + std::wstring(wrong.begin(), wrong.end()));
+        {
+            // (the settings laid over keep their values over those of the level: ai/agents.h configuredParams)
+            std::string lines(m.aiSettings);
+            std::replace(lines.begin(), lines.end(), ',', '\n');
+            std::istringstream in(lines);
+            ai::Params read;
+            ai::loadParams(in, read, wrong, &made.adjusted);
+        }
         made.adjust = [&m](int, ai::Params& p) {
             // (the search of the other field for a "win": as wide as the AI is measured with - ai/params.h)
             p.thinkRivalFull = 1;
@@ -943,7 +1009,7 @@ struct App {
         Versus spare;
 #if JURAIC_REALGAME_MEMORY
         if (m.sourceFirst()) {
-            spare.adjust = made.adjust;
+            spare.adjust = made.adjust, spare.adjusted = made.adjusted;
             seatRealAgent(spare);
         }
 #endif
@@ -968,27 +1034,17 @@ struct App {
         keep << RealPad::WAY_RECORD_NAMES[realGame.pad.way()] << "\n";
     }
 #endif
-    // The real game's window found by itself (RealGameMode::autoRead): the window of the program kept, at once; otherwise
-    // the window brought to the front is chosen (chooseRealGame). A window read is confirmed or let go.
+    // The real game's window found by itself (RealGameMode::autoRead): the window of the real game's build, at once;
+    // otherwise it is looked for until it is there (chooseRealGame). A window read is confirmed or let go.
     void findRealGame() {
         RealGameMode& m = realGame;
         if (m.reading == RealGameMode::Reading::Off) {
-            std::wifstream kept(userDirectory / RealGameMode::WINDOW_FILE);
-            std::wstring program;
-            std::getline(kept, program);
-#if JURAIC_REALGAME_MEMORY
-            // (a program kept that is not the real game's build is passed over, and the real game's window is looked for)
-            if (!realgame::verifiedFieldProgramFile14(program)) program.clear();
-            HWND w = program.empty() ? nullptr : findProgramWindow(program);
-            if (!w) w = findVerifiedGameWindow();
-#else
-            const HWND w = program.empty() ? nullptr : findProgramWindow(program);
-#endif
+            const HWND w = findVerifiedGameWindow();
             if (w && w != m.notTheGame) {
                 beginReading(w,false);
                 return;
             }
-            m.reading = RealGameMode::Reading::Choosing, chosenFront = nullptr, chosenFor = 0;
+            m.reading = RealGameMode::Reading::Choosing, chosenLook = 0;
             return;
         }
         if (m.reading != RealGameMode::Reading::On || m.confirmed) return;
@@ -999,15 +1055,6 @@ struct App {
         }
         if (seen) {
             m.confirmed = true;
-            const std::wstring program = windowProgram(m.capture.window());
-#if JURAIC_REALGAME_MEMORY
-            // (only the real game's build is kept: another program that shows its pictures is read now, not kept)
-            if (realgame::verifiedFieldProgramFile14(program))
-#endif
-            {
-                std::wofstream keep(userDirectory / RealGameMode::WINDOW_FILE);
-                keep << program << L"\n";
-            }
         } else if (RealGameMode::clockFrame() - m.readSince > RealGameMode::NOT_THE_GAME) {
 #if JURAIC_REALGAME_MEMORY
             // A user-selected window or previously identified program may legitimately show a
@@ -1021,43 +1068,29 @@ struct App {
             if(keep)return;
 #endif
             m.notTheGame = m.capture.window();
-            m.stopReading();
+            m.stopReading("no picture of the real game in the window");
             say(L"読み取り中のウィンドウに実機の画面が見つからないため、別のウィンドウを検索します");
         }
     }
-    // The window brought to the front and kept there for half a second (this window is not brought back by itself);
-    // found by itself, it has the shape of the real game's window (16:9) and is not one let go. With the memory read,
-    // only the window of the real game's build is read: looked for twice a second until it is there, and no window
-    // brought to the front is chosen (another program that shows the real game's pictures is not the real game).
-    HWND chosenFront = nullptr;
-    int chosenFor = 0, chosenLook = 0;
+    // Only the window of the real game's build is read, with or without the memory read: looked for twice a second until
+    // it is there. No window brought to the front is chosen (another program that shows the real game's pictures is
+    // not the real game).
+    int chosenLook = 0;
     void chooseRealGame() {
         RealGameMode& m = realGame;
-#if JURAIC_REALGAME_MEMORY
         if (++chosenLook >= 30) {
             chosenLook = 0;
             const HWND game = findVerifiedGameWindow();
             if (game && game != m.notTheGame) beginReading(game, false);
         }
-#else
-        const HWND front = GetForegroundWindow();
-        RECT inside{};
-        const bool shaped = gameLikeWindow(front, inside) && std::abs(float(inside.bottom) / float(inside.right) - 9.f / 16.f) < 0.02f;
-        const bool fits = front != window && shaped && front != m.notTheGame;
-        chosenFor = fits && front == chosenFront ? chosenFor + 1 : 0;
-        chosenFront = fits ? front : nullptr;
-        if (chosenFor >= 30) beginReading(front,true);
-#endif
     }
     void beginReading(HWND w,bool userSelected) {
         RealGameMode& m = realGame;
-#if JURAIC_REALGAME_MEMORY
         // (a window of any program but the real game's build is never read)
         if (!realgame::verifiedFieldProgramFile14(windowProgram(w))) {
             m.reading = RealGameMode::Reading::Choosing, chosenLook = 0;
             return;
         }
-#endif
         RECT inside{};
         GetClientRect(w, &inside);
         std::wstring error;
@@ -1067,11 +1100,8 @@ struct App {
         if (m.startReading(w, userDirectory, about, error)) {
             m.confirmed = false, m.readSince = RealGameMode::clockFrame();
 #if JURAIC_REALGAME_MEMORY
-            std::wifstream rememberedFile(userDirectory / RealGameMode::WINDOW_FILE);
-            std::wstring rememberedProgram;std::getline(rememberedFile,rememberedProgram);
-            // The automatic path reaches here only after findProgramWindow
-            // matched the remembered program; a manual choice is explicit.
-            m.rememberedWindowProgram=!userSelected || realgame::sameRememberedProgram14(windowProgram(w),rememberedProgram);
+            // The automatic path reaches here only with the window of the real game's build; a manual choice is explicit.
+            m.rememberedWindowProgram=!userSelected;
             m.userSelectedWindow=userSelected;
             m.windowWatchNoted=false;
 #endif
@@ -1597,6 +1627,9 @@ struct App {
     }
     void update() {
         ++uiFrame;
+#ifdef _WIN32
+        if (!selfTest) realGame.pad.keys.retryReleases();
+#endif
         if (!(screen == Screen::Versus && versus.state == Versus::MatchEnd)) pickHeld = 0; // (the mouse holds a level only at the end of a match)
         if (messageTimer) --messageTimer;
         updateMedia();
@@ -1875,6 +1908,10 @@ struct App {
             std::vector<std::wstring> lines;
             if (!m.padError.empty()) lines.push_back(L"入力方式を開始できません");
             if (!m.recordError.empty()) lines.push_back(L"記録を保存できません");
+            if (m.roundKeys.armed(RealGameMode::clockFrame())) lines.push_back(L"もう一度 Esc で止めます");
+            else if (m.roundKeys.guarding())
+                lines.push_back(L"対戦中：この窓のキーは Esc だけを受け付けます（2 回で止めます）。捨てたキー " +
+                                std::to_wstring(m.roundKeys.dropped()) + L" 回");
             if (m.reading == RealGameMode::Reading::Off) {
                 lines.push_back(L"読み取っていません。「読み取り開始」で、実機のウィンドウを再検索します。");
 #if JURAIC_REALGAME_MEMORY
@@ -1883,7 +1920,7 @@ struct App {
                 lines.push_back(L"実機への入力には、キーボード入力（スキャンコード）を使います。");
 #endif
             } else if (m.reading == RealGameMode::Reading::Choosing) {
-                lines.push_back(L"実機のウィンドウを検索中です。実機のウィンドウをクリックして前面に表示すると、読み取りを開始します（次回以降は自動で検出します）。");
+                lines.push_back(L"実機のウィンドウを検索中です。実機を起動すると、そのウィンドウを自動で検出して読み取りを開始します。");
             } else {
                 lines.push_back(L"読み取り中のウィンドウ: " + std::to_wstring(m.width) + L" × " + std::to_wstring(m.height) +
                                 (debug ? L"（基準サイズ " + std::to_wstring(m.layout.baseWidth) + L" × " + std::to_wstring(m.layout.baseHeight) + L"）" : L""));
@@ -1912,7 +1949,8 @@ struct App {
                 lines.push_back(L"記録: " + m.record.folder().wstring() + L"（画像 " + std::to_wstring(m.record.picturesTaken()) + L" 枚）");
             if (m.pad.running() && m.pad.byKeys())
                 lines.push_back(std::wstring(L"入力方式: ") + RealPad::WAY_NAMES[m.pad.way()] + L"　キー送信 " + std::to_wstring(m.pad.keys.sent.load()) + L" 回（実機のウィンドウが前面にないため未送信 " +
-                                std::to_wstring(m.pad.keys.away.load()) + L" 回、送信失敗 " + std::to_wstring(m.pad.keys.refused.load()) + L" 回）　設定ファイルから取得したキー " +
+                                std::to_wstring(m.pad.keys.away.load()) + L" 回、実機のウィンドウを前面に戻した " + std::to_wstring(m.pad.keys.brought.load()) +
+                                L" 回、送信失敗 " + std::to_wstring(m.pad.keys.refused.load()) + L" 回）　設定ファイルから取得したキー " +
                                 std::to_wstring(m.pad.keys.keysRead) + L"／6");
             else if (m.pad.running())
                 lines.push_back(L"仮想パッド: 接続中（XInput " + std::to_wstring(m.pad.xinputSlot() + 1) + L" 番）" +
@@ -2991,13 +3029,16 @@ void handleEvents(App& a) {
 
 #ifndef _WIN32
 int main(int argc, char** argv) {
-    if (argc == 4 && std::string_view(argv[1]) == "--check-ai-round")
+    if (argc == 4 && std::string_view(argv[1]) == "--check-ai-round") {
+        App::loadRouteTables(programFolder()); // (as the game by default: the same buttons, found sooner)
         return play::checkAiRound(fromUtf8(argv[2]), fromUtf8(argv[3]));
+    }
     static App a; // large (move history): not on the stack
     app = &a;
     a.exeDirectory = programFolder();
     programFolders(a.dataDirectory, a.userDirectory, a.legacyAssets);
     a.loadAll();
+    a.startSpeed();
     a.gfx.loadFonts(a.dataDirectory / "fonts", a.legacyAssets ? &*a.legacyAssets : nullptr);
     std::filesystem::path board, replay;
     for (int i = 1; i + 1 < argc; ++i) {
@@ -3067,7 +3108,18 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
         return good ? 0 : 1;
     }
     if (caseArgs && caseArgc == 4 && std::wstring_view(caseArgs[1]) == L"--check-ai-round") {
+        wchar_t self[MAX_PATH];
+        GetModuleFileNameW(nullptr, self, MAX_PATH);
+        App::loadRouteTables(std::filesystem::path(self).parent_path()); // (as the game by default: the same buttons, found sooner)
         const auto status = play::checkAiRound(caseArgs[2], caseArgs[3]);
+        LocalFree(caseArgs);
+        return status;
+    }
+    if (caseArgs && caseArgc == 3 && std::wstring_view(caseArgs[1]) == L"--check-picture-rounds") {
+        wchar_t self[MAX_PATH];
+        GetModuleFileNameW(nullptr, self, MAX_PATH);
+        App::loadRouteTables(std::filesystem::path(self).parent_path()); // (as the game by default)
+        const auto status = play::checkPictureRounds(caseArgs[2]);
         LocalFree(caseArgs);
         return status;
     }
@@ -3080,6 +3132,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     a.exeDirectory = std::filesystem::path(path).parent_path();
     a.dataDirectory = a.userDirectory = a.exeDirectory;
     a.loadAll();
+    a.startSpeed();
     D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, &a.factory);
     DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), reinterpret_cast<IUnknown**>(&a.dwrite));
     a.createFonts();
@@ -3119,7 +3172,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     RegisterClassW(&wc);
     RECT rc{0, 0, 1280, 720};
     AdjustWindowRect(&rc, WS_OVERLAPPEDWINDOW, FALSE);
-    a.window = CreateWindowExW(WS_EX_ACCEPTFILES, wc.lpszClassName, L"Juraic Field 0.9.9.2", WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT,
+    a.window = CreateWindowExW(WS_EX_ACCEPTFILES, wc.lpszClassName, L"Juraic Field 0.9.9.3", WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT,
                                rc.right - rc.left, rc.bottom - rc.top, nullptr, nullptr, instance, nullptr);
     if (!a.window || !a.createTarget()) return 1;
     a.audio.init();

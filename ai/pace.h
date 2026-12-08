@@ -17,6 +17,7 @@
 #include "decision_metrics.h"
 #include "agent.h"
 #include "build.h"
+#include "duel.h"
 #include <array>
 #include <atomic>
 #include <future>
@@ -52,7 +53,7 @@ public:
         earlySeed = 0, earlyPairs = 0;
         roundSeed = seed;
         for (Seen& s : past) s.frame = -1;
-        for (int i = 0; i < 2; ++i) sentSoFar[i] = 0, waveMoves[i] = -1, waveCount[i] = 0;
+        for (int i = 0; i < 2; ++i) sentSoFar[i] = 0;
         firstSeen = viewFrame = -1;
         if (p.thinkBudget > 0 && p.thinkFit >= 1 && unitNs == 0) learnSpeed();
         if (autoAhead) chooseAhead();
@@ -72,6 +73,10 @@ public:
     int64_t counts[KINDS]{};
     int64_t cutSearches = 0; // searches that the clock stopped (Params::thinkBudget), and "wins" not taken for that reason
     int64_t narrowSearches = 0, shortPlans = 0; // searches made narrower to end in time, choices whose plans were made with two pairs
+    // ... of shortPlans: made with two as the plans of three were reckoned to take too long (beginChoice, first choices
+    // only), and those whose third pair the clock cut (the time of the plans of the choice), with the second choices
+    // among them
+    int64_t shortPlansLearned = 0, shortPlansCut = 0, againShortPlans = 0;
     int64_t thinkCount = 0; // choices made
     int64_t rivalSearches = 0, rivalReused = 0; // searches of the opponent's field made, and choices that took the one of an earlier choice
     int64_t earlyTaken = 0; // searches begun while the pair before fell (Params::thinkPonder) that the next choice took
@@ -138,8 +143,6 @@ protected:
     };
     std::vector<Seen> past;       // a ring: frame f lies in past[f % past.size()]
     int64_t sentSoFar[2]{};       // ... counted up to the frame shown last
-    int waveMoves[2] = {-1, -1};  // the wave of each player counted last: his moves then,
-    int waveCount[2] = {0, 0};    // and the number of the wave in its chain
     int64_t firstSeen = -1;       // the first frame of the round that was shown
     int64_t viewFrame = -1;       // the frame the opponent is seen at now (it never goes back)
     Observation lateView;         // what sight() returns
@@ -159,12 +162,8 @@ protected:
     void remember(const Observation& o) {
         if (o.players != 2) return;
         if (past.empty()) past.resize(size_t(p.seeLate) + 2);
-        // (the garbage a wave sends is on the screen as long as the wave runs: counted once for every wave)
-        for (int i = 0; i < 2; ++i) {
-            const Player& q = o.player[i];
-            if (q.phase != Phase::Wave || (q.moves == waveMoves[i] && q.chain.chains == waveCount[i])) continue;
-            sentSoFar[i] += q.wave.sent, waveMoves[i] = q.moves, waveCount[i] = q.chain.chains;
-        }
+        // (what each has released toward the other, as it is released: Incoming::received)
+        for (int i = 0; i < 2; ++i) sentSoFar[i] = o.player[1 - i].incoming.received;
         Seen& s = past[size_t(o.frame % int64_t(past.size()))];
         s.frame = o.frame, s.player[0] = o.player[0], s.player[1] = o.player[1], s.sent[0] = sentSoFar[0], s.sent[1] = sentSoFar[1];
         if (firstSeen < 0) firstSeen = o.frame;
@@ -192,7 +191,8 @@ protected:
         his = then->player[him];
         Incoming& above = lateView.player[me].incoming;
         const int64_t left = int64_t(above.total()) - (now->sent[him] - then->sent[him]);
-        above.pending = 0, above.confirmed = int(left > 0 ? left : 0);
+        above = Incoming{};
+        above.confirmed = int(left > 0 ? left : 0);
         const int own = int(now->sent[me] - then->sent[me]);
         if (o.self().phase == Phase::Wave) {
             his.incoming.pending += own;
@@ -246,9 +246,11 @@ protected:
         int pairs = 0;
         uint64_t seed = 0;
         int depth = 0, queues = 0, thirdMax = 0, keyed = 0, width = 0; // of its Params: beamDepth, beamQueues, beamThirdMax, evKeyed, beamWidth
+        bool first = false; // Builder::reachFirst: the pair in hand counted by earlyFirst (the frames depend on the field only)
         std::future<std::pair<BuildResult, int64_t>> job;              // the result, and the nanoseconds it took
         bool is(const GameField& g, const Pair* known, int count, uint64_t s, const Params& q) const {
             if (count != pairs || s != seed || q.beamDepth != depth || q.beamQueues != queues || q.beamThirdMax != thirdMax || q.evKeyed != keyed || !(g == field)) return false;
+            if (q.reachClearHeld || q.reachFrames) return false; // (Params::reach: what only the choice knows, the search begun early did not have)
             for (int i = 0; i < count; ++i)
                 if (!samePair(known[i], pair[i])) return false;
             return true;
@@ -440,11 +442,16 @@ protected:
         q.beamWidth = int(wide > most ? most : wide < p.thinkWidthMin ? p.thinkWidthMin : wide);
         e.seed = seed;
         e.depth = q.beamDepth, e.queues = q.beamQueues, e.thirdMax = q.beamThirdMax, e.keyed = q.evKeyed, e.width = q.beamWidth;
+        const WayRead way = wayRead(); // (Params::reach: as the choice will count the pair in hand, reachFirstFrames)
+        e.first = q.reach && way.fastest && o.rules.cancel;
         earlyBuilder.until(Builder::Clock::now() + std::chrono::seconds(20));
         e.on = true;
-        e.job = std::async(std::launch::async, [this, q, rules = o.rules, timing = o.timing] {
+        e.job = std::async(std::launch::async, [this, q, rules = o.rules, timing = o.timing, first = e.first, states = way.states] {
             const Builder::Clock::time_point t0 = Builder::Clock::now();
+            std::array<int, PLACEMENTS> frames;
+            earlyBuilder.reachFirst = first && earlyFirst(early.field, early.pair[0], rules, timing, states, frames) ? frames.data() : nullptr;
             const BuildResult r = earlyBuilder.search(early.field, early.pair, early.pairs, rules, timing, q, early.seed, p.searchThreads);
+            earlyBuilder.reachFirst = nullptr;
             return std::make_pair(r, nanos(Builder::Clock::now() - t0));
         });
     }
@@ -527,7 +534,7 @@ protected:
             }
         }
         if (&b == &builder && fit && early.on) {
-            if (!cutBuild && early.is(field, known, count, seed, q) && early.width >= width) {
+            if (!cutBuild && early.is(field, known, count, seed, q) && early.width >= width && early.first == (b.reachFirst != nullptr)) {
                 // The search begun while the last pair fell is this one. It ends when this one must.
                 searching.store(&earlyBuilder);
                 earlyBuilder.until(end);
@@ -577,6 +584,9 @@ protected:
     // The placement of the pair that appears next, among `legal`: the tactics (ai/tactics.h). It begins with
     // beginChoice() and tells plansMade() when its plans are made.
     virtual int decide(const Observation& o, unsigned legal) = 0;
+    // Params::reach for a seat that takes the ways over soonest: the frames of the pair as it appears on `field` for the
+    // search begun early (Builder::reachFirst; the tactics count them, ai/setup_speed.h). False: none.
+    virtual bool earlyFirst(const GameField&, Pair, const Rules&, const Timing&, int, std::array<int, PLACEMENTS>&) const { return false; }
 
     bool setupChoice() const override { return setupPicked; }
 
@@ -589,6 +599,11 @@ protected:
         // for it, it is the same choice, and the pair does not turn round by chance.
         if (secondChoice) rng = drawn;
         else drawn = rng;
+        struct ReadBy {
+            bool& on;
+            explicit ReadBy(bool& choosing) : on(choosing) { on = true; }
+            ~ReadBy() { on = false, fastestReadBy = FastestClock::time_point::max(); } // (beginChoice set it for this choice only)
+        } readBy(inChoose);
         int id = decide(o, legal);
         setupPicked = kind == Build;
         if (secondChoice) {
@@ -611,6 +626,16 @@ protected:
 
     int shortOffer = -1;
     bool setupPicked = false;
+    bool inChoose = false; // choose() is at work (on the thread of the choice)
+
+    // The milliseconds of a first choice begun with the own side `self`: thinkBudget, cut so that the choice ends
+    // thinkSpare before the frame its pair appears in - self.wait frames from the frame the choice is begun in, the pair
+    // appearing in the last of them. A choice made in the frame its pair appears in, or later (wait 1), has thinkBudget.
+    int choiceBudget(const Player& self) const {
+        if (self.phase != Phase::Next || self.wait <= 1) return p.thinkBudget;
+        const int left = (self.wait - 1) * 1000 / 60 - p.thinkSpare;
+        return std::max(1, std::min(p.thinkBudget, left));
+    }
 
     // A choice begins (decide() calls this first): the clock is started - the game - or the notes of the round that is
     // played again are looked up - a tool. Returns the pairs the plans of the choice are made with. secondChoice: it is
@@ -625,11 +650,12 @@ protected:
             // which that is a large part of the time of a choice makes them with two. (What they
             // took is then forgotten little by little, so that three are tried again.)
             began = Builder::Clock::now();
-            budgetNow = secondChoice ? againBudget : p.thinkBudget;
+            budgetNow = secondChoice ? againBudget : choiceBudget(o.self());
+            if (inChoose) fastestReadBy = began + std::chrono::milliseconds(budgetNow); // (the reading too is done by then: duel.h)
             // (garbage fell, or the pair went elsewhere: the search begun early is of no use, and must not take the threads)
             if (early.on && !(early.field == o.self().field)) dropEarly();
             // (a second choice is made for the third pair: its plans are made with three, and again() has looked at the time)
-            if (!secondChoice && pairs >= 3 && p.thinkPlans > 0 && plansNs > int64_t(p.thinkBudget) * 10000 * p.thinkPlans) pairs = 2, plansNs -= plansNs / 50, ++shortPlans;
+            if (!secondChoice && pairs >= 3 && p.thinkPlans > 0 && plansNs > int64_t(p.thinkBudget) * 10000 * p.thinkPlans) pairs = 2, plansNs -= plansNs / 50, ++shortPlans, ++shortPlansLearned;
         } else {
             // (a tool that plays a round of the game again: the pairs of the plans as they were there;
             // of two notes for one move the first is that of the first choice, the last that of the second)

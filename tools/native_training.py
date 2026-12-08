@@ -49,11 +49,17 @@ def main():
     if not args.recheck:
         target.mkdir(parents=True)
 
-    def run(exe, *arguments):
+    def run(exe, *arguments, count=False):
         env = os.environ.copy()
         if 'LLVM_PROFILE_FILE' in env:
             env['LLVM_PROFILE_FILE'] = env['LLVM_PROFILE_FILE'].replace('{program}', exe.stem)
+        # (the check after the training counts the lookups of the tables beside the game; the training does not)
+        env.pop('JURAIC_ROUTE_COUNT', None)
+        if count:
+            env['JURAIC_ROUTE_COUNT'] = '1'
         subprocess.run([str(exe), *map(str, arguments)], cwd=target, env=env, check=True)
+
+    lookups = [0, 0]
 
     if not args.recheck:
         config = target / 'generator.ini'
@@ -84,11 +90,37 @@ def main():
                 (directory / 'ai-case.txt').write_text(f'{width} {depth} {queues} {fixed} 1\n'
                                                         f'{level} {ex} {first}\n37 {ex} {second}\n')
             receipt = directory / ('optimized.txt' if args.recheck else 'instrumented.txt')
-            run(game, '--check-ai-round', directory, receipt)
+            run(game, '--check-ai-round', directory, receipt, count=args.recheck)
             result = receipt.read_text()
             if 'matched every button of both seats' not in result:
                 raise ValueError(result)
+            for line in result.splitlines():
+                if line.startswith('route tables: '):
+                    hits, misses = line[len('route tables: '):].split(', ')
+                    lookups[0] += int(hits.split()[0])
+                    lookups[1] += int(misses.split()[0])
             print(directory.name, result, flush=True)
+    if os.name == 'nt':
+        # The AI that plays the real game from its pictures (the picture Ex and its table among them), each level
+        # alone: the same sums before and after the training (play/check_picture_round.h).
+        receipt = target / ('pictures-optimized.txt' if args.recheck else 'pictures-instrumented.txt')
+        run(game, '--check-picture-rounds', receipt, count=args.recheck)
+        result = receipt.read_text()
+        rounds = [l for l in result.splitlines() if ' pictures: ' in l]
+        if not rounds:
+            raise ValueError(result)
+        if args.recheck:
+            before = [l for l in (target / 'pictures-instrumented.txt').read_text().splitlines() if ' pictures: ' in l]
+            if rounds != before:
+                raise ValueError('the picture rounds differ from the training:\n' + result)
+            for line in result.splitlines():
+                if line.startswith('route tables: '):
+                    hits, misses = line[len('route tables: '):].split(', ')
+                    lookups[0] += int(hits.split()[0])
+                    lookups[1] += int(misses.split()[0])
+        print('pictures', result, flush=True)
+    if args.recheck:
+        print(f'route tables in all rounds: {lookups[0]} hits, {lookups[1]} misses', flush=True)
 
 
 if __name__ == '__main__':

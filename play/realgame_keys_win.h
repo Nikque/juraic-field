@@ -9,6 +9,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <filesystem>
@@ -67,10 +68,29 @@ public:
     std::atomic<long> sent{0};    // key events sent
     std::atomic<long> away{0};    // times keys were not sent because the real game's window was not in front
     std::atomic<long> refused{0}; // key events the system did not take
+    std::atomic<long> brought{0}; // times the real game's window was brought to the front for the play's keys
+
+    using ToFront = BOOL (*)(HWND);
+    // The window brought to the front. The system lets a program that is not in front take it only with the input of the
+    // window in front joined to its own for the moment (the thread is given a queue of messages for that).
+    static BOOL bringToFront(HWND w) {
+        if (!IsWindow(w)) return FALSE;
+        if (IsIconic(w)) ShowWindow(w, SW_RESTORE);
+        if (SetForegroundWindow(w) && GetForegroundWindow() == w) return TRUE;
+        MSG queue;
+        PeekMessageW(&queue, nullptr, 0, 0, PM_NOREMOVE);
+        const HWND front = GetForegroundWindow();
+        const DWORD frontThread = front ? GetWindowThreadProcessId(front, nullptr) : 0, self = GetCurrentThreadId();
+        const bool joined = frontThread && frontThread != self && AttachThreadInput(self, frontThread, TRUE);
+        BringWindowToTop(w);
+        SetForegroundWindow(w);
+        if (joined) AttachThreadInput(self, frontThread, FALSE);
+        return GetForegroundWindow() == w;
+    }
 
     explicit KeySender(decltype(&GetForegroundWindow) foreground = GetForegroundWindow,
-                       decltype(&SendInput) sendInput = SendInput)
-        : foreground_(foreground), sendInput_(sendInput) {}
+                       decltype(&SendInput) sendInput = SendInput, ToFront toFront = bringToFront)
+        : foreground_(foreground), sendInput_(sendInput), toFront_(toFront) {}
     KeySender(const KeySender&) = delete;
     KeySender& operator=(const KeySender&) = delete;
     ~KeySender() { stop(); }
@@ -84,18 +104,50 @@ public:
         down = {}, lost = false, sent = 0, away = 0, refused = 0, on = true;
         return true;
     }
+    // Lets go every key held. A key the system does not take as let go is kept, and let go again before anything else is
+    // sent (retryReleases, hold, start) - a key left down stays down for the whole system.
     void stop() {
         const std::lock_guard<std::mutex> one(setting);
-        if (on) apply({});
+        if (!pendingReleases.empty()) retryReleasesLocked();
+        if (on && !apply({})) {
+            if (how == WINDOW) {
+                // A window message may only be retried while this sender is still aimed at that window.
+                if (IsWindow(target)) apply({});
+            } else {
+                for (int k = 1; k < 256; ++k)
+                    if (down[size_t(k)]) pendingReleases.push_back(inputOf(k, false));
+            }
+        }
+        down = {};
         on = false, target = nullptr;
+    }
+    void retryReleases() {
+        const std::lock_guard<std::mutex> one(setting);
+        if (!pendingReleases.empty()) retryReleasesLocked();
+    }
+    bool releasePending() const {
+        const std::lock_guard<std::mutex> one(setting);
+        return !pendingReleases.empty();
     }
     bool running() const { return on; }
     // Holds these keys and no others (numbers as GameKeys has them). False when they are not all held so: the keys are
     // not begun, the real game's window is not in front, or the system did not take every key sent - the keys it did not
     // take stay as they were, and are sent again the next time.
-    bool hold(const std::vector<int>& wanted) {
+    // `play`: keys of the play (not of the menus, nor a letting go) - while another window is in front, the real game's
+    // window is brought to the front first, whichever window it was (keys of the play are asked for only while the AI has
+    // a pair of its own round in its hands: every frame without them is lost to the match). A try the system refuses is
+    // made again a quarter of a second later at the soonest.
+    bool hold(const std::vector<int>& wanted, bool play = false) {
         const std::lock_guard<std::mutex> one(setting);
-        return on && apply(wanted);
+        if (!pendingReleases.empty()) retryReleasesLocked();
+        if (play && on && how != WINDOW && !wanted.empty() && foreground_() != target) {
+            const ULONGLONG now = GetTickCount64();
+            if (!refusedFrontAt || now - refusedFrontAt >= 250) {
+                if (toFront_(target)) ++brought, refusedFrontAt = 0;
+                else refusedFrontAt = now ? now : 1;
+            }
+        }
+        return on && pendingReleases.empty() && apply(wanted);
     }
     // The keys held down now, as far as the system took them.
     std::array<bool, 256> held() const {
@@ -123,12 +175,20 @@ public:
 private:
     const decltype(&GetForegroundWindow) foreground_;
     const decltype(&SendInput) sendInput_;
+    const ToFront toFront_;
+    ULONGLONG refusedFrontAt = 0; // (the tick of the last try to bring the window forward that the system refused; 0: none)
     HWND target = nullptr;
     How how = SCAN;
     std::atomic<bool> on{false};
     bool lost = false; // keys were held as the real game's window left the front: all are let go once it is back
     std::array<bool, 256> down{}; // (the keys the system took as down)
+    std::vector<INPUT> pendingReleases; // (keys the system did not take as let go as the keys stopped, as they were sent)
     mutable std::mutex setting;
+
+    void retryReleasesLocked() {
+        const UINT taken = sendInput_(UINT(pendingReleases.size()), pendingReleases.data(), sizeof(INPUT));
+        pendingReleases.erase(pendingReleases.begin(), pendingReleases.begin() + std::min<size_t>(taken, pendingReleases.size()));
+    }
 
     // (the caller holds `setting`) True when the keys held are those wanted.
     bool apply(const std::vector<int>& wanted) {

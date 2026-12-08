@@ -157,9 +157,9 @@ static JudgePlay judgePlay(Round r, int me, int ownFirst, bool hisInput, Stop st
         if (e[him].waveStarted) {
             if (out.waves < 4) out.waveAt[out.waves] = played;
             ++out.waves;
-            out.made += r.player[him].wave.sent + r.player[him].wave.offsetted;
-            out.offset += r.player[him].wave.offsetted;
+            out.made += r.player[him].wave.made;
         }
+        out.offset += e[him].offsetted;
         if (e[him].chainEnded && out.ended < 0) out.ended = played;
         if (e[him].garbageFell && out.fell < 0) out.fell = played, out.locked = r.player[him].moves;
     }

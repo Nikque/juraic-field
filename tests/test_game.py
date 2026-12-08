@@ -12,9 +12,8 @@ import sys
 W, ROWS, CLEAR_ROWS = 6, 13, 12  # rows a piece can rest in / rows that connect
 GARBAGE = 6
 COLOR_BONUS = [0, 0, 3, 6, 12, 24]
-# Extra frames of a split near the top, by (row, column) of the axis piece.
-TOP_SPLIT = {(11, 0): 2, (11, 1): 4, (11, 2): 6, (11, 3): 4, (11, 4): 2,
-             (10, 1): 2, (10, 2): 4, (10, 3): 2, (9, 2): 2}
+# A drop of which no piece stays on the field (every column full) lasts this many frames (the records of the real game).
+EMPTY_DROP = 1
 
 
 def chain_bonus(chain):
@@ -129,7 +128,10 @@ class Game:
         lock_y = max(ay, cy) if dy == 0 else ay  # row of the axis piece when the pair stopped
         frames = t["place"][0] + t["place"][1] * abs(ax - 2) + t["place"][2] * (11 - lock_y)
         if split:
-            frames += (t["split"][split] if split <= 11 else t["split"][11] + 2 * (split - 11)) + TOP_SPLIT.get((lock_y, ax), 0)
+            # the piece falls, then its own landing (one frame shorter after a fall of one row from the 13th) instead of the
+            # pair's
+            fall = t["split"][split] if split <= 11 else t["split"][11] + 2 * (split - 11)
+            frames += fall + t["split_land"] - (1 if split == 1 and lock_y == 12 else 0) - t["land"]
         if self.soft_bonus:
             me.score += soft
             me.pool += soft
@@ -141,15 +143,24 @@ class Game:
                 break
             chains += 1
             rate = self.rate(frame + frames - t["next"])  # the wave starts after the landing animation
-            longest = 0
+            # the longest fall of a coloured piece and of a garbage piece; the wave lasts by the first, by the second when
+            # no coloured piece falls
+            colour = fallen = 0
             for x in range(W):
                 gone = 0
                 for y in range(ROWS):
                     if (x, y) in cleared or (x, y) in garbage:
                         gone += 1
+                    elif me.grid[x][y] == GARBAGE:
+                        fallen = max(fallen, gone)
                     elif me.grid[x][y]:
-                        longest = max(longest, gone)
-            frames += t["wave"][0] if longest == 0 else t["wave"][1] + t["wave"][2] * (longest - 1)
+                        colour = max(colour, gone)
+            if colour:
+                frames += t["wave"][1] + t["wave"][2] * (colour - 1)
+            elif fallen:
+                frames += t["garbage_wave"] + t["wave"][2] * fallen
+            else:
+                frames += t["wave"][0]
             for x, y in cleared | garbage:
                 me.grid[x][y] = 0
             for x in range(W):  # gravity; the 14th row stays where it is
@@ -213,7 +224,9 @@ class Game:
             total = sum(placed)
             if total:
                 slowest = max(t["cell"][min(heights[x], 13)][x] for x in range(W) if placed[x])
-                frames += slowest + t["shake"][min(total, 30)]
+                frames += slowest + t["shake"][min(drop, 30)]  # the shake counts what was taken off the preview
+            else:
+                frames += EMPTY_DROP
         dead = bool(me.grid[2][11])
 
         got = dict(chains=chains, points=points_total, sent=sent, offsetted=offsetted, dropped=drop,
@@ -260,7 +273,8 @@ def main():
                     next_frames, *v = [int(p) for p in parts[1:]]
                     cell = v[18:18 + 14 * W]
                     timing = {"next": next_frames, "place": v[0:3], "wave": v[3:6], "split": v[6:18],
-                              "cell": [cell[y * W:(y + 1) * W] for y in range(14)], "shake": v[18 + 14 * W:]}
+                              "cell": [cell[y * W:(y + 1) * W] for y in range(14)], "shake": v[18 + 14 * W:18 + 14 * W + 31]}
+                    timing["land"], timing["split_land"], timing["garbage_wave"] = v[18 + 14 * W + 31:]
                     assert len(timing["shake"]) == 31
                 elif parts[0] == "GAME":
                     game = Game([int(p) for p in parts[1:]], timing)

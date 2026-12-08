@@ -5,7 +5,7 @@
 //
 // Control : the pair is in the player's hands (control.h) until it locks.
 // Split   : one piece of a horizontal pair falls further.
-// Land    : landing animation; when it ends the first wave is looked for.
+// Land    : landing animation; Timing::checkFrames after it the first wave is looked for.
 // Wave    : one wave of the chain. Score and garbage change when the wave starts.
 // Decide  : the chain (if any) is over. At the end of this frame, after both
 //           players have moved, confirmed garbage falls. A pair that locks even
@@ -16,8 +16,8 @@
 //
 // The field always holds the result of the phase (pieces already put, cleared,
 // fallen); the phase and its remaining frames tell a renderer what to animate.
-// All lengths come from Timing: lock to next pair is landFrames + nextFrames,
-// plus the split, the waves and the garbage.
+// All lengths come from Timing: lock to next pair is lockToCheck + nextFrames,
+// plus the waves and the garbage.
 #include "control.h"
 #include "tsumo.h"
 #include "turn.h"
@@ -50,6 +50,9 @@ struct PlayerEvents {
     ControlEvents control;
     bool spawned = false, locked = false, waveStarted = false, chainEnded = false, allClear = false;
     bool garbageFell = false, died = false;
+    // An offset of the player's waves made in this frame (the ledger of Incoming): what it released toward the other
+    // and what it took off the own preview. A wave with nothing to offset releases at once (WaveReport::sent).
+    int released = 0, offsetted = 0;
 };
 
 // Before the first frame of a round.
@@ -61,14 +64,14 @@ inline void startPlayer(Player& p, const Timing& timing) {
 namespace detail {
 inline void startWaveOrEnd(Player& p, Incoming& opponent, const Rules& rules, const Timing& timing, int64_t frame,
                            PlayerEvents& e) {
-    if (chainWave(p, opponent, rules, rules.rateAt(frame), p.chain, p.wave)) {
+    if (waveAt(p, opponent, rules, timing, frame, p.chain, p.wave)) {
         p.phase = Phase::Wave;
-        p.wait = timing.waveFrames(p.wave.longestFall);
+        p.wait = p.wave.frames(timing);
         e.waveStarted = true;
         return;
     }
     e.chainEnded = p.chain.chains > 0;
-    e.allClear = chainEnd(p, opponent, p.chain);
+    e.allClear = chainEnd(p, opponent, p.chain, true, &timing, frame);
     p.phase = Phase::Decide;
 }
 
@@ -126,7 +129,7 @@ inline PlayerEvents advancePlayer(Player& p, Incoming& opponent, uint8_t buttons
         switch (p.phase) {
         case Phase::Split:
             p.phase = Phase::Land;
-            p.wait = timing.landFrames;
+            p.wait = timing.landAfterSplit(p.placed.split, p.placed.lockY) + timing.checkFrames;
             return e;
         case Phase::Land:
         case Phase::Wave:
@@ -162,15 +165,13 @@ inline PlayerEvents advancePlayer(Player& p, Incoming& opponent, uint8_t buttons
     p.turnQueued = p.sideQueued = 0;
     ++p.moves;
     p.chain = {};
-    const int axisX = p.pair.x;
     p.placed = place(p.field, p.pair.placement(), p.colors);
-    const int split = timing.splitFrames(p.placed.split, axisX, p.placed.lockY);
+    const int split = timing.splitTime(p.placed.split);
     // The landing animation has run since the pair came to rest (Timing::lockWait): a pair that lay
-    // on the ground before it locked has less of it left, or none.
+    // on the ground before it locked has less of it left. Phase::Land ends checkFrames after the landing.
     const int rested = restedFrames(p.pair, timing);
-    const int land = timing.landFrames - rested < timing.lockWait ? timing.lockWait : timing.landFrames - rested;
     p.phase = split ? Phase::Split : Phase::Land;
-    p.wait = split ? split : land;
+    p.wait = split ? split : timing.landAfterLock(rested) + timing.checkFrames;
     return e;
 }
 
@@ -179,9 +180,9 @@ inline void settlePlayer(Player& p, const Rules& rules, const Timing& timing, Rn
     if (p.phase != Phase::Decide) return;
     int heights[W];
     p.field.heights(heights);
-    if (dropGarbage(p.field, p.incoming, rules, garbageRng, p.dropped)) {
+    if (const int taken = dropGarbage(p.field, p.incoming, rules, garbageRng, p.dropped)) {
         e.garbageFell = true;
-        if (const int frames = timing.garbageFrames(heights, p.dropped)) {
+        if (const int frames = timing.garbageFrames(heights, p.dropped, taken)) {
             p.phase = Phase::Garbage;
             p.wait = frames;
             return;

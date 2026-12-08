@@ -46,14 +46,17 @@ struct View {
             lockX[0] = p.pair.x, lockY[0] = p.placed.axisY, lockColor[0] = p.colors.axis;
             lockX[1] = p.pair.childX(), lockY[1] = p.placed.childY, lockColor[1] = p.colors.child;
             restAt[0] = restAt[1] = -1;
-            if (p.phase == Phase::Split) // a split near the top starts later (see Timing::splitFrames)
-                restAt[p.placed.axisY < p.placed.lockY ? 0 : 1] = p.wait - t.splitFrames(p.placed.split, 0, 0) + t.splitFall(p.placed.split);
+            if (p.phase == Phase::Split) // (the fall of the piece of a split: Timing::splitTime)
+                restAt[p.placed.axisY < p.placed.lockY ? 0 : 1] = p.wait - t.splitTime(p.placed.split) + t.splitFall(p.placed.split);
         }
         if (e.waveStarted) {
             popping = p.wave.wave.cleared | p.wave.wave.garbage;
             chainShown = p.chain.chains, chainTimer = 70;
         }
-        if (p.phase == Phase::Land && p.wait == DEFAULT_TIMING.landFrames) total = p.wait;
+        // (after a split: the landing of the piece that fell, then the check)
+        if (p.phase == Phase::Land && p.placed.split &&
+            p.wait == DEFAULT_TIMING.landAfterSplit(p.placed.split, p.placed.lockY) + DEFAULT_TIMING.checkFrames)
+            total = p.wait;
         if (chainTimer) --chainTimer;
         if (p.phase == Phase::Control) {
             const float tx = float(p.pair.x), ty = float(p.pair.y) + (p.pair.upper ? 0.5f : 0.f);

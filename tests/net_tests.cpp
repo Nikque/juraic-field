@@ -133,6 +133,16 @@ static void testEnds() {
         for (int i = 0; i < 100; ++i) host.tick(), guest.tick();
         check(guest.state == NetPeer::Refused && guest.reason == "version" && host.state == NetPeer::Waiting, "a guest of another version was not refused");
     }
+    // The game of the version before the preview's ledger went over the line (16) is refused, either end calling.
+    static_assert(TIMING_VERSION >= 17, "a match of two machines keeps the ledger from version 17 on");
+    for (int old = 0; old < 2; ++old) {
+        auto wire = std::make_shared<FakeWire>();
+        NetPeer host, guest;
+        host.wait(std::make_unique<FakeLine>(wire, 0), NetMatch{}, "h", old ? 16 : TIMING_VERSION);
+        guest.call(std::make_unique<FakeLine>(wire, 1), "g", old ? TIMING_VERSION : 16);
+        for (int i = 0; i < 100; ++i) host.tick(), guest.tick();
+        check(guest.state == NetPeer::Refused && guest.reason == "version", "a game of version 16 was not refused");
+    }
     for (int way = 0; way < 2; ++way) {
         auto wire = std::make_shared<FakeWire>();
         wire->delay = 3;

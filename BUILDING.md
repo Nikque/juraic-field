@@ -20,6 +20,22 @@ cd build/Release
 
 性能測定は、必ず **Release** で行ってください。ビルドすると、`media/` の絵と曲が exe の隣（`background`・`bgm`）にコピーされます。
 
+### AI の置き方の表（`route-tables`）
+
+ゲームは起動の時に、exe の隣の `route-tables` フォルダーから AI の置き方の表を読みます（設定の `aiRouteTables=1`、初期値）。表は git に入っていないので、ビルドしただけでは置かれません。表が無ければ、AI は探索で同じ手を選びます（判断に時間がかかります）。
+
+| ファイル | 中身 | 大きさ |
+| --- | --- | --- |
+| `straight-default.jrt` | キャンセルなしの時の、組をそのまま下ろす操作 | 約 200 MB |
+| `straight-recorded.jrt` | キャンセルありの時の、組をそのまま下ろす操作 | 約 400 MB |
+| `fastest-recorded.jrt` | キャンセルありの時の、最も早く置ける操作（`fastestEnd`） | 約 400 MB |
+| `picture-recorded.jrt` | 実機の画面認識の Ex の操作を縮める探索を省けるか（`shortenPictureWay`） | 約 50 MB |
+
+- 表は盤の各列の高さ（13 段と 14 段目まで）と置き方を鍵にした物で、`tools/route_table_gen` で作ります（使い方は `tools/route_table_gen.cpp` の先頭）。作るには多くの CPU 時間がかかります。
+- 読み込みの時に、表ごとに確かめの 16 件を探索でやり直します。合わない表、短い表、別の版や別の設定で作った表があると、どの表も使いません。
+- `route_table_tests`（CTest の `ai_route_tables`）が、鍵・引き方・合わない表を断ることを確かめます。
+- PGO の学習（`tools/native_training.py`）は、exe の隣に表を置いて流すと、表を引く所も学習します。学習の後の確かめ（`--recheck`）で、表を引いた数を `route tables in all rounds: … hits, … misses` と書きます。Windows では、実機の画面認識の道も `--check-picture-rounds` で流します。
+
 Windows では、SDL 3 があると、PlayStation のパッドと Switch の Pro コントローラー・Joy-Con を SDL 3 で読みます。これらのパッドは、ほかのソフトに頼まれると独自の形で送るようになります（Pro コントローラーは USB では必ず）。すると Windows の汎用の読み方では、押していない方向やボタンが押されているように読めてしまうためです。
 
 SDL 3 が無くてもビルドはでき、その時はこれらのパッドも汎用の読み方で読みます。SDL 3 は静的ライブラリーとしてビルドし、`CMAKE_PREFIX_PATH` で指定します。
@@ -100,6 +116,6 @@ python tests/verify_output.py generator.log --allow-extra
 | `media/` | 同梱の絵と曲、その作り方の記録、Linux 版のフォント（`fonts/`） |
 | `third_party/` | Linux 版が使う 1 ファイルのライブラリー（stb・dr_libs）、Windows 版が仮想のパッドに使う ViGEmClient と、そのライセンス |
 | `tests/` | テスト。`tests/reference/v030_engine.h` は照合用に残した v0.3.0 のエンジン |
-| `tools/` | AI どうしの対戦（`ai_match`）、1 人での探索の測定と調整（`ai_toko`・`ai_tune`）、ベンチマーク、到達規則の比較、配布版の作成 |
+| `tools/` | AI どうしの対戦（`ai_match`）、1 人での探索の測定と調整（`ai_toko`・`ai_tune`）、ベンチマーク、到達規則の比較、AI の置き方の表の生成（`route_table_gen`）、配布版の作成 |
 | `examples/`・`benchmarks/` | 盤面ジェネレーターの例と、その速度の測定の記録 |
 | `licenses/` | 対戦 AI で使っているコードのライセンスと著作権表示。Linux 版に入るもの（SDL 3・stb・dr_libs・BIZ UDPゴシック。SDL 3 は Windows 版にも）と、Windows 版に入る ViGEmClient のライセンス |

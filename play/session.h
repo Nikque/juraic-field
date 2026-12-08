@@ -214,6 +214,9 @@ struct Versus {
     int64_t logged[2][5]{}; // what the AI of each seat had counted of its thinking when a round was judged last (App::judgeThinking)
     // When set: given the settings of the AI of a seat as they are made (seat), before the AI is made with them.
     std::function<void(int seat, ai::Params&)> adjust;
+    // The settings adjust gives by name (as loadParams reads them): they keep their values over those of the AI's name
+    // and level.
+    ai::ParamGiven adjusted;
 
     // name = one of ai/agents.h, or empty for a person. live: the match is played at the speed of
     // the screen (a self-test plays its frames as fast as they come).
@@ -260,12 +263,13 @@ struct Versus {
         // ai/build.h; the choices are the same, a wide search takes less time)
         if (live && s.aiThreads > 0) params.searchThreads = s.aiThreads;
         // On a slower machine the searches are cut short rather than the pair kept waiting: they stop
-        // 180 ms after the choice was begun, 20 ms before the pair appears. (Not in a
-        // self-test: there the buttons must not depend on the machine.)
-        // (begun later than 200 ms before the pair, a choice has less: what is left 20 ms before the pair)
+        // 180 ms after the choice was begun at the latest, and early enough for the choice to be made before
+        // the frame its pair appears in (ai/params.h thinkSpare; the choice begins in the first of the 10 frames
+        // before the pair). (Not in a self-test: there the buttons must not depend on the machine.)
+        // (with aiLead: what is left 20 ms before the pair, if that is less)
         if (live) params.thinkBudget = liveThinkBudget(s.aiLead, s.aiBudget);
         if (adjust) adjust(i, params);
-        agent[i] = name.empty() ? nullptr : ai::makeConfiguredAgent(name, params);
+        agent[i] = name.empty() ? nullptr : ai::makeConfiguredAgent(name, params, &adjusted);
         // (for the replay: what the AI needs to make its choices again, replay.h)
         seatLog[i] = AiLog{name, 0, params.beamWidth, params.beamDepth, params.beamQueues, params.thinkAhead, {}};
         if (ai::X3Agent* x3 = dynamic_cast<ai::X3Agent*>(agent[i].get())) x3->noting = true;

@@ -160,7 +160,9 @@ static Drawn draw(Canvas& c, const Layout& l, const Round& r, bool ready, Rng& n
         };
         if (p.phase == Phase::Control) pair(p.pair, p.colors);
         else if (p.phase == Phase::Next && p.wait <= 1 && !ready && !p.field.dead()) pair(spawnPair(r.timing), r.tsumo.pair(p.nextPair)); // (one frame before it can be moved)
-        if (!ready && (p.phase == Phase::Split || (p.phase == Phase::Land && !quietLanding) || p.phase == Phase::Wave || p.phase == Phase::Garbage)) {
+        // (the check after the landing, Timing::checkFrames at the end of Phase::Land: nothing moves on the screen)
+        const bool landing = p.phase == Phase::Land && p.wait > r.timing.checkFrames;
+        if (!ready && (p.phase == Phase::Split || (landing && !quietLanding) || p.phase == Phase::Wave || p.phase == Phase::Garbage)) {
             // Something moves: a piece between two places, a piece at rest hidden.
             out.moving[s] = true;
             int h[W];
@@ -1072,6 +1074,36 @@ static void testRow13Kept() {
         check(partial.model[1].followed == 0 && field.f.get(0, 12) == 5 && field.f.get(1, 12) == EMPTY,
               "the partly visible thirteenth row puts the child in the wrong column");
     }
+    // The window did not show the child. Its colour is visible only on row 13.
+    // A valid placement hint fixes position; an incompatible hint must allow another position.
+    for (const int hint : {-1, placementId({1, LEFT}), placementId({4, UP})}) {
+        Follower partial = f;
+        partial.tracker.side[1].colors.child = EMPTY;
+        if (hint >= 0) partial.tell(1, 0, placement(hint));
+        Reading top = landed;
+        top.side[1].point[0][24] = 3;
+        top.side[1].point[1][24] = EMPTY;
+        int64_t frame = at;
+        for (int k = 0; k < 6; ++k) partial.step(top, frame++);
+        Reading spawn = window(top, {3, 3}, {4, 4});
+        spawn.side[1].point[SPAWN_X][23] = 1;
+        partial.step(spawn, frame);
+        const auto& field = partial.model[1].core.field;
+        check(partial.model[1].followed == 0 && field.f.get(0, 12) == 3 && field.f.get(1, 12) == EMPTY,
+              "unknown child colour from the thirteenth row lost with hint " + std::to_string(hint));
+    }
+    {
+        Follower split = f;
+        split.tracker.side[1].colors.child = EMPTY;
+        split.tell(1, 0, {1, LEFT});
+        Reading part = window(tall, {1, 2}, {3, 3});
+        part.side[1].point[0][24] = 3; // child visible before the axis reaches column two
+        int64_t frame = at;
+        for (int k = 0; k < 4; ++k) split.step(part, frame++);
+        const auto& model = split.model[1];
+        check(model.lying && placementId(model.at) == placementId({1, LEFT}) && model.colors.child == 3,
+              "a partly landed hinted pair lost the child's visible colour");
+    }
     for (int k = 0; k < 6; ++k) f.step(landed, at++);
     // The next pair (1 2) appears.
     Reading next = window(landed, {3, 3}, {4, 4});
@@ -1099,6 +1131,50 @@ static void testRow13Kept() {
     check(taken.f.get(0, 12) == 5 && taken.f.get(1, 12) == EMPTY && taken.row14[0] == 3, "the driver does not take the 13th and 14th rows from its engine");
     check(taken.f.get(3, 0) == 4 && taken.f.get(3, 1) == EMPTY, "the driver takes a column from its engine that the screen shows otherwise");
     std::cout << "a pair put with a piece in the 13th row, which the screen does not show, is found and the piece kept\n";
+}
+
+// Two placements that leave the twelve rows alike: a pair seen lying across the second and third columns, the first
+// column twelve high and the second eleven, turned down there in the frame after - its axis kicked up into the 13th row
+// of the second column, its child on the stack -, shows its child in the 12th row of the second column, as the pair
+// lying across the first two columns does with its child split down there. That one it reaches from where it was seen
+// last only by a turn, a turn back and a move: not in the one frame before the piece showed at rest (drawn round 120,
+// pair 34, twelve rows shown: found lying across the first two columns, put standing on the second).
+static void testRow13ReachedFromLastSeen() {
+    Layout l = sampleLayout();
+    for (SideLayout& side : l.side) side.shownRows = 12;
+    const Rules rules;
+    ai::Params narrow;
+    narrow.beamWidth = 30, narrow.beamDepth = 8, narrow.beamQueues = 3;
+    constexpr uint64_t seed = 120;
+    constexpr int pair = 34;
+    Round r;
+    r.start(rules, seed, 2);
+    Canvas canvas(1280, 720, l);
+    Rng noise(seed, 7);
+    const std::unique_ptr<ai::Agent> a = ai::makeAgent("x3", narrow), b = ai::makeAgent("x3", narrow);
+    a->startRound(0, seed), b->startRound(1, seed + 1);
+    Follower follow;
+    int64_t clock = 1000;
+    for (int f = 0; f < 45; ++f, ++clock) {
+        draw(canvas, l, r, true, noise);
+        follow.step(read(canvas.picture(), l), clock);
+    }
+    std::vector<int> truth;
+    int found = -1;
+    PlayerEvents e[2];
+    for (int f = 0; f < 4000 && r.state == RoundState::Playing && found < 0; ++f, ++clock) {
+        draw(canvas, l, r, false, noise);
+        follow.step(read(canvas.picture(), l), clock);
+        if (follow.model[0].followed >= pair) found = follow.model[0].followed == pair ? placementId(follow.model[0].placed) : -2;
+        const uint8_t both[2] = {a->frame(ai::observe(r, 0)), b->frame(ai::observe(r, 1))};
+        r.step(both, e);
+        if (e[0].locked) truth.push_back(placementId(r.player[0].pair.placement()));
+    }
+    check(truth.size() > size_t(pair) && truth[size_t(pair)] == placementId(Placement{1, DOWN}),
+          "drawn round 120 played otherwise: its pair 34 not put standing on the second column");
+    check(found == truth[size_t(pair)], "a pair turned down onto a column eleven high, its axis into the 13th row, is found at placement " +
+                                            std::to_string(found) + ", not " + std::to_string(truth[size_t(pair)]));
+    std::cout << "of two placements that leave the twelve rows alike, not the one the pair seen last could not reach is found\n";
 }
 
 // Garbage that falls on a column twelve high goes into its 13th row, which the screen does not show (on rounds drawn as
@@ -1223,6 +1299,64 @@ static void testSecondChoiceHeld() {
     std::cout << "the AI playing 2P goes straight down while its second choice is on its way\n";
 }
 
+// The AI of the mode with the ways over soonest (Ex: tapHold 2, spareFrame, fastestWays): from its second pair on, the
+// frame in which a pair appears makes no search for a shorter way (InputPlanner::shortenPictureWay) - such a search took
+// longer than the frame, and the first button of the pair was late.
+// With the ways made ahead (InputPlanner::pictureAhead) and a clock that waits for them (fastestWaits), every button
+// is the one without them.
+struct PictureAheadRun {
+    int appeared = 0, searchedThen = 0;
+    int64_t ready = 0, missed = 0;
+    std::vector<uint8_t> buttons;
+};
+static PictureAheadRun pictureAheadRun(bool ahead) {
+    const bool was = ai::InputPlanner::pictureAhead;
+    ai::InputPlanner::pictureAhead = ahead;
+    PictureAheadRun run;
+    ai::Params narrow;
+    narrow.beamWidth = 30, narrow.beamDepth = 8, narrow.beamQueues = 3;
+    Rules rules = realGameRules();
+    rules.cancel = true;
+    int& appeared = run.appeared;
+    int& searchedThen = run.searchedThen;
+    for (const uint64_t seed : {141, 142}) {
+        std::unique_ptr<ai::Agent> a = ai::makeAgent("x3", narrow);
+        Driver::prepare(a.get());
+        auto* placing = dynamic_cast<ai::PlacementAgent*>(a.get());
+        check(placing != nullptr, "the AI of the mode places pairs");
+        placing->fastestWays = true, placing->exFlip = true, placing->ahead = 12, placing->fastestWaits = true;
+        Round r;
+        r.start(rules, seed, 1);
+        a->startRound(0, seed + 1);
+        ai::Observation o;
+        PlayerEvents e[2];
+        for (int f = 0; f < 20000 && r.state == RoundState::Playing && r.player[0].moves < 30; ++f) {
+            ai::observe(r, 0, o);
+            const bool appears = o.self().phase == Phase::Next && o.self().wait == 1 && o.self().nextPair > 0;
+            const int64_t before = placing->ways().pictureSearches;
+            const uint8_t now[2] = {a->frame(o), 0};
+            if (appears) ++appeared, searchedThen += placing->ways().pictureSearches > before;
+            run.buttons.push_back(now[0]);
+            r.step(now, e);
+        }
+        run.ready += placing->ways().pictureReady, run.missed += placing->ways().pictureMissed;
+    }
+    ai::InputPlanner::pictureAhead = was;
+    return run;
+}
+
+static void testPictureWayAhead() {
+    const PictureAheadRun on = pictureAheadRun(true), off = pictureAheadRun(false);
+    check(on.appeared >= 50, "the test of the ways made ahead is not exercised: " + std::to_string(on.appeared) + " pairs");
+    check(off.searchedThen > 0, "without the ways made ahead no pair searched as it appeared (the test shows nothing)");
+    check(on.searchedThen == 0, "a search for a shorter way in the frame a pair appears: " + std::to_string(on.searchedThen) + " of " +
+                                    std::to_string(on.appeared) + " pairs");
+    check(on.ready >= on.appeared && on.missed == 0, "ways made ahead taken " + std::to_string(on.ready) + ", not " + std::to_string(on.missed));
+    check(on.buttons == off.buttons, "the ways made ahead press other buttons than the search as the pair appears");
+    std::cout << "the AI of the mode: no search for a shorter way as a pair appears (" << on.appeared << " pairs, " << off.searchedThen
+              << " searched so without the ways made ahead), the same buttons\n";
+}
+
 // A corrected field or known pair invalidates a choice, including a choice still running on another thread.
 static void testChoiceAfterCorrection() {
     struct Choosing : ai::PlacementAgent {
@@ -1279,6 +1413,37 @@ static void testChoiceAfterCorrection() {
     }
     check(slow.choices == 2 && slow.targetPlacement() == 1, "the asynchronous choice of the old field survives its correction");
     std::cout << "choices are renewed after the field or pair colours change, without waiting for an unfinished choice\n";
+}
+
+// The frame counts of the own seat with the cancels (the ways over soonest of an Ex level): the rules read off records of
+// the real game on the tracker's, in the AI's reading (observeWith) and in the driver's engine (Driver::ownTiming) alike;
+// without them the tracker's, and the other seat is followed with the tracker's either way.
+static void testOwnTimingWithCancels() {
+    Tracker t;
+    const Timing picture = realGameTiming(), recorded = recordedRules(picture);
+    ai::Observation o;
+    Rules cancel;
+    cancel.cancel = true;
+    observeWith(t, 1, cancel, nullptr, 0, o);
+    check(o.timing.landThenLock && o.timing.restBoth && o.timing.firstOwnLanding && o.timing.turnLockFrames == recorded.turnLockFrames &&
+              o.timing.quickFall == recorded.quickFall && o.timing.nextShown == recorded.nextShown,
+          "with the cancels the AI reads with the rules read off records of the real game");
+    observeWith(t, 1, Rules{}, nullptr, 0, o);
+    check(!o.timing.landThenLock && !o.timing.restBoth && o.timing.quickTurnLock == picture.quickTurnLock && o.timing.nextShown == picture.nextShown,
+          "without the cancels the AI reads with the tracker's frame counts");
+    check(!t.timing.landThenLock, "the tracker follows the other seat with its own frame counts");
+    for (const char* name : {"lv38ex", "lv39ex", "lv39", "lv30"}) {
+        Driver d;
+        d.agent = ai::makeAgent(name);
+        Driver::prepare(d.agent.get());
+        check(d.agent != nullptr, std::string("the level is known: ") + name);
+        d.setPictureRules(d.agent.get());
+        const bool ex = std::string(name).size() > 4 && std::string(name).substr(4) == "ex";
+        const Timing own = d.ownTiming(t);
+        check(d.rules.cancel == ex && own.landThenLock == ex && own.restBoth == ex && own.quickTurnLock == picture.quickTurnLock,
+              std::string("the driver plays the own seat with the frame counts the AI reads with: ") + name);
+    }
+    std::cout << "with the cancels the own seat is played and read with the rules read off records of the real game; the other seat followed as before\n";
 }
 
 static void testViewsOfBothSides() {
@@ -1457,6 +1622,78 @@ static void testPutUnseenWindowHalfRead() {
           "a pair seen after one put under a light, the window half read, is not the pair after it (" + std::to_string(t.side[1].pairs) + "+" + std::to_string(t.side[1].unseen) + " pairs)");
     check(is(t, 1, {5, 3}) && is(t, 2, {2, 2}) && t.doubts == 0, "the pair put under a light is learnt again as the one seen after it");
     std::cout << "a pair seen after one put under a light, the window half read, is the pair after it\n";
+}
+
+// Two pairs alike in the window: the first of them put under a light, the window moving on for it unseen as the light
+// goes - or not read at all under the light -; the second seen where pairs appear before the window's move for it is read.
+// The pieces at rest are those the pair before appeared over and the pieces of that pair and of the one put unseen: the
+// pair seen is the second of the two (on the real game 1P put pairs so in lights of 30 and 70 frames, and the one after
+// was taken for it: the pieces at rest were found other than followed).
+static void testPutUnseenAlikeInWindow() {
+    for (const bool windowRead : {true, false}) {
+        Reading empty;
+        for (SideRead& side : empty.side) {
+            for (auto& column : side.point)
+                for (int k = 0; k < play::realgame::POINTS; ++k) column[k] = pointHeight(k) > 12 ? HIDDEN : EMPTY;
+            side.next[0] = {5, 4}, side.next[1] = {3, 2};
+            side.nextRead[0] = side.nextRead[1] = true;
+        }
+        const auto window = [](Reading r, Pair next, Pair after, bool read = true) {
+            for (SideRead& side : r.side) side.next[0] = next, side.next[1] = after, side.nextRead[0] = side.nextRead[1] = read;
+            return r;
+        };
+        const auto is = [](const Tracker& t, int i, Pair p) { return t.knows(1, i) && t.pairOf(1, i).axis == p.axis && t.pairOf(1, i).child == p.child; };
+        const std::string how = windowRead ? " (the window read under the light)" : " (the window not read under the light)";
+        // (not read, the pair after the two alike is a third alike, as on the real game: the window seen after the pair
+        //  showing it first)
+        const Pair third = windowRead ? Pair{4, 1} : Pair{3, 2}, fourth = windowRead ? Pair{1, 1} : Pair{4, 1};
+        int64_t at = 90000;
+        Tracker t;
+        for (int f = 0; f < t.roundGap + 5; ++f) t.step(empty, at++);
+        // Pair 0 (5 4) appears; the window moves on to 3 2 / 3 2.
+        Reading first = window(empty, {3, 2}, {3, 2});
+        first.side[1].point[SPAWN_X][23] = 5;
+        for (int f = 0; f < 4; ++f) t.step(first, at++);
+        check(t.side[1].pairs == 1 && is(t, 1, {3, 2}) && is(t, 2, {3, 2}), "the pairs after the first one are not learnt" + how);
+        // It comes to rest in the first column.
+        Reading rest = window(empty, {3, 2}, {3, 2});
+        rest.side[1].point[0][0] = rest.side[1].point[0][1] = 5, rest.side[1].point[0][2] = rest.side[1].point[0][3] = 4;
+        for (int f = 0; f < 30; ++f) t.step(rest, at++);
+        // A light over the field for 30 frames: pair 1 (3 2) appears and is put in the sixth column under it, the window
+        // moving on to 3 2 / 4 1 - alike as it stood but for its second place -, or not read.
+        Reading lit = windowRead ? window(rest, {3, 2}, {4, 1}) : window(rest, {}, {}, false);
+        lit.side[1].unsure = 6;
+        for (int f = 0; f < 30; ++f) t.step(lit, at++);
+        // The light goes, the window moving on for pair 2 (not read); pair 2 (3 2) is seen where pairs appear over pair 0 and
+        // pair 1; the window is read standing after it.
+        Reading put = rest;
+        put.side[1].point[5][0] = put.side[1].point[5][1] = 3, put.side[1].point[5][2] = put.side[1].point[5][3] = 2;
+        Reading second = window(put, {}, {}, false);
+        for (int f = 0; f < 2; ++f) t.step(second, at++);
+        second.side[1].point[SPAWN_X][23] = 3;
+        t.step(second, at++);
+        check(t.side[1].pairs + t.side[1].unseen == 3 && t.side[1].inHand,
+              "a pair seen after one alike put under a light, over the pieces of both, is not the pair after it (" + std::to_string(t.side[1].pairs) + "+" +
+                  std::to_string(t.side[1].unseen) + " pairs)" + how);
+        Reading moved = window(second, third, fourth);
+        for (int f = 0; f < 16; ++f) t.step(moved, at++);
+        check(t.side[1].pairs + t.side[1].unseen == 3 && t.side[1].inHand && t.doubts == 0, "the window's move read after it does not number it again" + how);
+        check(is(t, 3, third) && is(t, 4, fourth), "the window read after it is learnt as the pairs after the one seen" + how);
+        // One pair put since the pair before appeared: the pair seen is the one that comes.
+        Tracker u;
+        at = 95000;
+        for (int f = 0; f < u.roundGap + 5; ++f) u.step(empty, at++);
+        for (int f = 0; f < 4; ++f) u.step(first, at++);
+        for (int f = 0; f < 30; ++f) u.step(rest, at++);
+        for (int f = 0; f < 30; ++f) u.step(lit, at++);
+        Reading one = window(rest, {}, {}, false);
+        for (int f = 0; f < 2; ++f) u.step(one, at++);
+        one.side[1].point[SPAWN_X][23] = 3;
+        u.step(one, at++);
+        check(u.side[1].pairs + u.side[1].unseen == 2 && u.side[1].inHand, "a pair seen over the pieces of the pair before alone is numbered as before (" +
+              std::to_string(u.side[1].pairs) + "+" + std::to_string(u.side[1].unseen) + " pairs)" + how);
+    }
+    std::cout << "a pair seen after one alike put under a light, over the pieces of both, is the pair after it\n";
 }
 
 // A pair of 2P put into the 13th and 14th rows under a light, the next pair seen (Follower): of the ways the game can
@@ -2091,7 +2328,7 @@ static void testOtherSideAtItsFrame() {
     g.tracker.side[0].changedAt = 98, g.tracker.side[0].clear = true;
     g.tracker.side[1].pairs = 3;
     g.observeAt(1, Rules{}, own, 103, o);
-    const int land = g.tracker.timing.landFrames;
+    const int land = g.tracker.timing.lockToCheck(0, 0); // (Phase::Land: the landing and the check)
     check(o.player[0].phase == Phase::Land && o.player[0].wait == std::max(1, land - 2 - 3), "the other side's landing shown as of the reading: wait " + std::to_string(o.player[0].wait));
     g.observeAt(1, Rules{}, own, 100 + land + 5, o);
     check(o.player[0].phase == Phase::Land && o.player[0].wait == 1, "the other side's landing shown past its end");
@@ -2143,8 +2380,6 @@ struct DriveCounts {
     long mostUnbegun = 0; // the most frames a pair of 2P was in play before a button sent for it reached the game
     long unbegunFrames = 0; // ... such frames in all
     long early = 0;         // pairs of 2P the driver began before they appeared (Driver::early)
-    long highUnallowed = 0; // pairs of 2P taken up into the 13th row that the AI had not let go up (PlacementAgent::climbing)
-    long steeredLow = 0;    // of steered: those a way through the 13th row still led to the placement chosen
     long lagTaken = 0;  // rounds that ended with the driver using the lag of the pad
     long turnsFound = 0; // rounds that ended with the driver turning the other way round (the pad turns so)
     long downAtSpawn = 0; // pairs of 2P that took the down button in the frame they appeared (sent before they were seen)
@@ -2167,8 +2402,8 @@ struct DriveCounts {
     // (PlacementAgent::rerouted, steered).
     long rerouted = 0, steered = 0;
     // The pairs of 2P taken up into the 13th row on their way (a quick turn, a turn that lifts the axis there) by buttons
-    // sent for them, and the pairs whose ways the AI let do so (PlacementAgent::climbs).
-    long highPairs = 0, climbs = 0;
+    // sent for them.
+    long highPairs = 0;
     long walledHeld = 0; // Driver::walledHeld of the rounds
     // Of leftAlone and downAtSpawn: the pairs that were the third of three pairs alike (the window tells of them by no
     // pair it shows; lit as they appear, the driver begins them only as the screen shows them).
@@ -2656,7 +2891,6 @@ static void driveRound(uint64_t seed, DriveCounts& n, DriveScenario how) {
     bool quickMissed = false; // the last pair of 2P locked was turned quickly and locked elsewhere than the AI chose
     int sinceQuick = -1;      // frames since the pair of 2P in play last turned quickly (-1: it has not)
     bool earlyPair = false;   // ... and it took a turn sooner after it than the driver's engine takes one
-    int spawnIndex = -1;   // ... its number
     int64_t garbageAt = -1, clearAt = -1, lockedAt = -1; // the frames of the clock garbage last fell on 2P, its last clear picture, its last lock
     bool beginning = false; // the pair in play has taken no button sent for it yet ...
     long unbegun = 0;       // ... in so many frames
@@ -3031,7 +3265,7 @@ static void driveRound(uint64_t seed, DriveCounts& n, DriveScenario how) {
         if (e[1].spawned) ++spawns, n.early += ps.appear(clock, r.player[1].nextPair), n.appeared.push_back(clock), n.wordsSpawns += words;
         if (e[1].spawned && how.hideAppearing) hideFor = std::max(hideFor, how.hideAppearing);
         ps.take(from);
-        if (e[1].spawned) beginning = true, unbegun = 0, spawnIndex = r.player[1].nextPair - 1;
+        if (e[1].spawned) beginning = true, unbegun = 0;
         if (beginning && ps.firstBegunAt >= 0 && from >= ps.firstBegunAt) beginning = false;
         if (beginning && !e[1].spawned && r.player[1].phase == Phase::Control) n.mostUnbegun = std::max(n.mostUnbegun, ++unbegun), ++n.unbegunFrames;
         if (e[1].garbageFell) garbageAt = clock;
@@ -3065,10 +3299,6 @@ static void driveRound(uint64_t seed, DriveCounts& n, DriveScenario how) {
         if (how.glitchAfterTurn && e[1].control.moved && f - turnedAt <= 2 && !ps.leftOver && !e[1].spawned && r.player[1].phase == Phase::Control && recent.size() == 3 &&
             glitcher.below(2) == 0)
             glitchAt = recent.front(), glitchNext = true;
-        if (e[1].locked && highPair) {
-            const auto* placing = dynamic_cast<const ai::PlacementAgent*>(d.agent.get());
-            n.highUnallowed += !placing || std::find(placing->climbing.begin(), placing->climbing.end(), spawnIndex) == placing->climbing.end();
-        }
         if (!ps.leftOver && !e[1].spawned && e[1].control.quickTurned) quickPair = true;
         // (a quick turn of the round that put the child below an axis that stayed: Timing::queuedTurnBelow)
         if (e[1].control.quickTurned && r.player[1].pair.dir == DOWN && r.player[1].pair.y == pairBefore.y) ++n.quickBelow;
@@ -3115,7 +3345,7 @@ static void driveRound(uint64_t seed, DriveCounts& n, DriveScenario how) {
     n.walledHeld += d.walledHeld;
     n.quickLost += quickMissed && r.state != RoundState::Playing && r.state != RoundState::Won1;
     if (const auto* placing = dynamic_cast<const ai::PlacementAgent*>(d.agent.get())) {
-        n.rerouted += placing->rerouted, n.steered += placing->steered, n.steeredLow += placing->steeredLow, n.climbs += placing->climbs;
+        n.rerouted += placing->rerouted, n.steered += placing->steered;
         const ai::InputPlanner& w = placing->ways();
         n.ways[0] += w.sureWays, n.ways[1] += w.steadyWays, n.ways[2] += w.probingWays, n.ways[3] += w.seenWays, n.ways[4] += w.blindWays;
     }
@@ -3508,24 +3738,17 @@ static void testUnseenPairsInARow() {
     std::cout << "pairs begun unseen one after the other: " << lit.hits << " of " << lit.locks << " where the AI chose\n";
 }
 
-// The AI of the mode (Driver::prepare) with its pairs kept below the 13th row (PlacementAgent::keepLow), which the mode
-// itself does not ask for.
-static void keepLowIn(ai::Agent* agent) {
-    if (auto* placing = dynamic_cast<ai::PlacementAgent*>(agent)) placing->keepLow = true;
-}
-
 // Pairs begun unseen with garbage falling before them (a light of 30 or 50 frames over the screen of 2P as one pair in
 // three appears, 6 pieces of garbage before each of them): the engine knows of no garbage, and the game's pair lies on a
 // field higher than the engine's. It goes down by itself until it is turned and moved where it goes, and can still be
 // moved as it lies. (Held down from the first frame, 8 pairs of 85 in these rounds lay down before their last move; not
 // held down, 3 or 4 of 78 or 79 in rounds drawn otherwise.) A pair begun unseen after garbage the screen showed come to
 // rest is planned on the field the screen showed: begun on the engine's field, which knows of no garbage, the last pair
-// of a round, kept below the 13th row (keepLowIn), was planned over a column the garbage had made twelve high and
-// locked where it appeared (2 or 3 such pairs in the rounds drawn otherwise). The garbage that fell on a column twelve
+// of a round was planned over a column the garbage had made twelve high and locked where it appeared (2 or 3 such pairs in the rounds drawn otherwise). The garbage that fell on a column twelve
 // high went into its 13th row, which the screen does not show: the pairs are begun with it as far as the screen tells
 // (Follower::withGarbage), and with the 13th and 14th rows the AI is shown (Driver::shareHidden). (Begun with the
 // engine's 13th and 14th rows, 30 of 47 pieces there were otherwise than in the rounds; Follower had 14 otherwise, 11 of
-// them garbage; and a pair kept below the 13th row went two columns short.)
+// them garbage.)
 // The ways of the AI over cells of the 13th and 14th rows not sure of, and the pictures they explained.
 static std::string unsureWays(const DriveCounts& c) {
     return "ways over cells not sure of: " + std::to_string(c.ways[0]) + " sure, " + std::to_string(c.ways[1]) + " steady, " + std::to_string(c.ways[2]) + " probing, " +
@@ -3535,28 +3758,24 @@ static std::string unsureWays(const DriveCounts& c) {
 static void testUnseenPairsUnderGarbage() {
     ai::Params narrow;
     narrow.beamWidth = 30, narrow.beamDepth = 8, narrow.beamQueues = 3;
-    DriveCounts n, low;
-    for (const bool keepLow : {false, true})
-        for (const int light : {30, 50})
-            for (int k = 0; k < 2; ++k) {
-                std::unique_ptr<ai::Agent> a = ai::makeAgent("x3", narrow);
-                Driver::prepare(a.get());
-                if (keepLow) keepLowIn(a.get());
-                driveRound(120 + uint64_t(k), keepLow ? low : n, {.lag = 5, .startLag = 6, .given = std::move(a), .hidden = 2, .movedHidden = 1, .quietLanding = true,
-                                                                  .litAsAppears = light, .garbageAsLit = 6});
-            }
+    DriveCounts n;
+    for (const int light : {30, 50})
+        for (int k = 0; k < 2; ++k) {
+            std::unique_ptr<ai::Agent> a = ai::makeAgent("x3", narrow);
+            Driver::prepare(a.get());
+            driveRound(120 + uint64_t(k), n, {.lag = 5, .startLag = 6, .given = std::move(a), .hidden = 2, .movedHidden = 1, .quietLanding = true,
+                                              .litAsAppears = light, .garbageAsLit = 6});
+        }
     const auto counts = [](const DriveCounts& c) {
         return std::to_string(c.hits) + " of " + std::to_string(c.locks) + " where the AI chose (" + std::to_string(c.garbageMisses) + " elsewhere after garbage, " +
                std::to_string(c.unseenGarbageMisses) + " of them after garbage the screen did not show), left alone " + std::to_string(c.leftAlone) + ", the 13th and 14th rows " +
                std::to_string(c.hiddenWrong) + " pieces of " + std::to_string(c.hiddenCells) + " otherwise (" + std::to_string(c.hiddenWrongUnsure) + " of them not sure), " +
                unsureWays(c);
     };
-    // (planned on the engine's field, 3 of 78 and 4 of 70 pairs - kept below the 13th row - went elsewhere)
+    // (planned on the engine's field, 3 of 78 pairs went elsewhere)
     check(n.locks >= 60 && (n.locks - n.hits) * 100 <= n.locks * 4 && n.leftAlone == 0, "with garbage before pairs begun unseen, " + counts(n));
-    check(low.locks >= 60 && (low.locks - low.hits) * 100 <= low.locks * 4 && low.leftAlone == 0,
-          "with garbage before pairs begun unseen, the pairs kept below the 13th row, " + counts(low));
-    check((n.hiddenWrong + low.hiddenWrong) * 4 <= n.hiddenCells + low.hiddenCells, "with garbage before pairs begun unseen, the 13th and 14th rows: " + counts(n) + "; " + counts(low));
-    std::cout << "garbage before pairs begun unseen: " << counts(n) << "; kept below the 13th row " << counts(low) << "\n";
+    check(n.hiddenWrong * 4 <= n.hiddenCells, "with garbage before pairs begun unseen, the 13th and 14th rows: " + counts(n));
+    std::cout << "garbage before pairs begun unseen: " << counts(n) << "\n";
 }
 
 // The screen of 2P not to be read as a pair appears (a light over it, 30 frames: the real game in its thirteenth record,
@@ -3935,30 +4154,21 @@ static void testLateHoldsNothingAway() {
     static std::vector<int> late;
     if (late.empty())
         for (int m = 0; m < 400; ++m) late.push_back(m), late.push_back(8);
-    DriveCounts n, low;
-    for (const uint64_t seed : {120, 121, 122, 123})
-        for (const bool keepLow : {false, true}) {
-            auto a = std::make_unique<KickAgent>();
-            a->lateScript = &late;
-            Driver::prepare(a.get());
-            if (keepLow) keepLowIn(a.get());
-            driveRound(seed, keepLow ? low : n, {.lag = 5, .startLag = 6, .given = std::move(a), .hidden = 2, .movedHidden = 1, .quietLanding = true});
-        }
+    DriveCounts n;
+    for (const uint64_t seed : {120, 121, 122, 123}) {
+        auto a = std::make_unique<KickAgent>();
+        a->lateScript = &late;
+        Driver::prepare(a.get());
+        driveRound(seed, n, {.lag = 5, .startLag = 6, .given = std::move(a), .hidden = 2, .movedHidden = 1, .quietLanding = true});
+    }
     // (the pair falls by itself while its choice is late, and that alone takes a placement out of reach now and then: with
-    //  the down button held at once 24 pairs of 46 were sent to the nearest placement, held as said 3 of 131. Kept below
-    //  the 13th row - keepLowIn -, the AI chooses from the placements reached below it as the pair appears, some of
-    //  them only while the pair is still high: fallen by itself while the choice is late, 10 to 16 pairs of 128 to 131
-    //  in the rounds drawn otherwise went to the nearest, none of them reached through the 13th row either - steeredLow)
+    //  the down button held at once 24 pairs of 46 were sent to the nearest placement, held as said 3 of 131)
     const auto counts = [](const DriveCounts& c) {
-        return std::to_string(c.rerouted) + " pairs found their placement out of reach as the choice came, " + std::to_string(c.steered) + " sent to the nearest (" +
-               std::to_string(c.steeredLow) + " of them reached through the 13th row only); " + std::to_string(c.hits) + " of " + std::to_string(c.locks) +
-               " where the AI chose, " + std::to_string(c.leftAlone) + " left alone";
+        return std::to_string(c.rerouted) + " pairs found their placement out of reach as the choice came, " + std::to_string(c.steered) + " sent to the nearest; " +
+               std::to_string(c.hits) + " of " + std::to_string(c.locks) + " where the AI chose, " + std::to_string(c.leftAlone) + " left alone";
     };
     check(n.locks >= 40 && n.rerouted == 0 && n.steered * 20 <= n.locks && n.leftAlone == 0, "with every choice 8 frames late: " + counts(n));
-    // (16%: with pairs begun early, 19 of 123 in a round drawn otherwise)
-    check(low.locks >= 40 && low.rerouted == 0 && low.steered * 100 <= low.locks * 16 && low.leftAlone == 0,
-          "with every choice 8 frames late, the pairs kept below the 13th row: " + counts(low));
-    std::cout << "every choice 8 frames late: " << counts(n) << "; kept below the 13th row " << counts(low) << "\n";
+    std::cout << "every choice 8 frames late: " << counts(n) << "\n";
 }
 
 static void testKicksShownLate() {
@@ -4107,11 +4317,17 @@ static void testOpponentChainShown(bool fullyHidden = false) {
     ai::Params narrow;
     narrow.beamWidth = 30, narrow.beamDepth = 8, narrow.beamQueues = 3;
     long wave = 0, shownWave = 0, chainsRight = 0, fieldRight = 0;
+    // (with the twelve rows alone: pair 28 of seed 123 lies to the right, its axis hidden in row 13 of column 1 and its
+    //  child shown in row 12 of column 2; the chain that comes after it is read from the pieces the AI has under the 13th row)
+    constexpr uint64_t PIN_SEED = 123;
+    constexpr int PIN_PAIR = 28;
     long nextChainFrames = 0, nextChainMatches = 0;
+    int chainMove = -1;
     bool sawLanding = false;
     Placement landing{};
-    Cell hidden = EMPTY;
-    for (const uint64_t seed : {120, 121, 122}) {
+    Cell hiddenAxis = EMPTY, hidden = EMPTY;
+    for (const uint64_t seed : {120, 121, 122, 123}) {
+        if (seed == PIN_SEED && !fullyHidden) continue;
         Round r;
         r.start(rules, seed, 2);
         Canvas canvas(1280, 720, l);
@@ -4130,10 +4346,10 @@ static void testOpponentChainShown(bool fullyHidden = false) {
             draw(canvas, l, r, false, noise);
             follow.step(read(canvas.picture(), l), clock);
             const SideModel& opponent = follow.model[0];
-            if (fullyHidden && seed == 121 && r.player[0].moves == 36 && opponent.followed == 35) {
+            if (fullyHidden && seed == PIN_SEED && r.player[0].moves == PIN_PAIR && opponent.followed == PIN_PAIR - 1) {
                 sawLanding = true;
                 landing = opponent.placed;
-                hidden = opponent.core.field.f.get(5, 12);
+                hiddenAxis = opponent.core.field.f.get(0, 12), hidden = opponent.core.field.f.get(1, 12);
             }
             if (r.player[0].phase == Phase::Wave) {
                 ai::Observation o;
@@ -4143,7 +4359,8 @@ static void testOpponentChainShown(bool fullyHidden = false) {
                 chainsRight += o.player[0].chain.chains == r.player[0].chain.chains;
                 const bool fieldMatches = Follower::shown(o.player[0].field) == Follower::shown(r.player[0].field);
                 fieldRight += fieldMatches;
-                if (seed == 121 && r.player[0].moves == 37) ++nextChainFrames, nextChainMatches += fieldMatches;
+                if (seed == PIN_SEED && r.player[0].moves > PIN_PAIR && (chainMove < 0 || r.player[0].moves == chainMove))
+                    chainMove = r.player[0].moves, ++nextChainFrames, nextChainMatches += fieldMatches;
             }
             const uint8_t both[2] = {a->frame(ai::observe(r, 0)), b->frame(ai::observe(r, 1))};
             r.step(both, e);
@@ -4152,14 +4369,14 @@ static void testOpponentChainShown(bool fullyHidden = false) {
                   << ": " << fieldRight - firstRight << '/' << wave - firstWave << " twelve-row matches\n";
     }
     if (fullyHidden) {
-        std::cout << "seed 121 chain after pair 36: " << nextChainMatches << '/' << nextChainFrames
+        std::cout << "seed 123 chain after pair 28 (move " << chainMove << "): " << nextChainMatches << '/' << nextChainFrames
                   << " twelve-row matches\n";
-        std::cout << "seed 121 pair 36: placement " << (sawLanding ? placementId(landing) : -1)
-                  << ", row 13 column 6 = " << int(hidden) << std::endl;
-        check(sawLanding && landing.x == 5 && landing.dir == LEFT && hidden == EMPTY,
-              "seed 121 pair 36 leaves its hidden child in the wrong column");
+        std::cout << "seed 123 pair 28: placement " << (sawLanding ? placementId(landing) : -1)
+                  << ", row 13 column 1 = " << int(hiddenAxis) << ", column 2 = " << int(hidden) << std::endl;
+        check(sawLanding && landing.x == 0 && landing.dir == RIGHT && hiddenAxis != EMPTY && hidden == EMPTY,
+              "seed 123 pair 28 leaves its hidden axis in the wrong column");
         check(nextChainFrames >= 100 && nextChainMatches * 10 >= nextChainFrames * 9,
-              "the twelve rows of the chain after seed 121 pair 36 are read incorrectly");
+              "the twelve rows of the chain after seed 123 pair 28 are read incorrectly");
         return;
     }
     const std::string counts = std::to_string(wave) + " frames of chains of 1P: shown running " + std::to_string(shownWave) + ", the chain so far right " +
@@ -4354,33 +4571,8 @@ static void testLiftsShownLate() {
     std::cout << "turns that change the row shown late: " << counts << "\n";
 }
 
-// The 13th row is not on the real game's screen, and what its pair does there is not what the engine does: of the pairs
-// of its records the engine took up there (a quick turn, a floor kick) and then turned or moved, 32 of 49 went elsewhere
-// than the engine locked them, of those it turned quickly 15 of 16, and the pictures could not tell (of the pairs kept
-// below, 2693 of 2875 went where the engine locked them). The AI of the mode with keepLow keeps its pairs below the 13th
-// row and turns none quickly, unless every placement it reaches so fills the 12th row of the third column (the round
-// lost).
-static void testKeepsLow() {
-    ai::Params narrow;
-    narrow.beamWidth = 30, narrow.beamDepth = 8, narrow.beamQueues = 3;
-    DriveCounts n;
-    for (const uint64_t seed : {120, 121, 122, 123, 124, 125}) {
-        std::unique_ptr<ai::Agent> a = seed % 2 ? std::unique_ptr<ai::Agent>(std::make_unique<KickAgent>()) : ai::makeAgent("x3", narrow);
-        Driver::prepare(a.get());
-        keepLowIn(a.get());
-        driveRound(seed, n, {.lag = 5, .startLag = 6, .given = std::move(a), .hidden = 2, .movedHidden = 1, .quietLanding = true});
-    }
-    // (each pair taken up there is one the AI let go so, PlacementAgent::climbing; of the rounds drawn otherwise, 199 of
-    //  199 to 204 of 205 pairs went where the AI chose)
-    const std::string counts = std::to_string(n.highPairs) + " pairs taken up into the 13th row (" + std::to_string(n.highUnallowed) + " not let do so), " +
-                               std::to_string(n.climbs) + " let do so; " + std::to_string(n.hits) + " of " + std::to_string(n.locks) + " pairs where the AI chose, " +
-                               std::to_string(n.leftAlone) + " left alone";
-    check(n.locks >= 150 && n.highUnallowed == 0 && n.leftAlone == 0 && n.hits * 100 >= n.locks * 98, "pairs kept below the 13th row: " + counts);
-    std::cout << "pairs kept below the 13th row: " << counts << "\n";
-}
-
 // The AI of the mode as the mode plays it (Driver::prepare alone) takes its pairs through the 13th row as the AI of a match
-// does: the same rounds as testKeepsLow, pairs taken up there, none left alone. The pairs are begun with the 13th and 14th
+// does: pairs taken up there, none left alone. The pairs are begun with the 13th and 14th
 // rows the AI is shown (Driver::shareHidden): with the engine's own, which put the pairs, of the 251 to 325 pieces there
 // in the 18 rounds of testTurnAfterQuickTurn with no turn for 3 frames (the noise of four streams), 13 to 34 were
 // otherwise than in the round; Follower, whose rows the AI is shown, had 6 to 13 otherwise.
@@ -4388,11 +4580,9 @@ static void testModeUsesThirteenthRow() {
     ai::Params narrow;
     narrow.beamWidth = 30, narrow.beamDepth = 8, narrow.beamQueues = 3;
     DriveCounts n;
-    bool kept = false;
     for (const uint64_t seed : {120, 121, 122, 123, 124, 125}) {
         std::unique_ptr<ai::Agent> a = seed % 2 ? std::unique_ptr<ai::Agent>(std::make_unique<KickAgent>()) : ai::makeAgent("x3", narrow);
         Driver::prepare(a.get());
-        if (auto* placing = dynamic_cast<ai::PlacementAgent*>(a.get())) kept = kept || placing->keepLow;
         driveRound(seed, n, {.lag = 5, .startLag = 6, .given = std::move(a), .hidden = 2, .movedHidden = 1, .quietLanding = true});
     }
     const std::string counts = std::to_string(n.highPairs) + " pairs taken up into the 13th row; " + std::to_string(n.hits) + " of " + std::to_string(n.locks) +
@@ -4400,7 +4590,7 @@ static void testModeUsesThirteenthRow() {
                                " pieces of " + std::to_string(n.hiddenCells) + " otherwise (" + std::to_string(n.hiddenWrongUnsure) + " of them not sure), " + unsureWays(n);
     // (with the noise of four streams, 0 to 12 pieces of 87 to 143 otherwise, every one of them over a column not sure; 30%:
     //  since the AI is shown the other side's chains the rounds go otherwise, 31 of 142 and 27 of 106, all not sure)
-    check(!kept && n.locks >= 150 && n.highPairs > 0 && n.leftAlone == 0 && n.hiddenWrong * 100 <= n.hiddenCells * 30 && (n.hiddenWrong - n.hiddenWrongUnsure) * 20 <= n.hiddenCells,
+    check(n.locks >= 150 && n.highPairs > 0 && n.leftAlone == 0 && n.hiddenWrong * 100 <= n.hiddenCells * 30 && (n.hiddenWrong - n.hiddenWrongUnsure) * 20 <= n.hiddenCells,
           "the AI of the mode, the 13th row used: " + counts);
     std::cout << "the AI of the mode, the 13th row used: " << counts << "\n";
 }
@@ -4490,8 +4680,19 @@ static void testToldPlacements() {
     for (int y = 0; y < 11; ++y) tall.side[1].point[1][2 * y] = tall.side[1].point[1][2 * y + 1] = Cell(3 + y % 2);
     for (int y = 0; y < 11; ++y) tall.side[1].point[3][2 * y] = tall.side[1].point[3][2 * y + 1] = Cell(3 + y % 2);
     for (int y = 0; y < 12; ++y) tall.side[1].point[4][2 * y] = tall.side[1].point[4][2 * y + 1] = Cell(1 + (y + 1) % 2);
-    for (const bool telling : {false, true}) {
+    // (told by the caller, and told from a reader of the game's memory that saw each pair in the hands as the count of
+    //  pairs locked went past it: LocksSeen)
+    for (const int mode : {0, 1, 2}) {
+        const bool telling = mode != 0;
         Follower f;
+        LocksSeen seen;
+        const auto tellPair = [&](int pair, Placement p) {
+            if (mode == 1) f.tell(1, pair, p);
+            if (mode != 2) return;
+            seen.see(1, uint32_t(pair), true, p.x, p.dir);
+            const LocksSeen::Told t = seen.see(1, uint32_t(pair + 1), false, -1, -1);
+            if (t.pair >= 0) f.tell(t.side, t.pair, t.at);
+        };
         int64_t at = 50000;
         for (int k = 0; k < f.tracker.roundGap + 5; ++k) f.step(empty, at++);
         for (int k = 0; k < 5; ++k) f.step(tall, at++);
@@ -4501,7 +4702,7 @@ static void testToldPlacements() {
         first.side[1].point[SPAWN_X][23] = 5;
         for (int k = 0; k < 3; ++k) f.step(first, at++);
         check(f.tracker.side[1].pairs == 1, "the first pair is not seen");
-        if (telling) f.tell(1, 0, placement(placementId({1, LEFT})));
+        tellPair(0, placement(placementId({1, LEFT})));
         Reading landed = window(tall, {1, 2}, {3, 3});
         landed.side[1].point[1][22] = landed.side[1].point[1][23] = 5;
         for (int k = 0; k < 6; ++k) f.step(landed, at++);
@@ -4514,7 +4715,7 @@ static void testToldPlacements() {
         if (telling) check(g.f.get(0, 12) == 4 && g.f.get(1, 12) == EMPTY, "the pair lying as told is not found so");
         else check(g.f.get(1, 12) == 4, "with nothing told, the pair is not found as the first placement that shows the twelve rows so");
         for (int k = 0; k < 2; ++k) f.step(next, at++);
-        if (telling) f.tell(1, 1, placement(placementId({4, UP})));
+        tellPair(1, placement(placementId({4, UP})));
         for (int k = 0; k < 40; ++k) f.step(window(landed, {3, 3}, {4, 4}), at++);
         for (int k = 0; k < 6; ++k) f.step(window(landed, {4, 4}, {2, 2}), at++);
         Reading third = window(landed, {4, 4}, {2, 2});
@@ -4527,6 +4728,16 @@ static void testToldPlacements() {
                   "the pair put out of sight as told is not in the field followed (pair " + std::to_string(f.model[1].followed) + " found, the fifth column's 13th row " +
                       std::to_string(int(h.f.get(4, 12))) + " and 14th " + std::to_string(int(h.row14[4])) + ")");
         else check(f.model[1].followed < 1 && h.f.get(4, 12) == EMPTY && h.row14[4] == EMPTY, "with nothing told, a pair put out of sight is in the field followed");
+    }
+    {
+        LocksSeen seen;
+        seen.see(0, 3, true, 2, RIGHT);
+        check(seen.see(0, 3, true, 3, RIGHT).pair < 0, "a pair still in the hands is told");
+        const LocksSeen::Told t = seen.see(0, 4, true, 2, UP);
+        check(t.side == 0 && t.pair == 3 && t.at.x == 3 && t.at.dir == RIGHT, "the place a pair was last seen in the hands at is not told as the count goes past it");
+        check(seen.see(0, 6, false, -1, -1).pair < 0, "a count that went past two pairs at once tells one");
+        seen.see(0, 0, true, 5, RIGHT);
+        check(seen.see(0, 1, false, -1, -1).pair < 0, "a place no pair can be at is told");
     }
     // (3) A piece in the 13th row of the first column that the field followed has and the game does not (garbage guessed
     // there): the pair told lying with its axis there, its child in the 12th row of the second column, is found so - the
@@ -4619,6 +4830,51 @@ static void testToldPlacements() {
         check(g.f.get(0, 12) == EMPTY && g.f.get(1, 12) == 3, "the engine's garbage in the 13th row is taken back into the field a pair is begun with");
     }
     std::cout << "the own placements told are taken where the screen cannot tell them\n";
+}
+
+// A pair found lying on the third column is moved onto the second, and one picture of it moving draws it over the piece
+// there: that picture is not taken for its lock (the pieces under it gone, as a chain takes them) once the pair is seen
+// lying elsewhere, and the field followed is as the game made it when the next pair appears.
+static void testMovedPairDrawnOverPiece() {
+    Reading empty;
+    for (SideRead& side : empty.side) {
+        for (auto& column : side.point)
+            for (int k = 0; k < play::realgame::POINTS; ++k) column[k] = pointHeight(k) > 12 ? HIDDEN : EMPTY;
+        side.next[0] = {5, 4}, side.next[1] = {1, 2};
+        side.nextRead[0] = side.nextRead[1] = true;
+    }
+    const auto window = [](Reading r, Pair next, Pair after) {
+        for (SideRead& side : r.side) side.next[0] = next, side.next[1] = after;
+        return r;
+    };
+    const auto put = [](Reading& r, int x, int y, Cell c) { r.side[1].point[x][2 * y] = r.side[1].point[x][2 * y + 1] = c; };
+    Reading base = empty;
+    put(base, 1, 0, 3);
+    Follower f;
+    int64_t at = 70000;
+    for (int k = 0; k < f.tracker.roundGap + 5; ++k) f.step(empty, at++);
+    for (int k = 0; k < 5; ++k) f.step(base, at++);
+    Reading first = window(base, {1, 2}, {3, 3});
+    first.side[1].point[SPAWN_X][23] = 5;
+    for (int k = 0; k < 3; ++k) f.step(first, at++);
+    Reading third = window(base, {1, 2}, {3, 3});
+    put(third, 2, 0, 5), put(third, 2, 1, 4);
+    for (int k = 0; k < 3; ++k) f.step(third, at++);
+    check(f.tracker.side[1].pairs == 1 && f.model[1].lying && f.model[1].at.x == 2, "the first pair is not found lying on the third column");
+    Reading moving = window(base, {1, 2}, {3, 3});
+    put(moving, 1, 0, 5), put(moving, 1, 1, 4);
+    f.step(moving, at++);
+    Reading second = window(base, {1, 2}, {3, 3});
+    put(second, 1, 1, 5), put(second, 1, 2, 4);
+    for (int k = 0; k < 40; ++k) f.step(second, at++);
+    for (int k = 0; k < 6; ++k) f.step(window(second, {3, 3}, {4, 4}), at++);
+    Reading next = window(second, {3, 3}, {4, 4});
+    next.side[1].point[SPAWN_X][23] = 1;
+    f.step(next, at++);
+    const GameField& g = f.model[1].core.field;
+    check(f.tracker.spawned[1] && f.tracker.side[1].pairs == 2 && f.model[1].followed == 0 && f.checks == 1 && f.misses == 0 &&
+              g.f.get(1, 1) == 5 && g.f.get(1, 2) == 4 && g.f.get(2, 0) == EMPTY,
+          "a picture of the pair moving drawn over a piece under it is taken for its lock (misses " + std::to_string(f.misses) + ")");
 }
 
 // A pair of 2P begun as the screen showed it, read a column aside in the 13th row in the next picture (one pair in two),
@@ -7650,6 +7906,34 @@ int main(int argc, char** argv) {
         std::cout << "image tail and spare-frame tests passed\n";
         return 0;
     }
+    if (argc == 2 && std::string(argv[1]) == "--learnt-again") {
+        try {
+            testLearntAgainNoted();
+        } catch (const std::exception& e) {
+            std::cout << "FAILED: " << e.what() << '\n';
+            return 1;
+        }
+        return 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--put-unseen") {
+        try {
+            testPutUnseenWindowHalfRead();
+            testPutUnseenAlikeInWindow();
+        } catch (const std::exception& e) {
+            std::cout << "FAILED: " << e.what() << '\n';
+            return 1;
+        }
+        return 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--picture-ahead") {
+        try {
+            testPictureWayAhead();
+        } catch (const std::exception& e) {
+            std::cout << "FAILED: " << e.what() << '\n';
+            return 1;
+        }
+        return 0;
+    }
     try {
 #if JURAIC_REALGAME_MEMORY && defined(JURAIC_MEMORY_ROUNDS_ONLY)
         DriveCounts exact,shaky;
@@ -7700,18 +7984,22 @@ int main(int argc, char** argv) {
         testShownPairsOnly();
         testChoiceAfterCorrection();
         testViewsOfBothSides();
+        testOwnTimingWithCancels();
         testSidesCountedApart();
         testOneColourSliding();
         testPutUnseenWindowHalfRead();
+        testPutUnseenAlikeInWindow();
         testWindowStandingLongLearnt();
         testPredictionResetAtRound();
         testPutUnseenIntoHiddenRows();
         testChainAfterMissedLanding();
         testPairsAfterLight();
         testRow13Kept();
+        testRow13ReachedFromLastSeen();
         testGarbageIntoRow13();
         testLyingPieceHidden();
         testSecondChoiceHeld();
+        testPictureWayAhead();
         testDriver();
         testDriverEitherSeat();
         testTapsHeld();
@@ -7764,12 +8052,12 @@ int main(int argc, char** argv) {
         testBegunByTheWindow();
         testKicksShownLate();
         testLiftsShownLate();
-        testKeepsLow();
         testModeUsesThirteenthRow();
         testPairLateAfterTheThirteenthRow();
         testPairReadTurnedAsItAppears();
         testQuickTurnDrawnOnItsWay();
         testToldPlacements();
+        testMovedPairDrawnOverPiece();
         testOwnPlacementsFound();
         testMisreadAfterSpawn();
         testWaysInQuickTurnLock();

@@ -20,6 +20,14 @@
 
 namespace juraic {
 
+// The values below that records of the real game do not settle yet, each kept in one place.
+// Timing::lockWait: [M] the landing after a lock is 16 frames less those the pair lay, 2 at least (1,450 of 1,454 pairs;
+// all 176 that lay 15 frames or more: 2), and the next pair comes that and 12 frames after the lock with no chain.
+inline constexpr int LOCK_WAIT_FLOOR = 2;
+// Timing::emptyDrop: frames of a drop of which no piece stays on the field (two records, both 1, the next pair 10 frames
+// after it).
+inline constexpr int EMPTY_DROP_FRAMES = 1;
+
 struct Timing {
     // ---- the falling pair, frame by frame ----
     // The pair moves in half cells. Each frame it gains this many 1/256 of a
@@ -79,7 +87,9 @@ struct Timing {
     // press came in its first frame went up a row, as the quick turn of the tables has it.) 0: any quick turn with
     // the child above lifts the axis.
     int queuedTurnBelow = 0;
-    int lockWait = 2;
+    // The landing waited for after a lock is landFrames less the frames the pair lay before it (restedFrames), but no
+    // less than this (LOCK_WAIT_FLOOR).
+    int lockWait = LOCK_WAIT_FLOOR;
     int maxLandings = 8;
     // The real game: the down button on the ground keeps the count of the fall; the pair leaves the hands after eight floor
     // kicks or a lock by itself, and locks once the wait of its last turn is over.
@@ -137,11 +147,23 @@ struct Timing {
     int quickTurnWindow = 20; // [P] (arcade)
     // No rotation is accepted for this many frames after a quick turn starts.
     int quickTurnLock = 3; // [K] accepted again from the 4th frame
-    // After the lock: the landing animation, then (split, waves, garbage) and
-    // the time for the next pair to appear. Their sum, 28, is measured [V][R];
-    // the division is the arcade one (16-frame bounce [A], 12 frames in [P]).
+    // After the lock: the landing animation, checkFrames to the first wave (or the end of the move: the check that finds
+    // nothing), then (waves, garbage) and the time for the next pair to appear. Their sum, 28, is measured [V][R];
+    // [M] the first wave comes 2 frames after the end of the landing, and the next pair 10 frames after the check that
+    // finds nothing (or after the end of the fall of garbage) - every pair of the records.
     int landFrames = 16;
-    int nextFrames = 12;
+    int checkFrames = 2;
+    int nextFrames = 10;
+    // [M] after a split the landing ends split[distance] + 14 frames after the lock; 13 when the piece that stays is in
+    // the 13th row and the other falls one row (every split of the records).
+    int splitLandFrames = 14;
+    // A drop of which no piece stays on the field takes this long (garbageFrames).
+    int emptyDrop = EMPTY_DROP_FRAMES;
+    // The preview (game/turn.h, the ledger of Incoming). [M] every frame of the records but three: an attack shows in
+    // the other's preview attackFlight frames after it is released and lands attackFlight frames later; a wave of a
+    // player with something to offset makes the offset and releases what is left attackOffset frames after it starts.
+    int attackFlight = 24;
+    int attackOffset = 24;
     // The window of the next pairs moves on before the pair appears. [M], six
     // appearances (three in a game alone, three in a versus match, one of them after
     // a chain), all the same: the window begins to move 7 frames before the pair is
@@ -154,8 +176,8 @@ struct Timing {
     // AI knows it from then on: ai/observe.h).
     int nextSlide = 8;
     int nextShown = 4;
-    // Extra frames before the very first pair of a round.
-    int firstSpawn = 7; // [R]
+    // The frame of the round the first pair can be moved in. [M] the round's clock is 10 there in every round.
+    int firstSpawn = 10;
 
     // ---- rules of another model of the real game (off: the rules above) ----
     // The model of an AI that plays the real game by its memory publishes its fastest buttons frame by frame for fourteen
@@ -247,16 +269,41 @@ struct Timing {
     // lower half, the upper half in the sixth; with the down button held it is down again in that same frame).
     // 0: as above (Timing::quickTurnFlip or not).
     int quickRise = 0;
+    // A chain that ends with a piece in the 14th row over an empty 13th row of its column, in a match over a network: its
+    // garbage is confirmed when a fall of the piece from the 14th row to the top of its column would be over - the start
+    // of the last wave and the longer of that wave and floatingBase + floatingPerRow for each row of the fall after the
+    // first (the fall: 13 less the height of the column; of the column it is longest in). [M] 13 of 14 such ends of
+    // matches over a network, one a frame later; none later in matches against the game's own player, 23 of them where
+    // the fall would have been longer than the wave. Off: confirmed at the end, as everywhere else (overNetwork).
+    bool floatingConfirm = false;
+    int floatingBase = 80, floatingPerRow = 2;
+    // Else, in a match over a network, by what the last wave erases from the field before it: when no column it erases
+    // from has a piece above the highest piece it erases there, quickConfirm frames from its start; else when, in the
+    // first column from the left with a piece of the longest fall, the highest piece of that fall is garbage,
+    // garbageConfirmBase and garbageConfirmPerRow for each row of the fall (the wait after the landing left out); else at
+    // the end. [M] quickConfirm: 7 of 7 matches over a network, none of 280 against the game's own player;
+    // garbageConfirm: 10 of 10, none of 280. The piece of the longest fall looked at: column by column from the left,
+    // each from the top. When floatingConfirm fits too, it is taken. Off: at the end (overNetwork).
+    bool earlyConfirm = false;
+    int quickConfirm = 55, garbageConfirmBase = 56, garbageConfirmPerRow = 2;
+    // A chain is confirmed no earlier than its last attack lands on the other (the later of the two), whatever confirms
+    // it; an attack that lands does not confirm it earlier. [M] against the game's own player: 422 of 422 chains of the
+    // own seat, 45 of 45 of the other; over a network the 10 confirmations 72 frames from the start of the last wave,
+    // each the landing of an attack released after an offset, later than the frame above; 80 other such landings left
+    // the confirmation at the end of the chain. Off: the chain's own frame.
+    bool confirmAfterLanding = true;
 
     // ---- whole actions (the tables of [R]) ----
-    // Extra frames when the pair splits and one piece falls `distance` cells.
+    // Frames from the lock to the end of the fall of the piece of a split that falls `distance` cells.
     // Equal to the arcade free-fall table plus 9.
     int split[12] = {0, 19, 24, 28, 31, 34, 37, 40, 42, 44, 46, 48};
-    // One wave: no piece falls afterwards (quick) / the longest fall is 1 cell /
-    // every further cell. Distances of 10 and more are extrapolated in [R] too.
+    // One wave: no piece falls afterwards (quick) / the longest fall of a coloured piece is 1 cell / every further cell /
+    // only garbage falls: garbageWaveBase + wavePerCell a cell. [M] every wave of the records: a garbage piece that falls
+    // further than the coloured ones does not make the wave longer. Distances of 10 and more are extrapolated in [R] too.
     int waveQuick = 55;
     int waveBase = 80;
     int wavePerCell = 2;
+    int garbageWaveBase = 56;
     // What happens inside a wave, for drawing only (the game uses the totals
     // above). Measured frame by frame on a 60 fps video of the real game
     // (https://www.youtube.com/watch?v=RWWs-JokGto, seven waves of one chain),
@@ -279,9 +326,10 @@ struct Timing {
         {52, 51, 55, 48, 53, 49}, {50, 48, 53, 46, 51, 47}, {47, 46, 50, 44, 49, 45}, {45, 44, 47, 42, 46, 42},
         {42, 41, 44, 39, 43, 40}, {39, 38, 41, 36, 40, 37}, {36, 35, 38, 33, 37, 34}, {32, 31, 34, 30, 33, 30},
         {28, 27, 29, 26, 28, 26}, {22, 21, 21, 20, 22, 21}};
-    // Extra frames of the shaking screen by the number of garbage pieces dropped.
+    // Extra frames of the shaking screen by the number of garbage pieces taken from the preview (also those lost above
+    // the 13th row). [M] every drop of the records; 30 pieces: 26.
     int garbageShake[31] = {0,  0,  0,  0,  0,  0,  0,  0,  0,  1,  5,  6,  8,  9,  11, 12,
-                            13, 14, 15, 16, 18, 19, 20, 21, 21, 22, 23, 24, 24, 25, 25};
+                            13, 14, 15, 16, 18, 19, 20, 21, 21, 22, 23, 24, 24, 25, 26};
 
     // Fastest time from the appearance of a pair to the appearance of the next
     // one when the pair locks with the axis piece in column x, row y (0 = floor)
@@ -293,13 +341,30 @@ struct Timing {
     int placeFrames(int x, int y) const {
         return placeBase + placePerColumn * std::abs(x - 2) + placePerRow * (11 - y);
     }
-    // A split near the top happens during the rotation; [R] adds these frames
-    // by the cell of the axis piece.
-    int splitFrames(int distance, int axisX, int axisY) const {
-        if (distance <= 0) return 0;
-        const int base = distance <= 11 ? split[distance] : split[11] + 2 * (distance - 11);
-        const int reach = 3 - std::abs(axisX - 2) - (11 - axisY); // 3 at the spawn cell
-        return base + (axisY >= 9 && axisY <= 11 && reach > 0 ? 2 * reach : 0);
+    // Phase::Split: from the lock, the piece of a split that falls `distance` cells.
+    int splitTime(int distance) const {
+        return distance <= 0 ? 0 : distance <= 11 ? split[distance] : split[11] + 2 * (distance - 11);
+    }
+    // Phase::Land after a split, to the end of the landing; lockY = the row of the piece that stays (PlaceResult::lockY).
+    int landAfterSplit(int distance, int lockY) const { return splitLandFrames - (distance == 1 && lockY == 12 ? 1 : 0); }
+    // The landing waited for after a lock with no split, the pair having lain `rested` frames (restedFrames).
+    int landAfterLock(int rested) const { return landFrames - rested < lockWait ? lockWait : landFrames - rested; }
+    // From the lock to the frame the first wave is looked for (the end of the landing and checkFrames after it).
+    int lockToCheck(int splitDistance, int lockY, int rested = 0) const {
+        return (splitDistance > 0 ? splitTime(splitDistance) + landAfterSplit(splitDistance, lockY) : landAfterLock(rested)) + checkFrames;
+    }
+    // A pair dropped with the down button: the frames it lies before it locks (landThenLock), and the frames of the
+    // landing animation it has had by then (restedFrames: with firstOwnLanding the frame of the landing is one of them).
+    int dropLie() const { return landThenLock ? 1 : 0; }
+    int dropRested() const { return landThenLock ? (firstOwnLanding ? 2 : 1) : 0; }
+    // From the appearance of a pair to its lock by the straight way with the axis at (x, y) (placeFrames).
+    int spawnToLock(int x, int y) const { return placeFrames(x, y) - landFrames - checkFrames - nextFrames + dropLie(); }
+    // ... and to the frame before the next pair appears, when the move starts no chain (tests/frame_tests.cpp plays every
+    // one frame by frame).
+    int straightFrames(int x, int lockY, int split) const { return spawnToLock(x, lockY) + lockToCheck(split, lockY, dropRested()) + nextFrames; }
+    // What a split adds to a move whose pair locks in row lockY (placeFrames counts a lock with no split and no rest).
+    int splitFrames(int distance, int lockY) const {
+        return distance <= 0 ? 0 : splitTime(distance) + landAfterSplit(distance, lockY) - landFrames;
     }
     // For drawing: frames after the lock at which the falling piece of a split
     // has come down `distance` cells. The rest of the split time passes after
@@ -316,12 +381,16 @@ struct Timing {
     int bounceLock[12] = {1, 3, 2, 2, 2, 3, 1, 1, 0, 2, 2, 2};
     int bounceFall[16] = {1, 1, 1, 2, 2, 1, 1, 1, 1, 2, 2, 1, 3, 2, 0, 3};
     static constexpr int BOUNCE_LOCK = 12, BOUNCE_FALL = 16;
-    int splitFall(int distance) const { return distance <= 0 ? 0 : splitFrames(distance, 0, 0) - splitRest; }
-    int waveFrames(int longestFall) const {
-        return longestFall <= 0 ? waveQuick : waveBase + wavePerCell * (longestFall - 1);
+    int splitFall(int distance) const { return distance <= 0 ? 0 : splitTime(distance) - splitRest; }
+    // A wave whose coloured pieces fall colourFall cells at the most and its garbage garbageFall (WaveFall, game/field.h).
+    int waveFrames(int colourFall, int garbageFall = 0) const {
+        return colourFall > 0    ? waveBase + wavePerCell * (colourFall - 1)
+               : garbageFall > 0 ? garbageWaveBase + wavePerCell * garbageFall
+                                 : waveQuick;
     }
-    // placed[x] garbage pieces were added on top of columns that were heights[x] high.
-    int garbageFrames(const int heights[W], const int placed[W]) const {
+    // placed[x] garbage pieces were added on top of columns that were heights[x] high, `taken` pieces taken from the
+    // preview for it (dropGarbage).
+    int garbageFrames(const int heights[W], const int placed[W], int taken) const {
         int total = 0, slowest = 0;
         for (int x = 0; x < W; ++x) {
             if (placed[x] <= 0) continue;
@@ -329,7 +398,7 @@ struct Timing {
             const int y = heights[x] < 13 ? heights[x] : 13;
             if (garbageCell[y][x] > slowest) slowest = garbageCell[y][x];
         }
-        return total ? slowest + garbageShake[total < 30 ? total : 30] : 0;
+        return total ? slowest + garbageShake[taken < 30 ? taken : 30] : taken > 0 ? emptyDrop : 0;
     }
     // The same tables: every member equal.
     bool operator==(const Timing&) const = default;
@@ -361,8 +430,14 @@ inline constexpr Timing recordedRules(Timing t) {
     t.liftEndsRest = true, t.turnOffFalls = true, t.liftHolds = true, t.riseYields = true, t.riseStays = true, t.riseCounts = true, t.riseAgain = true;
     t.quickTurnLock = 7; // as read on the real game
     t.groundDropReady = 1, t.floorKickLimit = 1, t.quickFirstEndsTurn = 1;
-    t.lockWait = 6; // a pair that has rested nine frames before the lock can precede the next by 19 frames
     t.nextShown = 2; // the new pair is known two frames before the first frame it can be moved in
+    return t;
+}
+
+// The frame counts of a match of the real game over a network: Timing::floatingConfirm and earlyConfirm.
+inline constexpr Timing overNetwork(Timing t) {
+    t.floatingConfirm = true;
+    t.earlyConfirm = true;
     return t;
 }
 

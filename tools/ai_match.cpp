@@ -73,6 +73,7 @@ struct Options {
     uint64_t seed = 1;
     std::string a = "random", b = "random";
     ai::Params paramsA, paramsB;
+    ai::ParamGiven givenA, givenB; // (the settings --param named: kept over the defaults of the names)
     play::Settings settings;
     int64_t maxFrames = 60 * 60 * 10; // ten minutes: then the round is a draw
     std::filesystem::path replayDirectory;
@@ -197,6 +198,8 @@ RoundResult playRound(const Rules& rules, uint64_t seed, ai::Agent* agent[2], co
             const auto* placing = dynamic_cast<const ai::PlacementAgent*>(agent[i]);
             if (placing && placing->shortClearLocked(r.player[i])) ++result.shortLocked[i];
         }
+        // (a wave with something to offset releases later: what it releases then counts in that frame)
+        for (int i = 0; i < 2; ++i) result.sent[i] += e[i].released;
         int dropped[2] = {0, 0};
         for (int i = 0; i < 2; ++i)
             if (e[i].waveStarted) {
@@ -260,6 +263,7 @@ RoundResult playRound(const Rules& rules, uint64_t seed, ai::Agent* agent[2], co
                         else if (resting) look(f);
                     }
                     if (e[f.attacker].waveStarted) f.sent += r.player[f.attacker].wave.sent;
+                    f.sent += e[f.attacker].released;
                     if (e[f.attacker].chainEnded) {
                         f.ended = r.frame;
                         // (the pairs he has time for while the chain runs, and the one in his hands or to come)
@@ -279,6 +283,7 @@ RoundResult playRound(const Rules& rules, uint64_t seed, ai::Agent* agent[2], co
             f.hisFallen += dropped[him], f.ownFallen += dropped[f.seat];
             if (dropped[him] && f.firstFall < 0) f.firstFall = r.frame - f.from;
             if (e[him].waveStarted) f.hisWaves = std::max(f.hisWaves, r.player[him].chain.chains), f.hisSent += r.player[him].wave.sent;
+            f.hisSent += e[him].released, f.ownSent += e[f.seat].released;
             if (e[f.seat].waveStarted) f.ownWaves = std::max(f.ownWaves, r.player[f.seat].chain.chains), f.ownSent += r.player[f.seat].wave.sent;
             f.waitingEnd = r.player[him].incoming.total();
         }
@@ -333,7 +338,7 @@ bool runMatch(const Options& opt, MatchResult& match) {
     std::mutex kindsLock;
     const auto start = std::chrono::steady_clock::now();
     const auto worker = [&] {
-        const std::unique_ptr<ai::Agent> a = ai::makeConfiguredAgent(opt.a, opt.paramsA), b = ai::makeConfiguredAgent(opt.b, opt.paramsB);
+        const std::unique_ptr<ai::Agent> a = ai::makeConfiguredAgent(opt.a, opt.paramsA, &opt.givenA), b = ai::makeConfiguredAgent(opt.b, opt.paramsB, &opt.givenB);
         configureRoutes(a.get(), opt.exA, opt.primaryRoutes);
         configureRoutes(b.get(), opt.exB, opt.primaryRoutes);
         for (;;) {
@@ -701,10 +706,13 @@ int main(int argc, char** argv) {
     }
     opt.paramsA = ai::namedDefaults(opt.a), opt.paramsB = ai::namedDefaults(opt.b);
     std::istringstream inA(linesA), inB(linesB);
-    if (!ai::loadParams(inA, opt.paramsA, error) || !ai::loadParams(inB, opt.paramsB, error)) {
+    if (!ai::loadParams(inA, opt.paramsA, error, &opt.givenA) || !ai::loadParams(inB, opt.paramsB, error, &opt.givenB)) {
         std::cerr << "parameter " << error << '\n';
         return 2;
     }
+    for (int side = 0; side < 2; ++side)
+        if (const std::string over = ai::givenOverName(side ? opt.b : opt.a, side ? opt.paramsB : opt.paramsA, side ? opt.givenB : opt.givenA); !over.empty())
+            std::cerr << "AB"[side] << " (" << (side ? opt.b : opt.a) << "): given over the settings of the name: " << over << '\n';
     if (request.pair >= 0) {
         if (test || opt.threads != 1 || opt.replays || opt.maxFrames < 1 || opt.maxFrames > 216000) return 2;
         return runRecordedRound(opt, request) ? 0 : 1;

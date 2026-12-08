@@ -175,13 +175,13 @@ inline std::optional<Endpoint> read(const Observation& o, const PlanSet& mine, c
     if (!lost && path.fireDepth == path.count && path.chains && us.chain.chains != path.chains &&
         (!p.lv38TwoWaveMainCover || path.count != 1)) return {};
     const int above = aboveOther(o, me, p);
-    Endpoint result{us.incoming.pending, us.incoming.confirmed, us.fallen,
+    Endpoint result{us.incoming.running(), us.incoming.settled(), us.fallen,
         std::max(0, rival.incoming.total() + rival.fallen - above),
         boardMain(o, us.field), us.spawnFrame, rival.spawnFrame, lost, won};
     if (p.lv38TwoWaveMainCover || audit) {
         result.firstWaves = trace.turns[me][1].waves;
         result.rivalFall = rival.fallen;
-        result.rivalPressure = std::max(0, rival.incoming.confirmed + rival.fallen - above);
+        result.rivalPressure = std::max(0, rival.incoming.settled() + rival.fallen - above);
         for (const auto& fire : trace.turns[me]) {
             result.offset += fire.offset;
             if (fire.waves <= result.maxWaves) continue;

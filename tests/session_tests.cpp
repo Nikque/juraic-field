@@ -12,6 +12,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 
@@ -139,10 +140,68 @@ static void testResultWritten() {
 #endif
 }
 
+// The settings of the AI a seat is made with (X3Pace keeps them; read through a member of a class made from it).
+struct HeldSettings : juraic::ai::X3Pace {
+    static const juraic::ai::Params& of(const juraic::ai::Agent& agent) {
+        return dynamic_cast<const juraic::ai::X3Pace&>(agent).*(&HeldSettings::p);
+    }
+};
+
+// Settings laid over the AI of a seat by name (Versus::adjusted, as the real-game mode lays its settings): the AI
+// plays with them whatever its level sets; laid without a name, or none laid, the level's are kept.
+static void testSeatGivenSettings() {
+    for (const char* name : {"lv5", "lv36q", "lv37", "lv38", "lv39"}) {
+        for (bool ex : {false, true}) {
+            Settings settings;
+            settings.rules.cancel = settings.aiEx = settings.aiEx1 = ex;
+            const std::string text = "pokeExchange=1\nlv38Midgame=0\nevTearFrame=7\nbeamWidth=33\nx3PokeGain=5\nknownPairs=4\n";
+            const auto lay = [&](int, juraic::ai::Params& p) {
+                std::istringstream in(text);
+                std::string error;
+                juraic::ai::loadParams(in, p, error);
+            };
+            Versus plain, laid, named;
+            plain.seat(1, name, settings, false);
+            laid.adjust = lay;
+            laid.seat(1, name, settings, false);
+            named.adjust = lay;
+            std::istringstream in(text);
+            std::string error;
+            juraic::ai::Params read;
+            check(juraic::ai::loadParams(in, read, error, &named.adjusted) && named.adjusted.count() == 6, "the six settings are not read");
+            named.seat(1, name, settings, false);
+            const auto& p = HeldSettings::of(*plain.agent[1]), &q = HeldSettings::of(*laid.agent[1]), &r = HeldSettings::of(*named.agent[1]);
+            check(r.pokeExchange == 1 && r.lv38Midgame == 0 && r.evTearFrame == 7 && r.beamWidth == 33 && r.x3PokeGain == 5 && r.knownPairs == 4,
+                  std::string(name) + ": the settings laid over by name are not those of the AI");
+            // (without the names the level replaces what it sets, as before)
+            const int level = juraic::ai::levelOf(name);
+            check(q.pokeExchange == (level >= 37 ? 2 : 1) && q.knownPairs == (level >= 37 ? juraic::ai::MAX_KNOWN : 4) && q.beamWidth == (level < 36 ? p.beamWidth : 33),
+                  std::string(name) + ": settings laid over without names are not as before");
+        }
+    }
+}
+
+// The tables of the ways (play/settings.h aiRouteTables) are used unless the settings say otherwise: a new INI and one
+// of a version before them take them; one that says 0 does not.
+static void testRouteTablesByDefault() {
+    check(Settings{}.aiRouteTables == 1, "the tables of the ways are not used by default");
+    const auto file = std::filesystem::temp_directory_path() / "juraic-route-tables-default.ini";
+    std::ofstream(file, std::ios::binary) << "volume=40\n";
+    Settings read;
+    loadSettings(file, read);
+    check(read.aiRouteTables == 1, "an INI of a version before the tables turns them off");
+    std::ofstream(file, std::ios::binary) << "aiRouteTables=0\n";
+    loadSettings(file, read);
+    check(read.aiRouteTables == 0, "an INI that turns the tables off is not followed");
+    std::filesystem::remove(file);
+}
+
 int main() {
     try {
+        testRouteTablesByDefault();
         testSeatBudget();
         testSeatPokeNet();
+        testSeatGivenSettings();
         testSeat39();
         testSettingsFile();
         testResultWritten();

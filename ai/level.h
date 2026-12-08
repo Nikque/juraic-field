@@ -80,39 +80,43 @@ constexpr int levelGroup(int level) { return level <= 9 ? 0 : level <= 20 ? 1 : 
 
 constexpr int defaultPokeNet(int level) { return level >= 37 && level <= LAST_LEVEL ? 3 : 0; }
 
-// `p` with the settings of a level. Level LEVELS, and any number that is no level, leaves p as it is.
-inline Params levelParams(Params p, int level) {
+// `p` with the settings of a level. Level LEVELS, and any number that is no level, leaves p as it is. The settings in
+// `given` (a tool's --param) keep the values p has: the level sets the others.
+inline Params levelParams(Params p, int level, const ParamGiven* given = nullptr) {
+    const auto set = [&](int Params::*member, int value) {
+        if (!paramGiven(given, member)) p.*member = value;
+    };
     if (p.x3PokeNet == -1) p.x3PokeNet = defaultPokeNet(level);
-    p.lv38Midgame = level == 38 || level == 39;
+    set(&Params::lv38Midgame, level == 38 || level == 39);
     if (p.lv38Midgame && p.lv38Plan5 < 0) p.lv38Plan5 = 1;
-    if (p.lv38Midgame && p.lv38ReadyCover < 0) p.lv38ReadyCover = 0;
     if (p.lv38Midgame && p.lv38TwoWaveNoMain < 0) p.lv38TwoWaveNoMain = 1;
     if (p.lv38Midgame && p.lv38WinRecheck < 0) p.lv38WinRecheck = 1;
     if (p.lv38Midgame && p.lv38AnswerLegal < 0) p.lv38AnswerLegal = 1;
     if (p.lv38Midgame && p.lv38FullOffsetNext < 0) p.lv38FullOffsetNext = 1;
-    if (level == 37 || p.lv38Midgame) {
-        p.pokeExchange = 2;
-        p.pokeExchangeDepth = 3;
-        p.pokeExchangeMin = 6;
-        p.pokeExchangeLeft = 250;
-        p.pokeExchangeRoom = 58;
-        p.knownPairs = MAX_KNOWN;
-        p.checkKnownExchange = true;
-        p.readMidgame = true;
-        if (!lv37PartEnabled(p.lv37SetupSpeed, Lv37Part::SetupSpeed)) p.setupSpeedNear = 0;
+    if (level == 37 || level == 38 || level == 39) {
+        set(&Params::pokeExchange, 2);
+        set(&Params::pokeExchangeDepth, 3);
+        set(&Params::pokeExchangeMin, 6);
+        set(&Params::pokeExchangeLeft, 250);
+        set(&Params::pokeExchangeRoom, 58);
+        set(&Params::knownPairs, MAX_KNOWN);
+        set(&Params::checkKnownExchange, 1);
+        set(&Params::readMidgame, 1);
+        if (!lv37PartEnabled(p.lv37SetupSpeed, Lv37Part::SetupSpeed)) set(&Params::setupSpeedNear, 0);
         else if (p.setupSpeedNear < 0) p.setupSpeedNear = 35;
-        if (!lv37PartEnabled(p.lv37Preparation, Lv37Part::Preparation)) p.setupSideNear = 0;
+        if (!lv37PartEnabled(p.lv37Preparation, Lv37Part::Preparation)) set(&Params::setupSideNear, 0);
         else if (p.setupSideNear < 0) p.setupSideNear = 20;
-        p.equivalentSetupRoute = lv37PartEnabled(p.lv37EquivalentRoute, Lv37Part::EquivalentRoute);
+        set(&Params::equivalentSetupRoute, lv37PartEnabled(p.lv37EquivalentRoute, Lv37Part::EquivalentRoute));
         return p;
     }
     if (level < 1 || level >= LEVELS) return p;
     const LevelSettings& l = LEVEL_SETTINGS[level - 1];
-    p.handWait = l.handWait, p.seeLate = l.seeLate;
-    p.beamWidth = l.beamWidth, p.beamDepth = l.beamDepth, p.beamQueues = l.beamQueues, p.beamFixedQueues = 1;
-    p.trialMaxAdd = l.trialMaxAdd, p.keyRuns = l.keyRuns, p.thinkAgain = l.thinkAgain, p.x2Depth = l.x2Depth, p.b0Noise = l.b0Noise;
-    p.x3Enough = 0, p.x3Guard = 0; // (the two switches of the top level: the levels were measured without them)
-    p.thinkWidthMax = 0; // (the game: the search of a level is never made wider than the level says, however fast the machine)
+    set(&Params::handWait, l.handWait), set(&Params::seeLate, l.seeLate);
+    set(&Params::beamWidth, l.beamWidth), set(&Params::beamDepth, l.beamDepth), set(&Params::beamQueues, l.beamQueues), set(&Params::beamFixedQueues, 1);
+    set(&Params::trialMaxAdd, l.trialMaxAdd), set(&Params::keyRuns, l.keyRuns), set(&Params::thinkAgain, l.thinkAgain), set(&Params::x2Depth, l.x2Depth),
+        set(&Params::b0Noise, l.b0Noise);
+    set(&Params::x3Enough, 0), set(&Params::x3Guard, 0); // (the two switches of the top level: the levels were measured without them)
+    set(&Params::thinkWidthMax, 0); // (the game: the search of a level is never made wider than the level says, however fast the machine)
     return p;
 }
 

@@ -28,6 +28,31 @@ enum class TsumoCorrection : uint8_t {
 };
 
 constexpr int MAX_MARGIN_STEPS = 16;
+// [M] the margin time of the real game: the rate is 70 to frame 5,759 of the round, then every 32 seconds the next
+// step - 52 from frame 5,760 (96 seconds), 35 from 7,680 (128 seconds), 26 from 9,600 (160 seconds). The frames are
+// those of the clock of the board, counted from 0 with the first pair in frame 10 (Timing::firstSpawn): 70 left for 52
+// at 5,760 exactly in 14 rounds. Records: the game's own rate (play/memory/primary14.h, PrimarySeat14::rate), and the
+// waves whose points and garbage tell the rate; they reach 26. The steps: marginTable. No record reaches 192 seconds:
+// that the steps from there on come every 32 seconds too is not known.
+constexpr int MARGIN_SECONDS = 96, MARGIN_STEP_SECONDS = 32, MARGIN_STEPS_OF_GAME = 14;
+
+// The rates of the steps of margin time from the rate `target`: the first is target times 3/4, each later one half the
+// one two before it (target for the second), all rounded down; they end at 1, or after MARGIN_STEPS_OF_GAME steps.
+// 70: 52, 35, 26, 17, 13, 8, 6, 4, 3, 2, 1.
+struct MarginTable {
+    int steps = 0;
+    std::array<int, MAX_MARGIN_STEPS> rates{};
+};
+constexpr MarginTable marginTable(int target) {
+    MarginTable t;
+    int before = target, last = target;
+    while (t.steps < MARGIN_STEPS_OF_GAME && last > 1) {
+        const int next = t.steps ? before / 2 : target * 3 / 4;
+        before = last, last = next < 1 ? 1 : next;
+        t.rates[size_t(t.steps++)] = last;
+    }
+    return t;
+}
 
 struct Rules {
     bool operator==(const Rules&) const = default;
@@ -42,11 +67,11 @@ struct Rules {
     int targetPoints = 70;
     // Margin time: from marginSeconds on, the rate becomes marginRates[0], and
     // every marginStepSeconds it moves to the next entry; the last entry stays.
-    // The default table is the one of the real game for 70 points.
-    int marginSeconds = 96;
-    int marginStepSeconds = 16;
-    int marginSteps = 11;
-    std::array<int, MAX_MARGIN_STEPS> marginRates{52, 34, 25, 16, 12, 8, 6, 4, 3, 2, 1};
+    // The default: the real game's for 70 points (marginTable).
+    int marginSeconds = MARGIN_SECONDS;
+    int marginStepSeconds = MARGIN_STEP_SECONDS;
+    int marginSteps = marginTable(70).steps;
+    std::array<int, MAX_MARGIN_STEPS> marginRates = marginTable(70).rates;
 
     // A chain shorter than this sends no garbage ("rensa shibari"); 1 = off.
     // A chain that reaches it attacks with its full score.
@@ -88,7 +113,7 @@ struct Rules {
     // Points per garbage piece at the given frame of the round.
     int rateAt(int64_t frame) const {
         const int64_t seconds = frame / FPS;
-        if (marginSteps <= 0 || seconds < marginSeconds) return targetPoints;
+        if (marginSteps <= 0 || frame < 0 || seconds < marginSeconds) return targetPoints;
         const int64_t step = marginStepSeconds > 0 ? (seconds - marginSeconds) / marginStepSeconds : marginSteps - 1;
         const int rate = marginRates[size_t(step < marginSteps ? step : marginSteps - 1)];
         return rate < 1 ? 1 : rate;

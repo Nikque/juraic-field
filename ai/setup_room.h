@@ -28,15 +28,14 @@ inline std::optional<Landing> quietLanding(const Observation& o, Pair pair, int 
     GameField field = self.field;
     const auto placed = place(field, to, pair);
     if (field.dead() || anyClear(field.f, o.rules)) return {};
-    const auto split = o.timing.splitFrames(placed.split, to.x, placed.lockY);
     if (recorded) {
         const auto& hand = current.inHand[o.me];
-        const auto check = split ? hand.wayLock + split + o.timing.landFrames : hand.wayCheck;
+        const auto check = placed.split ? hand.wayLock + o.timing.lockToCheck(placed.split, placed.lockY) : hand.wayCheck;
         return Landing{field, int(hand.wayLock - o.frame + 1), int(check - o.frame + 1),
                        o.rules.softDropBonus ? hand.waySoft : 0};
     }
-    const auto land = split ? o.timing.landFrames : std::max(o.timing.lockWait, o.timing.landFrames - restedFrames(control, o.timing));
-    return Landing{field, path.frames(), path.frames() + split + land, o.rules.softDropBonus ? path.softDropRows : 0};
+    return Landing{field, path.frames(), path.frames() + o.timing.lockToCheck(placed.split, placed.lockY, restedFrames(control, o.timing)),
+                   o.rules.softDropBonus ? path.softDropRows : 0};
 }
 
 template<class Stop>
@@ -132,8 +131,8 @@ int preferOpenSetup(const Observation& o, const PlanSet& mine, const BuildResult
     if (chosen < 0 || !p.readMidgame || !p.checkKnownExchange || p.setupSpeedNear <= 0 || p.x3ChokeKeep <= 0 ||
         p.x3ChokeMin <= 0 || p.handWait || b.cut || o.players != 2 || o.rules.colorsInPlay() != 4 || room >= 3 ||
         mine.knownCount != 3 || mine.pairCount != 3 || mine.midAir || self.phase != Phase::Next || self.wait != 1 ||
-        o.busyLeft[o.me] || o.busyLeft[1 - o.me] || self.incoming.total() || rival.incoming.pending ||
-        rival.incoming.confirmed >= W || (rival.phase != Phase::Next && rival.phase != Phase::Control) ||
+        o.busyLeft[o.me] || o.busyLeft[1 - o.me] || self.incoming.total() || rival.incoming.running() ||
+        rival.incoming.settled() >= W || (rival.phase != Phase::Next && rival.phase != Phase::Control) ||
         self.scoring.allClear || rival.scoring.allClear || stop()) return chosen;
     const Pair pair = mine.pair[0];
     if (pair.axis == pair.child) return chosen;

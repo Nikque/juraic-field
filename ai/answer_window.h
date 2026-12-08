@@ -16,8 +16,8 @@ int prefer(const Observation& o, const PlanSet& mine, const PlanSet& theirs, con
     const auto nextRival = afterChain.player[him].spawnFrame;
     if (!p.readMidgame || !p.checkKnownExchange || p.handWait ||
         mine.midAir || ownPairInAir(o) || self.phase != Phase::Next || self.wait <= 0 || o.busyLeft[me] || !chainShown(rival) ||
-        rival.chain.chains > 4 || arriving < W || arriving >= 2 * W || self.incoming.confirmed ||
-        self.incoming.pending != arriving || incoming.confirmed != arriving || incoming.pending ||
+        rival.chain.chains > 4 || arriving < W || arriving >= 2 * W || self.incoming.settled() ||
+        self.incoming.running() != arriving || incoming.settled() != arriving || incoming.running() ||
         rival.incoming.total() || self.scoring.allClear || rival.scoring.allClear ||
         afterChain.state != RoundState::Playing || afterChain.player[him].phase != DuelPhase::Control || nextRival <= o.frame ||
         mine.knownCount < 2 || mine.knownCount > 3 || !theirs.knownCount || p.x3ChokeMin <= 0 ||

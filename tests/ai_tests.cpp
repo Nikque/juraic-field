@@ -40,6 +40,7 @@ static void check(bool ok, const std::string& message) {
 }
 
 #include "lv38_tail_tests.h"
+#include "reach_tests.h"
 
 static void testLv38AnswerWindowBoundary() {
     GameField field;
@@ -378,7 +379,8 @@ static void testDuel() {
                     check(q.lockFrame == played && q.moves == p.moves, "lock frame differs: duel " + std::to_string(q.lockFrame) + at);
                     ++moves;
                 }
-                if (e[i].waveStarted) ++waves, sent += p.wave.sent, offsets += p.wave.offsetted;
+                if (e[i].waveStarted) ++waves, sent += p.wave.sent;
+                sent += e[i].released, offsets += e[i].offsetted;
                 drops += e[i].garbageFell;
             }
             sameFrameWaves += e[0].waveStarted && e[1].waveStarted;
@@ -445,10 +447,45 @@ static void testDuelSameFrame() {
         }
 }
 
-// (d) Two waves in the same frame: player 0 comes first. Both players clear
-//     with an all clear bonus waiting; one of them has confirmed garbage above.
-//     The garbage of a running chain is offset before confirmed garbage, so who
-//     comes first decides what is left as confirmed (and falls next).
+// The frame what a chain sent is confirmed in, as the Duel has it (ai::chainConfirmFrame), is the one of the Round's
+// ledger: at the end of the chain here, nextFrames before the next pair; over a network (overNetwork) after it
+// (Timing::floatingConfirm: a piece in the 14th row over an empty column).
+static void testDuelConfirmFrame() {
+    for (const bool network : {false, true}) {
+        Round r;
+        r.start(Rules{}, 1, 2, network ? overNetwork(DEFAULT_TIMING) : DEFAULT_TIMING);
+        Player& a = r.player[0];
+        for (int y = 0; y < 4; ++y) a.field.f.set(0, y, Cell(1));
+        a.field.f.set(2, 0, Cell(2));
+        a.field.row14[5] = Cell(3);
+        a.phase = Phase::Land, a.wait = 5;
+        r.player[1].phase = Phase::Land, r.player[1].wait = 400;
+        const Observation o = ai::observe(r, 0);
+        ai::Duel d(o);
+        for (int i = 0; i < 2; ++i) d.garbageRng[i] = r.garbageRng[i];
+        PlayerEvents e[2];
+        const uint8_t none[2] = {0, 0};
+        const std::string at = network ? " (over a network)" : " (not over a network)";
+        int64_t confirmed = -1, spawn = -1;
+        for (int step = 0; step < 300 && (spawn < 0 || confirmed < 0); ++step) {
+            r.step(none, e);
+            const int appeared = d.run(r.frame);
+            if (confirmed < 0 && r.player[1].incoming.chainDone) confirmed = r.frame - 1;
+            if (spawn < 0 && (appeared & 1)) spawn = d.frame - 1;
+        }
+        const ai::DuelPlayer& q = d.player[0];
+        check(confirmed > 0 && spawn > 0 && q.chain.chains == 1, "no chain confirmed" + at);
+        check(ai::chainConfirmFrame(q, d.timing[0]) == confirmed, "the frame of the confirmation" + at + ": " +
+              std::to_string(ai::chainConfirmFrame(q, d.timing[0])) + " for " + std::to_string(confirmed));
+        check(q.confirmFrame == confirmed && (network ? q.spawnFrame - d.timing->nextFrames < confirmed : q.spawnFrame - d.timing->nextFrames == confirmed),
+              "the network's frame kept" + at);
+    }
+}
+
+// (d) Two waves in the same frame. Both players clear with an all clear bonus
+//     waiting; one of them has confirmed garbage above. The one with garbage above
+//     offsets Timing::attackOffset frames after its wave, the other releases at once
+//     (game/turn.h, the ledger): the seats do not matter.
 static void testDuelOrder() {
     int left[2][2];
     for (int loaded = 0; loaded < 2; ++loaded) {
@@ -474,10 +511,9 @@ static void testDuelOrder() {
         for (int step = 0; step < 400 && spawns < 2; ++step) {
             r.step(none, e);
             const int appeared = d.run(r.frame);
-            if (step == 4) {
-                check(e[0].waveStarted && e[1].waveStarted, "the two waves are not in the same frame" + at);
-                left[loaded][0] = d.player[loaded].incoming.pending, left[loaded][1] = d.player[loaded].incoming.confirmed;
-            }
+            if (step == 4) check(e[0].waveStarted && e[1].waveStarted, "the two waves are not in the same frame" + at);
+            if (step == 4 + 24 + 2) // (after the offset and the release W + 24, and the cancel then)
+                left[loaded][0] = d.player[loaded].incoming.total(), left[loaded][1] = d.player[1 - loaded].incoming.total();
             for (int i = 0; i < 2; ++i) {
                 const Player& p = r.player[i];
                 const ai::DuelPlayer& q = d.player[i];
@@ -490,10 +526,10 @@ static void testDuelOrder() {
         }
         check(spawns == 2, "the pairs did not appear" + at);
     }
-    // The same position with the seats exchanged ends differently.
-    check(left[0][0] != left[1][0] || left[0][1] != left[1][1], "the order inside a frame does not show in this test");
-    std::cout << "two waves in one frame: garbage above player 0 leaves " << left[0][0] << " unconfirmed + " << left[0][1]
-              << " confirmed, above player 1 " << left[1][0] << " + " << left[1][1] << '\n';
+    // The same position with the seats exchanged ends the same.
+    check(left[0][0] == left[1][0] && left[0][1] == left[1][1] && left[0][0] + left[0][1] > 0, "the seats change the exchange of two waves in one frame");
+    std::cout << "two waves in one frame: " << left[0][0] << " left above the one that had garbage, " << left[0][1]
+              << " above the other, whichever seat\n";
 }
 
 static std::string describe(const GameField& g, int id); // (below, with the tests of the buttons)
@@ -898,7 +934,7 @@ static void testDuelOwnSeat() {
             const std::vector<uint8_t> rest(path.buttons.begin() + frames, path.buttons.end());
             const int end = ai::FastestSearch::ends(p.field, p.pair, rest, t, rules.speedPercent);
             if (end > 0) {
-                o.ownWayTarget = placementId(target), o.ownWayCheck = o.frame + end - 1, o.ownWayLock = o.frame + int64_t(rest.size()) - 1;
+                o.ownWayTarget = placementId(target), o.ownWayCheck = o.frame + end - 1 + t.checkFrames, o.ownWayLock = o.frame + int64_t(rest.size()) - 1;
                 PairControl c = p.pair;
                 for (const uint8_t b : rest) o.ownWaySoft += stepPair(c, p.field, b, t, rules.speedPercent).dropBonus;
             }
@@ -1002,7 +1038,7 @@ static void testInputStraight() {
         } while (!aboutToSpawn(p) && frames < 5000);
         check(lockedAt == path.frames() - 1, "the pair did not lock in the last frame of the path" + at);
         check(p.field == expected, "the path put the pair elsewhere" + at);
-        const int want = TM.placeFrames(target.x, placed.lockY) + TM.splitFrames(placed.split, target.x, placed.lockY);
+        const int want = TM.placeFrames(target.x, placed.lockY) + TM.splitFrames(placed.split, placed.lockY);
         check(frames == want, std::to_string(frames) + " frames, table " + std::to_string(want) + at);
         // (a point for every row, and those of landing with the down key held)
         check(soft == path.softDropRows && soft == SPAWN_Y - placed.lockY + TM.dropLockPoints + TM.dropLandPoints, "soft drop points differ" + at);
@@ -1215,6 +1251,12 @@ static void testDetect() {
     check(ai::loadParams(some, q, error) && q.trialMaxAdd == 1, "a parameter file with one line");
     check(!ai::loadParams(unknown, q, error) && error.find("line 1") == 0 && !ai::loadParams(bad, q, error) && q.trialMaxAdd == 1,
           "a wrong line in a parameter file is accepted");
+    std::stringstream retired("lv38ReadyCover=1\ntrialMaxAdd=3\n"), retiredBad("lv38ReadyCover=x\n");
+    const ai::Params beforeRetired = q;
+    check(ai::loadParams(retired, q, error) && q.trialMaxAdd == 3, "a file with a setting the AI no longer has is not read");
+    q.trialMaxAdd = beforeRetired.trialMaxAdd;
+    check(q == beforeRetired, "a setting the AI no longer has changes another");
+    check(!ai::loadParams(retiredBad, q, error) && q == beforeRetired, "a setting the AI no longer has is read without a whole number");
 }
 
 // ---- 5. the beam search ---------------------------------------------------------------------
@@ -1498,6 +1540,7 @@ static void testGaze() {
                 q.step(buttons, e);
                 if (e[me].locked) lock = q.frame - 1;
                 if (e[me].waveStarted) sent += pl.wave.sent;
+                sent += e[me].released;
                 disturbed = e[1 - me].waveStarted || q.state != RoundState::Playing; // the opponent's own pair fell and cleared, or someone lost
             }
             if (disturbed || end < 0) {
@@ -1737,6 +1780,58 @@ static void testShortClearRead() {
     check(read.reachable(any) == 1, "equal short offsets retain their search order");
 }
 
+// A setting given to a tool by name (--param, loadParams) reaches the AI of every name with the value given, whatever
+// the name and its level set; without it the settings are those of the name.
+static void testGivenOverName() {
+    std::vector<std::string> names{"x3", "x3q", "lv38ex", "lv39ex"};
+    for (int level = 1; level <= ai::LAST_LEVEL; ++level) {
+        names.push_back("lv" + std::to_string(level));
+        if (level <= ai::LEVELS) names.push_back("lv" + std::to_string(level) + "q");
+    }
+    const auto text = [](const ai::Params& p) {
+        std::ostringstream out;
+        ai::saveParams(out, p);
+        return out.str();
+    };
+    for (const std::string& name : names) {
+        const ai::Params named = ai::namedDefaults(name), plain = ai::configuredParams(name, named);
+        const ai::ParamGiven none;
+        check(text(ai::configuredParams(name, named, &none)) == text(plain) && ai::givenOverName(name, named, none).empty(),
+              name + ": nothing given, and the settings are not those of the name");
+        check(text(ai::agentParams(name, named)) == text(plain), name + ": the settings of the name differ by the way they are made");
+        for (size_t i = 0; i < std::size(ai::PARAM_ITEMS); ++i) {
+            const ai::ParamItem& item = ai::PARAM_ITEMS[i];
+            // (a value that the name does not give: from the X3 default when the name gives another one, as the
+            //  value a test of switching a part off or back on uses)
+            const ai::Params raw;
+            // (-1 asks for the level's value: not a value of its own)
+            const int value = raw.*item.member != plain.*item.member && raw.*item.member >= 0 ? raw.*item.member : plain.*item.member + 7;
+            ai::Params params = named;
+            ai::ParamGiven given;
+            std::istringstream in(std::string(item.name) + '=' + std::to_string(value) + '\n');
+            std::string error;
+            check(ai::loadParams(in, params, error, &given) && given.count() == 1 && given.test(i), name + ": " + item.name + " not read");
+            const ai::Params made = ai::configuredParams(name, params, &given);
+            check(made.*item.member == value, name + ": " + item.name + "=" + std::to_string(value) + " given, " + std::to_string(made.*item.member) + " made");
+            if (ai::configuredParams(name, params).*item.member != value)
+                check(ai::givenOverName(name, params, given).find(std::string(item.name) + '=') != std::string::npos,
+                      name + ": " + item.name + " kept over the name and not told");
+        }
+    }
+    // (the two ways a name replaced a setting given: the levels 37 to 39 set the exchange poke, and Lv 39 its tear weight)
+    ai::ParamGiven given;
+    ai::Params p = ai::namedDefaults("lv39");
+    std::istringstream in("pokeExchange=1\nevTearFrame=7\nlv38Midgame=0\n");
+    std::string error;
+    check(ai::loadParams(in, p, error, &given), "the three lines are not read");
+    const ai::Params made = ai::configuredParams("lv39", p, &given);
+    check(made.pokeExchange == 1 && made.evTearFrame == 7 && made.lv38Midgame == 0 && made.readMidgame == 1 && made.knownPairs == ai::MAX_KNOWN,
+          "Lv 39 does not keep what was given and set the rest");
+    check(ai::configuredParams("lv39", ai::namedDefaults("lv39")).pokeExchange == 2 && ai::namedDefaults("lv39").evTearFrame == 20 &&
+              ai::namedDefaults("lv39").reach == 1,
+          "Lv 39 without anything given is not as before");
+}
+
 static void testLevelTable() {
     testShortClearRead();
     const auto standard = ai::namedDefaults("x3");
@@ -1762,12 +1857,16 @@ static void testLevelTable() {
         const bool ex = std::string(name) != "lv39";
         const auto params = ai::agentParams(name, standard);
         check(ai::levelOf(name) == 39 && ai::namedEx(name) == ex && params.lv38Midgame &&
-              params.lv38ShortClear == 1 && params.holdLevelOff == 1 && params.evTearFrame == 16 &&
+              params.lv38ShortClear == 1 && params.holdLevelOff == 1 && params.evTearFrame == 20 &&
               params.lv38TailMin == 560 && params.lv38CutAhead == 2 && params.lv38CutNear == 200,
               "Lv39 named defaults");
+        check(params.reach == 1 && params.reachTime == standard.reachTime && params.reachSoon == standard.reachSoon &&
+                  params.reachClear == standard.reachClear,
+              "Lv39 searches under reach, its parts as by default");
         auto expected = ai::agentParams("lv38ex", standard);
         expected.lv38ShortClear = expected.holdLevelOff = 1;
-        expected.evTearFrame = 16;
+        expected.evTearFrame = 20;
+        expected.reach = 1;
         expected.lv38ExFlip = ex || ai::LV39_EX_FLIP;
         for (const auto& item : ai::PARAM_ITEMS)
             check(params.*item.member == expected.*item.member, "Lv39 inherited parameters");
@@ -1785,6 +1884,7 @@ static void testLevelTable() {
     for (const char* name : {"x3", "lv36", "lv36q", "lv37", "lv38", "lv38ex"}) {
         const auto p = ai::agentParams(name, standard);
         check(!p.lv38ShortClear && !p.holdLevelOff && p.evTearFrame == 7, "legacy speed and offset defaults");
+        check(p.reach == 0, "no reach below Lv39");
     }
     const auto development = ai::agentParams("lv38", standard);
     check(standard.lv38Plan5 == -1 && development.lv38Plan5 == 1 && development.lv38FastInput &&
@@ -1792,12 +1892,10 @@ static void testLevelTable() {
           "Lv38 keeps its input and two-wave defence and resolves the tail setting");
     ai::Params givenDefense = standard;
     givenDefense.lv38TwoWaveNoMain = 0;
-    givenDefense.lv38ReadyCover = 1;
     for (const char* name : {"lv38", "lv38ex"}) {
         const auto defaults = ai::agentParams(name, standard);
         const auto given = ai::agentParams(name, givenDefense);
-        check(defaults.lv38TwoWaveNoMain == 1 && defaults.lv38ReadyCover == 0 &&
-              given.lv38TwoWaveNoMain == 0 && given.lv38ReadyCover == 1,
+        check(defaults.lv38TwoWaveNoMain == 1 && given.lv38TwoWaveNoMain == 0,
               "Named Lv38 defaults suppress main-chain substitutions and leave explicit defence settings intact");
     }
     auto explicitTail = standard;
@@ -2116,7 +2214,7 @@ static void testLevels() {
             now[1] = b->frame(o);
             r.step(now, e);
             for (int i = 0; i < 2; ++i)
-                if (e[i].waveStarted) total[i] += r.player[i].wave.sent;
+                total[i] += e[i].released + (e[i].waveStarted ? r.player[i].wave.sent : 0);
             // (a pair of his that fires has locked in this frame: the screen shows it from the next frame on)
             if (e[1].locked && firedAt < 0 && r.player[1].field.f.hasClear()) firedAt = r.frame - 1;
         }
@@ -2224,8 +2322,8 @@ static void testTear() {
     const ai::BuildResult on = builder.search(g, &pair, 1, rules, TM, p, 1);
     // lying on columns 1 and 2: the axis piece rests on row 4, the other falls three cells
     const int torn = placementId({0, RIGHT}), flat = placementId({2, RIGHT}), upright = placementId({0, UP});
-    const int frames = TM.splitFrames(3, 0, 3);
-    check(frames == 28, "a fall of three cells after the lock takes " + std::to_string(frames) + " frames");
+    const int frames = TM.splitFrames(3, 3); // (the fall of three cells, 28 frames, then the landing of that piece, 14, for the 16 of a pair)
+    check(frames == 28 + 14 - 16, "a fall of three cells after the lock takes " + std::to_string(frames) + " frames");
     check(off.value[torn] - on.value[torn] == 7 * frames,
           "a torn pair costs " + std::to_string(off.value[torn] - on.value[torn]) + ", not " + std::to_string(7 * frames));
     check(off.value[flat] == on.value[flat] && off.value[upright] == on.value[upright], "a pair that is not torn costs time");
@@ -2323,7 +2421,7 @@ static ai::Trial chainByWaves(BitField& f, const Rules& rules) {
     while (findWaveFor(f, w, rules.clearCount)) {
         ++t.chains;
         const FieldBits erased = w.cleared | w.garbage;
-        t.frames += TM.waveFrames(longestFall(f, erased));
+        t.frames += waveFramesOf(TM, f, erased);
         t.points += gameWaveScore(w, t.chains);
         t.cleared += w.pieces;
         f.erase(erased);
@@ -3010,8 +3108,16 @@ static void testMidgamePoke() {
     stairs(o.player[1].field, 0, 3);
     o.player[1].field.f.set(2, 4, Cell(2));
     o.player[1].field.f.set(5, 0, Cell(5));
-    Probe agent(ai::levelParams(ai::Params{}, 37));
-    check(agent.readsMainReply(o), "forcing the larger reply can leave one row after a verified second fire");
+    // (the six pieces of the second fire wait above his field after his reply; they fall before his next pair locks
+    //  when that pair comes 181 frames on, and the row is read; not when it comes 61 frames on. The edge between the
+    //  two lies between 113 and 117 frames with the own pair 1 frame on (it moves to 145-149 with the own pair 31
+    //  frames on): both boards stand 50 frames off it.)
+    o.player[1].wait = 181;
+    check(Probe(ai::levelParams(ai::Params{}, 37)).readsMainReply(o), "midgame poke: a row after a verified second fire is read");
+    o.player[1].wait = 61;
+    check(!Probe(ai::levelParams(ai::Params{}, 37)).readsMainReply(o),
+          "midgame poke: no row is read when his next pair locks before the second fire's garbage falls");
+    std::cout << "midgame poke: a row after a verified second fire\n";
 }
 
 static void testMidgameShelter() {
@@ -3495,6 +3601,71 @@ static void testSecondChoice() {
         check(r.player[0].moves == 3 && slow.calls == 3 && slow.secondCalls == 3 && slow.lateFrames == 0, "Free: the pair after a second choice that came too late");
         slow.wait();
     }
+    {
+        // While the own field is busy only with what falls on it (garbage, the pair put landing: Observation::busyLeft
+        // without busyChain) a choice is begun as when its pair is Timing::nextFrames + 1 frames away, however many
+        // frames it still is; with a chain of its own, or the field quiet, `ahead` frames before the pair.
+        const auto begun = [&](ai::Thinking thinking, int busy, bool chain, int ahead = 12) {
+            ThinkProbe a;
+            a.ahead = ahead, a.thinking = thinking, a.fixed = placementId({0, UP});
+            Round r;
+            r.start(rules, 3);
+            a.startRound(0, 5);
+            ai::Observation o = ai::observe(r, 0);
+            Player& self = o.player[o.me];
+            self.phase = Phase::Next, self.wait = 40;
+            o.busyLeft[o.me] = busy, o.busyChain[o.me] = chain;
+            a.frame(o);
+            a.wait();
+            return a.calls.load();
+        };
+        check(begun(ai::Thinking::Free, 30, false) == 1 && begun(ai::Thinking::AtOnce, 30, false) == 1 && begun(ai::Thinking::Free, 30, false, 11) == 1,
+              "no choice begun while garbage falls 40 frames before the pair");
+        check(begun(ai::Thinking::Free, 30, true) == 0 && begun(ai::Thinking::Free, 0, false) == 0 && begun(ai::Thinking::Free, 30, false, 10) == 0,
+              "a choice begun 40 frames before the pair: during a chain of the own, with the field quiet, or begun 10 frames before");
+    }
+    {
+        // The ways of the real game (taps held two frames, spareFrame, the ways over soonest): a pair that waits for its
+        // second choice is not held back in a frame by a search of those ways on the thread of frame() - played live
+        // (Free) the frame is over in its time; at once (tools) the same search is made as before.
+        const auto picture = [](ThinkProbe& a) {
+            a.holdSecond = true, a.tapHold = 2, a.spareFrame = true, a.fastestWays = true;
+            a.fixed = placementId({0, UP}), a.secondFixed = placementId({5, UP});
+        };
+        int64_t atOnce = 0;
+        for (int wall : {0, 10}) {
+            auto a = probe(12, 6, true);
+            picture(*a);
+            play(*a, 3, nullptr, wall);
+            atOnce += a->ways().pictureSearches;
+        }
+        ThinkProbe live;
+        picture(live);
+        live.ahead = 12, live.thinking = ai::Thinking::Free, live.sayAgain = true, live.goSecond = false;
+        int64_t held = 0, searched = 0;
+        for (int wall : {0, 10}) {
+            Round r;
+            r.start(rules, 3);
+            if (wall) addGarbage(r.player[0].field, 1, wall);
+            live.startRound(0, 5);
+            PlayerEvents e[2];
+            for (int f = 0; f < 4000 && r.state == RoundState::Playing && r.player[0].moves < 3; ++f) {
+                // (the second choice held back while its pair appears and falls, let go once the pair has come to rest: the
+                //  next first choice waits for that thread to end)
+                live.goSecond = r.player[0].phase != Phase::Control && r.player[0].phase != Phase::Next;
+                const int64_t before = live.againHeld;
+                const uint8_t b[2] = {live.frame(ai::observe(r, 0)), 0};
+                held += live.againHeld - before;
+                std::this_thread::sleep_for(std::chrono::milliseconds(r.player[0].phase == Phase::Next ? 20 : 2));
+                r.step(b, e);
+            }
+            searched += live.ways().pictureSearches;
+            live.wait();
+            live.goSecond = false;
+        }
+        check(atOnce > 0 && held > 0 && searched == 0, "the ways of the real game: searches on the thread of frame() at once " + std::to_string(atOnce) +
+                                                          ", live " + std::to_string(searched) + " (frames held down " + std::to_string(held) + ")");
+    }
 
     // X3: a round with second choices that come in the air, played again from what the game keeps
     // of it (the notes of the choices and the frames the second ones came at): the same buttons.
@@ -3620,11 +3791,11 @@ static void testBudget() {
         const ai::BuildResult a = plain.search(f, known, count, rules, TM, p, seed, 1);
         check(!a.cut, "a search without a clock says it was stopped" + at);
         timed.until(Clock::now() + std::chrono::hours(1));
-        const ai::BuildResult far = timed.search(f, known, count, rules, TM, p, seed, threads);
-        bool same = sameBuild(a, far) && !far.cut && a.valued == far.valued;
+        const ai::BuildResult distant = timed.search(f, known, count, rules, TM, p, seed, threads);
+        bool same = sameBuild(a, distant) && !distant.cut && a.valued == distant.valued;
         for (int id = 0; id < PLACEMENTS; ++id) {
-            same = same && a.value[id] == far.value[id];
-            for (int n = 0; n < ai::HORIZONS; ++n) same = same && a.sumBy[id][n] == far.sumBy[id][n] && a.pointsBy[id][n] == far.pointsBy[id][n];
+            same = same && a.value[id] == distant.value[id];
+            for (int n = 0; n < ai::HORIZONS; ++n) same = same && a.sumBy[id][n] == distant.sumBy[id][n] && a.pointsBy[id][n] == distant.pointsBy[id][n];
         }
         check(same, "a time to stop at that is far away gives another answer" + at);
         timed.until(Clock::now() - std::chrono::seconds(1));
@@ -3658,6 +3829,7 @@ static void testBudget() {
     for (int k = 0; k < 4; ++k) {
         ai::Params q = p;
         q.thinkBudget = k == 1 ? 3600 * 1000 : k >= 2 ? 1 : 0;
+        if (k == 1) q.thinkSpare = -3600 * 1000; // (nor cut to the frames before the pair)
         if (k == 2) q.thinkPonder = 0;
         ai::X3Agent a(q), b(p);
         Round r;
@@ -3719,6 +3891,82 @@ struct SwitchProbe : ai::X3Agent {
     using ai::X3Agent::roomPairs;
     const ai::PlanSet& plans() const { return mine; }
 };
+// The clock of a first choice against the frames of the real game (realGameRules: the pause before a pair is
+// Timing::nextFrames, 10 frames, and the choice begins in its first frame). On a clock of frames - the frame the
+// choice is begun in starts at 0 ms, frame n at n * 1000 / 60 ms - a choice that searches until its clock stops it,
+// and then takes afterClock ms more (the most measured on a slow test machine), is made before the frame its
+// pair appears in, however many frames of the pause are left; with a pause longer than its time, with the pair
+// appearing in the frame the choice is begun in, for a second choice and for the tools, the time is as it was.
+static void testChoiceBeforePair() {
+    struct Probe : ai::X3Agent {
+        using ai::X3Agent::X3Agent;
+        int budget(const ai::Observation& o, bool second = false) {
+            againBudget = 77;
+            beginChoice(o, second);
+            return budgetNow;
+        }
+        int pick(const ai::Observation& o) { return choose(o, o.mine().pair(o.self().nextPair), legalPlacements(o.self().field)); }
+    };
+    constexpr int afterClock = 0;
+    const Rules rules = realGameRules();
+    Round r;
+    r.start(rules, 3);
+    ai::Observation o = ai::observe(r, 0);
+    o.player[0].phase = Phase::Next;
+    const auto frameStart = [](int frame) { return frame * 1000 / 60; };
+    ai::Params p = ai::namedDefaults("lv39ex");
+    p.thinkBudget = 180; // (play/settings.h: aiBudget, as the game gives it)
+    for (int wait = 2; wait <= o.timing.nextFrames; ++wait) {
+        o.player[0].wait = wait;
+        Probe a(p);
+        const int ends = a.budget(o) + afterClock, appears = frameStart(wait - 1);
+        check(ends <= appears, "a choice begun " + std::to_string(wait) + " frames before its pair is made " + std::to_string(ends) +
+                                   " ms after, in the frame the pair appears in (" + std::to_string(appears) + " ms) or later");
+    }
+    o.player[0].wait = 60;
+    check(Probe(p).budget(o) == p.thinkBudget, "a choice with time to spare before its pair has less than thinkBudget");
+    o.player[0].wait = 1;
+    check(Probe(p).budget(o) == p.thinkBudget, "a choice in the frame its pair appears in has less than thinkBudget");
+    o.player[0].wait = o.timing.nextFrames;
+    check(Probe(p).budget(o, true) == 77, "the time of a second choice is not the one again() gave it");
+    ai::Params tool = p;
+    tool.thinkBudget = 0;
+    check(Probe(tool).budget(o) == 0, "a tool's choice has a clock");
+
+    // The reading of the choice keeps the same time (ai/duel.h fastestReadBy): past it, a way over soonest that is not
+    // kept is not searched - none sooner than the straight way, as a search that finds none -, one kept is taken.
+    Rng rng(20261208, 7);
+    int sooner = 0;
+    for (int i = 0; i < 400 && sooner < 3; ++i) {
+        const GameField f = randomField(rng, rules, 10 + int(rng.below(30)));
+        const unsigned legal = legalPlacements(f);
+        for (int id = 0; id < PLACEMENTS && sooner < 3; ++id) {
+            if (!(legal >> id & 1)) continue;
+            const ai::FastestWay searched = ai::searchFastestEnd(f, spawnPair(o.timing), placement(id), o.timing, rules.speedPercent,
+                                                                 ai::FASTEST_READ_STATES);
+            if (searched.end <= 0) continue;
+            ++sooner;
+            ai::fastestReadBy = ai::FastestClock::now() - std::chrono::seconds(1);
+            const ai::FastestWay late = ai::fastestEnd(f, spawnPair(o.timing), 0, placement(id), o.timing, rules.speedPercent);
+            ai::fastestReadBy = ai::FastestClock::time_point::max();
+            check(late.end == 0, "a way over soonest is searched after the time of the reading");
+            const ai::FastestWay inTime = ai::fastestEnd(f, spawnPair(o.timing), 0, placement(id), o.timing, rules.speedPercent);
+            check(inTime.end == searched.end && inTime.lock == searched.lock, "in time the way over soonest is not the one searched");
+            ai::fastestReadBy = ai::FastestClock::now() - std::chrono::seconds(1);
+            const ai::FastestWay kept = ai::fastestEnd(f, spawnPair(o.timing), 0, placement(id), o.timing, rules.speedPercent);
+            ai::fastestReadBy = ai::FastestClock::time_point::max();
+            check(kept.end == searched.end, "after the time of the reading a way kept is not taken");
+        }
+    }
+    check(sooner == 3, "the test of the time of the reading found no field with a way sooner than the straight one");
+    // (a choice that took its time leaves none to what the thread does next)
+    o.player[0].wait = o.timing.nextFrames;
+    Probe timed(p);
+    timed.startRound(0, 3);
+    const int id = timed.pick(o);
+    check(id >= 0 && ai::fastestReadBy == ai::FastestClock::time_point::max(), "a choice leaves the time of its reading to the thread");
+}
+
 // Switches of X3, each on what it was made for.
 // Params::thinkRivalFull: the search of the opponent's field made on a thread of its own is the search itself, taken
 // once, and only for the field, the pairs, the depth and the width it was begun with.
@@ -5173,11 +5421,17 @@ static void testEquivalentSetupRoute() {
     check(choose(field, noSoftBonus, mono, vertical, legal) == ai::reversePlacement(vertical),
           "unscored soft-drop points do not constrain the faster orientation");
 
+    // A split takes as long whichever piece is the axis (Timing::splitFrames): of the two the one that locks sooner.
     GameField splitField;
     addGarbage(splitField, 1, 10);
     addGarbage(splitField, 2, 9);
-    check(choose(splitField, rules, mono, wanted, legalPlacements(splitField)) == wanted,
-          "the faster lock must also account for the alternate split animation");
+    ai::InputPath straight, other;
+    check(planner.plan(splitField, from, placement(wanted), TM, rules.speedPercent, straight) &&
+              planner.plan(splitField, from, placement(reversed), TM, rules.speedPercent, other),
+          "both orientations of the split are reachable");
+    check(TM.splitFrames(1, 10) > 0 && choose(splitField, rules, mono, wanted, legalPlacements(splitField)) ==
+                                           (other.frames() < straight.frames() ? reversed : wanted),
+          "the orientation that locks sooner is not taken with a split");
 
     GameField firingField;
     firingField.f.set(1, 0, 1), firingField.f.set(1, 1, 1);
@@ -5417,7 +5671,7 @@ static void testStandingSpare() {
     crush.lockFrame = 1000, crush.endFrame = 1200;
     // (180 frames of waves end 20 frames before the own next pair, counted without the landing and the next pair)
     const int64_t spare = Probe::standingSpare(crush, 180, TM);
-    check(spare == 180 + TM.landFrames + TM.nextFrames + 1 - 200,
+    check(spare == 180 + TM.lockToCheck(0, 0) + TM.nextFrames + 1 - 200,
           "a chain standing on his field is not counted as a plan's endFrame - lockFrame (" + std::to_string(spare) + ")");
     check(spare > 0, "his standing chain that ends after the own next pair appears is read as ending before it");
 }
@@ -5553,7 +5807,7 @@ static void testPressureFollowUp() {
 
     o.player[1].wait = 150;
     int64_t firstCheck = -1, nextPair = -1;
-    check(reacting.revealed(o, firstCheck, nextPair) && firstCheck == 185 && nextPair == 189,
+    check(reacting.revealed(o, firstCheck, nextPair) && firstCheck == 187 && nextPair == 189,
           "the exact first wave is visible before a decision made at spawn");
     p.thinkAhead = 12;
     Probe ahead(p);
@@ -5835,7 +6089,7 @@ static void testWinImmediateFire() {
             round.step(buttons, events);
             for (int seat = 0; seat < 2; ++seat) finished[seat] |= events[seat].chainEnded;
         }
-        check(finished[1] && round.player[1].chain.chains == 14 && round.frame == 2703,
+        check(finished[1] && round.player[1].chain.chains == 14 && round.frame == 2705,
               "the selected immediate Win really fires and completes its 14-chain");
         if (mirror) {
             check(finished[0] && !round.player[0].incoming.total() && !round.player[1].incoming.total(),
@@ -5904,7 +6158,7 @@ static void testConfirmedOffsetCoverage() {
             check(ai::toPairOf(projected, 1, o.frame + 6000), "the running chain must resolve");
             const int arriving = projected.player[0].incoming.confirmed;
             check(projected.player[1].chain.chains == 15 && arriving == 1697 &&
-                  projected.player[1].spawnFrame == 2894, "the running fifteen-chain must confirm 1697 pieces");
+                  projected.player[1].spawnFrame == 2892, "the running fifteen-chain must confirm 1697 pieces");
             ai::Plan first;
             first.count = 1;
             first.id[0] = 15;
@@ -7184,6 +7438,18 @@ int main(int argc, char** argv) {
             testR6Changes(argc == 3 ? std::string(argv[2]) : std::string());
             return 0;
         }
+        if (argc == 2 && std::string(argv[1]) == "reach") { // (the tests of Params::reach, each whatever the others do)
+            int failed = 0;
+            for (const auto test : REACH_TESTS) {
+                try {
+                    test.run();
+                } catch (const std::exception& e) {
+                    ++failed;
+                    std::cout << test.name << " FAILED: " << e.what() << '\n';
+                }
+            }
+            return failed ? 1 : 0;
+        }
         if (argc == 2 && std::string(argv[1]) == "eval-focus") {
             testQuickTrials();
             testBuild();
@@ -7211,6 +7477,7 @@ int main(int argc, char** argv) {
         testObserve();
         testDuel();
         testDuelSameFrame();
+        testDuelConfirmFrame();
         testDuelOrder();
         testDuelTall();
         testDuelCancel();
@@ -7234,6 +7501,7 @@ int main(int argc, char** argv) {
         testMidairSameColorOffset();
         testQuietPoke();
         testLevelTable();
+        testGivenOverName();
         testKnownSearchPairs();
         testKnownExchange();
         testDuelValue();
@@ -7251,6 +7519,7 @@ int main(int argc, char** argv) {
         testSetupSpeed();
         testLv38Tail();
         testLv38AnswerWindowBoundary();
+        for (const auto test : REACH_TESTS) test.run();
         testGazeDeadline();
         testEquivalentSetupRoute();
         testMidgameAttackRetention();
@@ -7277,6 +7546,7 @@ int main(int argc, char** argv) {
         testSecondChoice();
         testSearchThreads();
         testBudget();
+        testChoiceBeforePair();
         testRivalAhead();
         testSwitches();
         testSoonKeep();

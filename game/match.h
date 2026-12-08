@@ -51,9 +51,16 @@ struct Round {
     // Plays one frame. buttons[i] = Button bits of player i.
     void step(const uint8_t buttons[2], PlayerEvents events[2]) {
         if (state != RoundState::Playing) return;
-        for (int i = 0; i < players; ++i)
+        Incoming& other = players == 2 ? player[1].incoming : nobody;
+        int released[2], made[2];
+        ledgerStart(player[0].incoming, other, timing, frame, released, made);
+        for (int i = 0; i < players; ++i) {
             events[i] = advancePlayer(player[i], players == 2 ? player[1 - i].incoming : nobody, buttons[i], tsumoOf(i), rules,
                                       timing, frame);
+            if (released[i] >= 0) events[i].released = released[i], events[i].offsetted = made[i] - released[i];
+        }
+        ledgerLand(player[0].incoming, frame);
+        ledgerLand(other, frame);
         for (int i = 0; i < players; ++i) settlePlayer(player[i], rules, timing, garbageRng[i], events[i]);
         ++frame;
         const bool dead0 = player[0].phase == Phase::Dead, dead1 = players == 2 && player[1].phase == Phase::Dead;

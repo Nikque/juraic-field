@@ -81,8 +81,8 @@ inline Duel playOut(const Observation& o, const PlanSet& a, const Plan* mine, co
         if (!best || !(legalPlacements(q.field) >> best->x & 1)) return;
         // The pairs that did not help are time: the pair that does can be moved that much later, and locks so.
         const int64_t ready = q.spawnFrame + p.wildFrames(p.xWildEvery - 1, q.field.f.count());
-        const int64_t lock = ready + o.timing.placeFrames(best->x, best->y) - o.timing.landFrames - o.timing.nextFrames;
-        d.place(who, placement(best->x), Pair{best->color, best->color}, lock, 0, 0, ready);
+        const int64_t lock = ready + o.timing.spawnToLock(best->x, best->y);
+        d.place(who, placement(best->x), Pair{best->color, best->color}, lock, 0, o.timing.dropRested(), ready);
     };
     const auto move = [&](int who) {
         if (stop()) return;

@@ -52,7 +52,7 @@ int preserveReadyBuild(const Observation& o, const PlanSet& mine, const PlanSet&
         return us.moves == o.self().moves + main->count && us.chain.chains == main->chains &&
                !us.field.dead() && !us.fallen && !us.incoming.total() && !us.scoring.allClear &&
                !opp.scoring.allClear && (d.state == (me ? RoundState::Won1 : RoundState::Won0) ||
-                                          (d.state == RoundState::Playing && opp.incoming.confirmed >= W));
+                                          (d.state == RoundState::Playing && opp.incoming.settled() >= W));
     };
     if (!holds(nullptr)) return chosen;
     for (const auto* list : {&theirs.plans, &theirs.tactical, &theirs.keeping}) for (const Plan& t : *list)

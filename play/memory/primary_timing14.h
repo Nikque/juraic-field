@@ -36,6 +36,10 @@ inline juraic::Timing primaryTiming14(bool cancel) {
 constexpr int PRIMARY_FASTEST_NOW14 = 600, PRIMARY_FASTEST_AHEAD14 = 300000;
 // The frames on from which the way of a pair in the air is searched once more on that thread (PlacementAgent::fastestAgain).
 constexpr int PRIMARY_FASTEST_AGAIN14 = 3;
+// The frames from the first frame of a wave (the field's phase 1) to the first in which the game counts the pieces it
+// erases as gone from the field (PrimarySeat14::pieces): records of the real game, 413 of 427 waves seen to begin and
+// go down without a frame between; the other 14 the second.
+constexpr int PRIMARY_ERASE_SHOWN14 = 43, PRIMARY_ERASE_SHOWN_SOONER14 = 33;
 
 // The frame counts of primaryTiming14 as they were up to the records of 2026-11-16 (for tools that compare the two).
 inline juraic::Timing primaryTimingBefore14(bool cancel) {

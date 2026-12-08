@@ -11,7 +11,10 @@
 #include "../core/bit_field.h"
 #include "../core/reach.h"
 #include "rules.h"
+#include "timing.h"
+#include <algorithm>
 #include <array>
+#include <bit>
 
 namespace juraic {
 
@@ -185,6 +188,32 @@ inline int longestFall(const BitField& before, FieldBits erased) {
         if (fall > longest) longest = fall;
     }
     return longest;
+}
+
+// The longest distances the coloured pieces and the garbage fall once `erased` is removed from the settled field
+// `before` (Timing::waveFrames).
+struct WaveFall {
+    int colour = 0, garbage = 0;
+};
+inline WaveFall waveFall(const BitField& before, FieldBits erased) {
+    uint16_t occ[W], gone[W], junk[W];
+    before.occupied().columns(occ);
+    erased.columns(gone);
+    before.garbage().columns(junk);
+    WaveFall fall;
+    for (int x = 0; x < W; ++x) {
+        const unsigned left = occ[x] & ~gone[x];
+        if (!gone[x] || !left) continue;
+        // a piece falls by the erased cells below it; the highest of each kind falls furthest
+        const unsigned colour = left & ~unsigned(junk[x]), garbage = left & unsigned(junk[x]);
+        if (colour) fall.colour = std::max(fall.colour, std::popcount(gone[x] & ((1u << std::bit_width(colour)) - 1)));
+        if (garbage) fall.garbage = std::max(fall.garbage, std::popcount(gone[x] & ((1u << std::bit_width(garbage)) - 1)));
+    }
+    return fall;
+}
+inline int waveFramesOf(const Timing& timing, const BitField& before, FieldBits erased) {
+    const WaveFall fall = waveFall(before, erased);
+    return timing.waveFrames(fall.colour, fall.garbage);
 }
 
 // Adds `count` garbage pieces on top of column x; those above the 13th row are lost.

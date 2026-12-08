@@ -119,6 +119,45 @@ int main() {
         check(s.hold({left}) && s.held()[left] && attempted.size() == 9, "full recovery restores the requested key");
     }
 
+    // The play's buttons while another window is in front (this program's own, from which the reading was begun, or a
+    // window of another program): the real game's window is brought to the front and the keys are sent in the same frame.
+    // The keys of the menus and letting go never bring the window forward. A try the system refuses is not made again for
+    // a quarter of a second.
+    {
+        const HWND own = CreateWindowExW(0, c.lpszClassName, L"", WS_OVERLAPPED, 0, 0, 10, 10, nullptr, nullptr, c.hInstance, nullptr);
+        const HWND stranger = reinterpret_cast<HWND>(uintptr_t(0x5150));
+        static int fronted;
+        static bool refuseFront;
+        fronted = 0, refuseFront = false;
+        const auto toFront = [](HWND to) -> BOOL {
+            ++fronted;
+            if (refuseFront) return FALSE;
+            foreground = to;
+            return TRUE;
+        };
+        KeySender s(testForeground, testSend, toFront);
+        foreground = own;
+        acceptAll = true;
+        check(s.start(w, L"", KeySender::SCAN, error), "begin keyboard input with this program's window in front");
+        const int down = s.keys.down;
+        check(s.hold({down}, true) && s.held()[size_t(down)], "own window in front: the play's first key reaches the real game in the frame it is asked for");
+        check(fronted == 1 && foreground == w && s.brought.load() == 1, "the real game's window was brought to the front once");
+        check(s.hold({down}, true) && fronted == 1, "the window in front: nothing more is brought");
+        foreground = stranger;
+        check(s.hold({down}, true) && fronted == 2 && foreground == w && s.brought.load() == 2,
+              "another program's window in front: the real game's is brought forward too, and the key sent");
+        foreground = stranger, refuseFront = true;
+        check(!s.hold({down}, true) && fronted == 3 && s.away.load() >= 1, "the system refuses: the key is not sent to the other window");
+        check(!s.hold({down}, true) && fronted == 3, "... and the window is not asked for again at once");
+        foreground = own, refuseFront = false;
+        check(!s.hold({GameKeys::MENU_OK}) && fronted == 3 && foreground == own, "the keys of the menus do not bring the window forward");
+        foreground = stranger;
+        s.hold({}, true);
+        check(fronted == 3 && foreground == stranger, "letting go of the keys brings nothing forward");
+        s.stop();
+        DestroyWindow(own);
+    }
+
     // As messages: the window gets them wherever it is, a key once as it goes down and once as it goes up.
     {
         KeySender s;

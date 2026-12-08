@@ -42,7 +42,7 @@ static void testDuelOwnSeatBeforeAppears() {
         if (!soonest.planSure(p.field, spawnPair(t), target, t, rules.speedPercent, path) || path.frames() < 3) continue;
         GameField closed = p.field;
         const PlaceResult drop = place(closed, target, colors);
-        if (closed.dead() || t.splitFrames(drop.split, target.x, drop.lockY)) continue;
+        if (closed.dead() || t.splitFrames(drop.split, drop.lockY)) continue;
         const std::string at = " (case " + std::to_string(i) + ", target " + std::to_string(placementId(target)) + ")";
         // Some frames of the way played first: the pair is in mid-air.
         const int ahead = 1 + int(rng.below(uint64_t(std::min(6, path.frames() - 2))));
@@ -58,7 +58,7 @@ static void testDuelOwnSeatBeforeAppears() {
         const std::vector<uint8_t> rest(path.buttons.begin() + frames, path.buttons.end());
         const int end = ai::FastestSearch::ends(p.field, p.pair, rest, t, rules.speedPercent);
         if (end <= 0) continue;
-        o.ownWayTarget = placementId(target), o.ownWayCheck = o.frame + end - 1;
+        o.ownWayTarget = placementId(target), o.ownWayCheck = o.frame + end - 1 + t.checkFrames;
         // (the observation in mid-air as beforeItAppears makes it)
         Observation b = o;
         b.ownAir = true, b.ownAirPair = b.player[0].pair;
@@ -76,7 +76,7 @@ static void testDuelOwnSeatBeforeAppears() {
             GameField g = p.field;
             const PlaceResult put = place(g, placement(id), colors);
             ai::InputPath there;
-            if (id != placementId(target) && !g.dead() && !t.splitFrames(put.split, placement(id).x, put.lockY) &&
+            if (id != placementId(target) && !g.dead() && !t.splitFrames(put.split, put.lockY) &&
                 ai::InputPlanner{}.plan(p.field, p.pair, placement(id), t, rules.speedPercent, there))
                 other = id;
         }
@@ -168,7 +168,7 @@ static void testDuelOwnSeatBeforeAppears() {
                         std::vector<uint8_t> recorded{0};
                         recorded.insert(recorded.end(), tail.buttons.begin(), tail.buttons.end());
                         const int checkFrame = ai::FastestSearch::ends(p.field, p.pair, recorded, t, rules.speedPercent);
-                        const int64_t atCheck = o.frame + checkFrame - 1;
+                        const int64_t atCheck = o.frame + checkFrame - 1 + t.checkFrames;
                         if (checkFrame > 0 && atCheck > o.frame + quietNext - t.nextFrames) {
                             Observation slow = b;
                             slow.ownWayTarget = other;
@@ -281,9 +281,9 @@ struct AirWayProbe : ThinkProbe {
 static void testAskInAirWay() {
     Rules rules;
     rules.cancel = true;
-    const int far = placementId({0, UP});
+    const int distant = placementId({0, UP});
     AirWayProbe probe;
-    probe.ahead = 12, probe.fixed = far, probe.secondFixed = far;
+    probe.ahead = 12, probe.fixed = distant, probe.secondFixed = distant;
     probe.sayAgain = true, probe.askInAir = true, probe.fastestWays = true, probe.fastestStates = 4000;
     Round r;
     r.start(rules, 3);
@@ -300,7 +300,7 @@ static void testAskInAirWay() {
     check(r.player[0].moves == 1, "the pair of the test of a choice in mid-air was not put");
     check(probe.secondSeen, "no second choice was asked for in mid-air");
     check(probe.secondAir, "the second choice made in mid-air is not told that the pair is in mid-air");
-    check(probe.secondWay == far && probe.secondCheck >= probe.secondFrame,
+    check(probe.secondWay == distant && probe.secondCheck >= probe.secondFrame,
           "the second choice made in mid-air is not told the buttons the pair goes on with: target " + std::to_string(probe.secondWay) +
               ", check " + std::to_string(probe.secondCheck) + ", frame " + std::to_string(probe.secondFrame));
     std::cout << "a choice made in mid-air is told where the pair is and the buttons it goes on with\n";
@@ -312,9 +312,9 @@ static void testAskInAirWay() {
 static void testAskInAirReach() {
     Rules rules;
     rules.cancel = true;
-    const int far = placementId({5, UP});
+    const int distant = placementId({5, UP});
     AirWayProbe probe;
-    probe.ahead = 12, probe.fixed = far, probe.secondFixed = far;
+    probe.ahead = 12, probe.fixed = distant, probe.secondFixed = distant;
     probe.sayAgain = true, probe.askInAir = true, probe.fastestWays = true, probe.fastestStates = 4000;
     probe.pathCheck = true; // (as X3 with Params::x3PathCheck)
     Round r;

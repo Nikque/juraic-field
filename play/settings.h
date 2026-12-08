@@ -47,7 +47,7 @@ struct Settings {
     // has time to spare and narrower when it has not. By hand: the values below, as they are.
     int aiAuto = 1;
     int aiWidth = 40, aiDepth = 10, aiQueues = 3;
-    int aiBudget = 180; // milliseconds a choice may take (the AI begins 200 ms before its pair appears)
+    int aiBudget = 180; // milliseconds a choice may take at most (the AI begins in the first frame of the 10 before its pair appears, and its choice is made before that pair: ai/params.h thinkSpare)
     int aiThreads = 0;  // threads of a search; 0 = as many as queues, one less than the machine has at most
     // Frames before its pair appears at which the AI begins a choice (12 = as soon as the pair before
     // has come to rest); 0 = the AI sets it for every round, as late as this machine's searches allow.
@@ -55,6 +55,13 @@ struct Settings {
     // 1: the AI does not fire its main chain with a placement that only builds while another placement is left
     // (ai/params.h x3BuildHold); 0: as it always played.
     int aiBuildHold = 0;
+    // 1: the AI looks the ways from the spawn up in the tables of the folder "route-tables" next to the executable
+    // (ai/route_table.h; the same ways, found sooner), when it starts - the default; tables not there or not right are not
+    // taken, and the ways are searched. 0: it searches them, as it always did.
+    int aiRouteTables = 1;
+    // 1: the AI keeps more of the ways it read (ai/duel.h fastestEnd, SpawnInputCache; the same ways, more memory), from
+    // the next start. 0: as it always did.
+    int aiReadCaches = 0;
     // The AI of a seat: 0 = Juraic as it is (it pokes when its field fills up: the agent x3; on the screen "Juraic 催促（小）"),
     // 1 = the AI that hardly pokes (the agent x3q, ai/agents.h quietPoke; "Juraic 催促（極小）").
     // aiStyle: the 2P side - the
@@ -206,6 +213,10 @@ struct SettingsTable {
             {L"AI の持ち時間", "aiBudget", 50, 1000, 10, [](Settings& x) -> int& { return x.aiBudget; }, [](int v) { return number(v) + L" ms"; }},
             {L"AI が積みの手で本線を撃つ", "aiBuildHold", 0, 1, 1, [](Settings& x) -> int& { return x.aiBuildHold; },
              [](int v) { return std::wstring(v ? L"ほかに置ける間は撃たない" : L"撃つ（これまでどおり）"); }},
+            {L"AI の置き方の表", "aiRouteTables", 0, 1, 1, [](Settings& x) -> int& { return x.aiRouteTables; },
+             [](int v) { return std::wstring(v ? L"使う（route-tables フォルダーの表。同じ手で速く。次の起動から）" : L"使わない（これまでどおり）"); }},
+            {L"AI の読みの覚え置き", "aiReadCaches", 0, 1, 1, [](Settings& x) -> int& { return x.aiReadCaches; },
+             [](int v) { return std::wstring(v ? L"大きく（同じ手でメモリーを多く使う。次の起動から）" : L"これまでどおり"); }},
             // (each AI seat: which of the two AIs it is, and right below it its level - either AI plays at every level)
             {L"AI（2P 側）", "aiStyle", 0, 1, 1, [](Settings& x) -> int& { return x.aiStyle; },
              [](int v) { return std::wstring(v ? L"Juraic 催促（極小）" : L"Juraic 催促（小）"); }},
@@ -237,7 +248,7 @@ struct SettingsTable {
                     if (item.key == key) item.section = section;
         };
         in(SEC_CONTROLS, {"preInput", "cancel", "diagonal", "quickDrop"});
-        in(SEC_AI, {"aiAuto", "aiLead", "aiBudget", "aiThreads", "aiWidth", "aiDepth", "aiQueues", "aiBuildHold", "aiLevel", "aiLevel1"});
+        in(SEC_AI, {"aiAuto", "aiLead", "aiBudget", "aiThreads", "aiWidth", "aiDepth", "aiQueues", "aiBuildHold", "aiRouteTables", "aiReadCaches", "aiLevel", "aiLevel1"});
         in(SETTING_SECTIONS, {"aiStyle", "aiStyle1", "aiEx", "aiEx1"}); // (on no part of the screen: kept in the settings file, changed by the rows of the levels)
         for (SettingItem& item : items) {
             if (item.key == "aiLevel" || item.key == "aiLevel1") item.color = levelColor;
@@ -271,12 +282,9 @@ struct SettingsTable {
         s.prediction = prediction != 0;
         s.ghost = ghost != 0;
         s.rules.tsumoCorrection = juraic::TsumoCorrection(correction);
-        // The margin table belongs to 70 points; keep its proportions for another rate.
-        const juraic::Rules standard;
-        for (int i = 0; i < standard.marginSteps; ++i) {
-            const int rate = standard.marginRates[size_t(i)] * s.rules.targetPoints / standard.targetPoints;
-            s.rules.marginRates[size_t(i)] = rate < 1 ? 1 : rate;
-        }
+        // The steps of margin time follow the rate.
+        const juraic::MarginTable margin = juraic::marginTable(s.rules.targetPoints);
+        s.rules.marginSteps = margin.steps, s.rules.marginRates = margin.rates;
         // (the names the settings file keeps follow the choice)
         for (int k = 0; k < PICTURE_PLACES; ++k)
             s.backgroundName[k] = s.background[k] >= 1 && s.background[k] <= int(s.backgroundFiles[k].size()) ? s.backgroundFiles[k][size_t(s.background[k] - 1)] : std::wstring();

@@ -7,6 +7,7 @@
 #include "../core/diagnostic_trace.h"
 #include <windows.h>
 #include <ViGEm/Client.h>
+#include <atomic>
 #include <mutex>
 #include <string>
 
@@ -32,8 +33,7 @@ public:
         e = vigem_target_add(client, pad);
         if (!VIGEM_SUCCESS(e)) return stop(), error = L"仮想パッドを接続できません（" + code(e) + L"）", false;
         added = true;
-        ULONG index = 0;
-        slot = VIGEM_SUCCESS(vigem_target_x360_get_user_index(client, pad, &index)) ? int(index) : -1;
+        findSlot(GetTickCount64());
         last = 0xFFFF;
         press(0);
         return true;
@@ -55,7 +55,12 @@ public:
     // The buttons the pad holds now (XUSB_GAMEPAD_*).
     USHORT heldButtons() const { return last == 0xFFFF ? 0 : last; }
     // The number XInput gives the pad (-1: not known).
-    int xinputSlot() const { return slot; }
+    int xinputSlot() const { return slot.load(); }
+    // The number asked again while it is not known: a pad just plugged in may take time to be given one.
+    void retryXInputSlot(ULONGLONG now) {
+        const std::lock_guard<std::mutex> one(setting);
+        retrySlotLocked(now);
+    }
 
     // Holds the buttons of the game (game/control.h Button bits: the directions on the cross, a turn to the right on A and
     // one to the left on B; when the real game turns the other way round the driver sends the other turn:
@@ -74,6 +79,7 @@ public:
     bool hold(USHORT buttons) {
         // (the thread that plays by the pictures and the one that plays by the memory may both set the pad)
         const std::lock_guard<std::mutex> one(setting);
+        retrySlotLocked(GetTickCount64());
         const auto diagnosticBegin=juraic::inputdiag::clock();const auto previous=heldButtons();
         if (!added || buttons == last) {
             juraic::inputdiag::trace.emit(juraic::inputdiag::PAD,{buttons,previous,heldButtons(),added?0:3,0,diagnosticBegin,juraic::inputdiag::clock()});return added;}
@@ -91,9 +97,20 @@ private:
     PVIGEM_CLIENT client = nullptr;
     PVIGEM_TARGET pad = nullptr;
     bool added = false;
-    int slot = -1;
+    std::atomic<int> slot{-1};
+    ULONGLONG nextSlotQuery = 0;
     USHORT last = 0xFFFF;
     std::mutex setting;
+
+    void findSlot(ULONGLONG now) {
+        nextSlotQuery = now + 250;
+        ULONG index = 0;
+        if (VIGEM_SUCCESS(vigem_target_x360_get_user_index(client, pad, &index)) && index < 4)
+            slot = int(index);
+    }
+    void retrySlotLocked(ULONGLONG now) {
+        if (added && slot.load() < 0 && now >= nextSlotQuery) findSlot(now);
+    }
 
     static std::wstring code(VIGEM_ERROR e) {
         wchar_t text[16];

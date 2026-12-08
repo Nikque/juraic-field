@@ -48,7 +48,7 @@ static bool r6SlowWay(const Player& p, int64_t frame, int target, const Timing& 
     const int end = ai::FastestSearch::ends(p.field, p.pair, recorded, t, speed);
     const int straightEnd = ai::FastestSearch::ends(p.field, p.pair, straight.buttons, t, speed);
     if (end <= 0 || straightEnd <= 0 || end <= straightEnd) return false;
-    way = {target, frame + int64_t(recorded.size()) - 1, frame + end - 1, tail.softDropRows};
+    way = {target, frame + int64_t(recorded.size()) - 1, frame + end - 1 + t.checkFrames, tail.softDropRows};
     return true;
 }
 static void r6Mark(Observation& o, const R6Way& way) {
@@ -128,7 +128,7 @@ static void testR6RecordedWithoutFastest() {
         if (!(legal >> target & 1)) continue;
         GameField g = p.field;
         const PlaceResult put = place(g, placement(target), colors);
-        if (g.dead() || t.splitFrames(put.split, placement(target).x, put.lockY)) continue;
+        if (g.dead() || t.splitFrames(put.split, put.lockY)) continue;
         R6Way way;
         if (!r6SlowWay(p, r.frame, target, t, rules.speedPercent, way)) continue;
         const Observation o = ai::observe(r, 0);
@@ -180,9 +180,9 @@ static void testR6RecordedWithoutFastest() {
     check(checked[0] >= 20 && checked[1] >= 20, "the test of the recorded buttons without fastestWays has too few cases");
 
     // The agent: a choice made in mid-air without fastestWays is told the buttons the pair goes on with.
-    const int far = placementId({0, UP});
+    const int distant = placementId({0, UP});
     AirWayProbe probe;
-    probe.ahead = 12, probe.fixed = far, probe.secondFixed = far;
+    probe.ahead = 12, probe.fixed = distant, probe.secondFixed = distant;
     probe.sayAgain = true, probe.askInAir = true, probe.fastestWays = false;
     Round r;
     r.start(rules, 3);
@@ -195,7 +195,7 @@ static void testR6RecordedWithoutFastest() {
         r.step(buttons, e);
     }
     check(r.player[0].moves == 1 && probe.secondSeen && probe.secondAir, "no second choice was asked for in mid-air without fastestWays");
-    check(probe.secondWay == far && probe.secondCheck >= probe.secondFrame,
+    check(probe.secondWay == distant && probe.secondCheck >= probe.secondFrame,
           "the second choice made in mid-air without fastestWays is not told the buttons the pair goes on with: target " +
               std::to_string(probe.secondWay));
     std::cout << "the recorded buttons of a pair in mid-air, without fastestWays too: " << checked[0] << " and " << checked[1] << " cases\n";
@@ -358,7 +358,7 @@ static R6DropBoard r6DropBoard(bool cancel, int me) {
         }
         if (events[me].chainEnded && board.confirmed < 0) board.confirmed = round.frame - 1;
         if (events[him].spawned && spawned < 0) spawned = round.frame - 1;
-        if (events[him].waveStarted) board.reply = round.player[him].wave.sent + round.player[him].wave.offsetted;
+        if (events[him].waveStarted) board.reply = round.player[him].wave.made;
     }
     check(board.confirmed > board.landing.frame && board.reply == 2, "r6 drop board is out of date");
     return board;

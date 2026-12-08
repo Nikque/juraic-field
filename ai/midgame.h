@@ -107,7 +107,7 @@ public:
                         plan.used = baseColors + 2 * plan.count - colors(self.field);
                         plan.lockFrame = self.lockFrame;
                         plan.endFrame = child.duel.frame;
-                        plan.confirmFrame = self.settleFrame > 0 ? self.settleFrame : 0;
+                        plan.confirmFrame = settledConfirmFrame(self) > 0 ? settledConfirmFrame(self) : 0;
                         // A large known return must not evict the shorter side
                         // chain in the same garbage bucket. Keep the most
                         // effective main under each first placement separately.
@@ -238,7 +238,7 @@ MidgameShelter findMidgameShelter(const Observation& o, const PlanSet& mine, con
         const Placement at = placement(threat.id[0]);
         GameField field = before.player[theirs.who].field;
         const PlaceResult placed = juraic::place(field, at, theirs.pair[0]);
-        const int64_t landed = fire.lockFrame + o.timing.landFrames + o.timing.splitFrames(placed.split, at.x, placed.lockY);
+        const int64_t landed = fire.lockFrame + o.timing.lockToCheck(placed.split, placed.lockY, o.timing.dropRested());
         // (FASTEST_BOUND: no sooner than the straight way shows the chain; a chain the straight way does not fire is not
         //  counted on as seen)
         const int64_t straight = rivalSeenCheck(o, mine, nullptr, theirs, &threat, p, seed, landed, stop);

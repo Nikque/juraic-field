@@ -28,7 +28,7 @@ int prefer(const Observation& o, const PlanSet& mine, const PlanSet& theirs, int
     if (!p.readMidgame || !p.checkKnownExchange || p.handWait || o.self().phase != Phase::Next ||
         o.busyLeft[me] || !chainShown(o.opponent()) || o.opponent().chain.chains > 4 || mine.midAir ||
         theirs.midAir || mine.knownCount != 3 || theirs.knownCount != 2 || arriving <= 0 || arriving >= W ||
-        o.self().incoming.confirmed || o.self().incoming.pending != arriving || o.opponent().incoming.total() ||
+        o.self().incoming.settled() || o.self().incoming.running() != arriving || o.opponent().incoming.total() ||
         o.self().scoring.allClear || o.opponent().scoring.allClear || ordinary < 0 || !(legal >> ordinary & 1u) ||
         !(quietSetupChoices(o, mine, 1u << ordinary) & (1u << ordinary))) return -1;
     bool expired = false;
@@ -50,7 +50,7 @@ int prefer(const Observation& o, const PlanSet& mine, const PlanSet& theirs, int
     };
     const auto pressure = [&](const Duel& d) { return d.player[him].fallen + d.player[him].incoming.total(); };
     const auto clear = [&](const Duel& d) { return !d.player[me].incoming.total(); };
-    const auto confirm = [&](const Duel& d) { return d.player[me].spawnFrame - o.timing.nextFrames; };
+    const auto confirm = [&](const Duel& d) { return chainConfirmFrame(d.player[me], o.timing); };
     Params joined = p;
     joined.evKeyed = 0;
     joined.trialMaxAdd = 1;

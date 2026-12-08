@@ -24,6 +24,7 @@
 // nor run into the next one; below the auto-repeat's delay).
 #include "../game/control.h"
 #include "fastest.h"
+#include "route_table.h"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -55,9 +56,6 @@ struct InputSettings {
     // With tapHold above 1: the down button is held only once the pair is turned and moved where it goes (the pair
     // falls by itself until then, and can still be moved as it lies before it locks).
     bool downWhenPlaced = false;
-    // No way takes the pair's axis up into the 13th row (a floor kick or a quick turn that lifts it there) nor turns the
-    // pair quickly, and no way locks it with its axis there; a pair that is up there already is planned as it may.
-    bool keepLow = false;
     // No turn is pressed while a quick turn's lock lasts (PairControl::quickLock): a game that takes turns again sooner
     // than Timing::quickTurnLock says does not take a turn the way did not count on.
     bool waitQuickLock = false;
@@ -81,6 +79,19 @@ struct InputSettings {
     // planSure waits for a search made ahead for its pair that is still under way (for tests and tools that play frames
     // faster than the clock: the same ways whatever the threads do). false: it searches itself within fastestStates.
     bool aheadWaits = false;
+
+    bool operator==(const InputSettings&) const = default;
+
+    // These settings as the tables of ai/route_table.h hold them (fits: each of them held as it is).
+    route::PlanPolicy routePolicy() const {
+        route::PlanPolicy p;
+        p.maxStates = maxStates, p.fastestStates = fastestStates, p.seenAfter = seenAfter;
+        p.tapHold = int8_t(tapHold), p.heldFor0 = int8_t(heldFor[0]), p.heldFor1 = int8_t(heldFor[1]);
+        p.downWhenPlaced = downWhenPlaced, p.waitQuickLock = waitQuickLock, p.spareFrame = spareFrame;
+        p.fastest = fastest, p.unsure13 = unsure13, p.unsure14 = unsure14;
+        p.fits = p.tapHold == tapHold && p.heldFor0 == heldFor[0] && p.heldFor1 == heldFor[1];
+        return p;
+    }
 };
 
 class InputPlanner : public InputSettings {
@@ -89,6 +100,56 @@ public:
     int64_t spareWays = 0; // ways planSure took so (for tools)
     int64_t fasterWays = 0, framesSaved = 0;    // ways the search made shorter, and by how many frames in all (for tools)
     int64_t aheadUsed = 0, aheadMissed = 0;     // ways planSure took from a search made before / searched itself (for tools)
+    int64_t pictureSearches = 0;                // searches shortenPictureWay made on this planner's own thread (for tools)
+    int64_t pictureReady = 0, pictureMissed = 0; // ways as a pair appeared taken from a way made ahead / not (for tools)
+
+    // The picture ways (tapHold 2 with spareFrame and `fastest`: the AI that plays the real game from its pictures) of a
+    // pair still to come are made ahead (preparePicture), and as the pair appears planSure takes such a way when it was
+    // made for that very pair, field, pose, settings and placement, or else the way before shortenPictureWay's search as
+    // it is, without that search (which can take longer than the frame the first button is for). false: that search is
+    // made as the pair appears.
+    inline static bool pictureAhead = true;
+    // The number of the pair (from 1) planSure plans a way for as it appears (PlacementAgent::route); 0: none - a way
+    // made ahead is taken only then.
+    int pictureTurn = 0;
+    // shortenPictureWay leaves the way as it is, without its search (PlacementAgent played live: the frame the search
+    // would be made in is over before it is; the ways made ahead by preparePicture are taken as before).
+    bool pictureAsIs = false;
+
+    // planSure's way for pair number `turn` (from 1) as it will appear (`pose`) to placement `id`, and with `reverse` to
+    // its reverse as well (a pair of one colour), begun now on a thread of its own. Asked again for the same it does
+    // nothing; asked for another while one is under way, that one is given up (not waited for) and the new one begun.
+    void preparePicture(const GameField& field, const PairControl& pose, const Timing& timing, int speedPercent, int id,
+                        int turn, bool reverse) {
+        if (!pictureAhead || !fastest || tapHold != 2 || !spareFrame || unsure13 || unsure14) return;
+        PictureKey key{field, pose, timing, *this, placement(id), speedPercent};
+        if (turn == picture.turn && picture.asked && *picture.asked == key) return;
+        collectPicture();
+        picture.retire();
+        picture.asked = key;
+        picture.turn = turn;
+        picture.ready.clear();
+        picture.stop = std::make_shared<std::atomic<bool>>(false);
+        picture.job = std::async(std::launch::async, [key = std::move(key), id, reverse, stop = picture.stop] {
+            std::vector<PictureWay> ways;
+            InputPlanner planner;
+            static_cast<InputSettings&>(planner) = key.settings;
+            planner.pictureCancel = stop.get();
+            const auto make = [&](PictureKey asked) {
+                InputPath path;
+                const bool found = planner.planSure(asked.field, asked.pose, asked.target, asked.timing, asked.speed, path);
+                ways.push_back({std::move(asked), std::move(path), found});
+            };
+            make(key);
+            if (reverse && !stop->load(std::memory_order_relaxed)) {
+                PictureKey flipped = key;
+                flipped.target = placement(reversePlacement(id));
+                make(std::move(flipped));
+            }
+            if (stop->load(std::memory_order_relaxed)) ways.clear();
+            return ways;
+        });
+    }
 
     // The search planSure would make for these, begun now on a thread of its own (nothing with `fastest` off). Asked
     // again for the same pair it does nothing; asked for another, the search under way is given up.
@@ -103,16 +164,15 @@ public:
         Found a;
         a.field = field, a.from = from, a.target = target, a.speed = speedPercent, a.ahead = true;
         a.now = FastestSearch::ends(field, from, straight.buttons, timing, speedPercent);
-        quickest.low = low;
         if (a.now <= 1 || quickest.estimate(field, from, target, timing, speedPercent) >= a.now) {
             cached = std::move(a); // (no way can be over sooner: nothing to search)
             return;
         }
         ahead.asked = a;
         ahead.stop = std::make_shared<std::atomic<bool>>(false);
-        ahead.job = std::async(std::launch::async, [a, timing, speedPercent, states = fastestAhead, lowWay = low, stop = ahead.stop]() mutable {
+        ahead.job = std::async(std::launch::async, [a, timing, speedPercent, states = fastestAhead, stop = ahead.stop]() mutable {
             FastestSearch search;
-            search.maxStates = states, search.low = lowWay, search.stop = stop.get();
+            search.maxStates = states, search.stop = stop.get();
             a.found = search.find(a.field, a.from, a.target, timing, speedPercent, a.now - 1, a.buttons, a.soft, a.end);
             a.states = search.states, a.gaveUp = search.gaveUp;
             return a;
@@ -145,7 +205,7 @@ public:
             } else {
                 Found a;
                 a.field = field, a.from = from, a.target = target, a.speed = speedPercent, a.now = now;
-                quickest.maxStates = fastestStates, quickest.low = low, quickest.stop = nullptr;
+                quickest.maxStates = fastestStates, quickest.stop = nullptr;
                 a.found = now > 1 && quickest.find(field, from, target, timing, speedPercent, now - 1, a.buttons, a.soft, a.end);
                 a.states = quickest.states, a.gaveUp = quickest.gaveUp;
                 cached = std::move(a);
@@ -169,10 +229,25 @@ public:
         return true;
     }
 
+    // (a table of ai/route_table.h, when one is loaded for this clock, speed and these settings and the pair is as it
+    //  appears: a way the search would not make shorter is left as it is without the search)
     void shortenPictureWay(const GameField& field, const PairControl& from, Placement target, const Timing& timing,
                            int speedPercent, InputPath& out) {
+        if (pictureAhead && pictureTurn) return takePicture(field, from, target, timing, speedPercent, out);
+        if (pictureAsIs) return;
+        const int known =route::anyLoaded().load(std::memory_order_relaxed) && from == spawnPair(timing)
+                              ? route::pictureSooner(field, placementId(target), timing, speedPercent, routePolicy())
+                              : -1;
+        if (known == 0 && !route::checking()) return;
+        const bool shorter = searchPictureWay(field, from, target, timing, speedPercent, out);
+        if (known >= 0) route::compared(shorter == (known == 1));
+    }
+
+    // shortenPictureWay's search; true: it made the way shorter.
+    bool searchPictureWay(const GameField& field, const PairControl& from, Placement target, const Timing& timing,
+                          int speedPercent, InputPath& out) {
         const int now = FastestSearch::ends(field, from, out.buttons, timing, speedPercent);
-        if (now <= 1 || quickest.estimate(field, from, target, timing, speedPercent) >= now) return;
+        if (now <= 1 || quickest.estimate(field, from, target, timing, speedPercent) >= now) return false;
         // At the beginning of a new plan a released button may only have been up for one frame.
         constexpr uint8_t kind[] = {BTN_CW | BTN_CCW, BTN_LEFT | BTN_RIGHT};
         uint8_t changed = 0;
@@ -183,14 +258,17 @@ public:
         };
         InputPath other;
         int end = 0;
-        quickest.maxStates = fastestStates, quickest.low = low, quickest.stop = nullptr;
+        ++pictureSearches;
+        quickest.maxStates = fastestStates, quickest.stop = pictureCancel;
         const bool found = quickest.search<true>(field, from, target, timing, speedPercent, now - 1,
             other.buttons, other.softDropRows, end, changed, downWhenPlaced, survivesSkip);
         out.states += quickest.states;
         if (found && !lostBySkip(field, from, target, timing, speedPercent, other)) {
             out.buttons = std::move(other.buttons), out.softDropRows = other.softDropRows;
             ++fasterWays, framesSaved += now - end;
+            return true;
         }
+        return false;
     }
 
     bool canReverse(Pair pair, bool allowHeld = false) const {
@@ -323,12 +401,12 @@ public:
                 if (boardRejections) ++*boardRejections;
                 continue;
             }
-            const int split = timing.splitFrames(placed.split, where.x, placed.lockY);
+            // (the search counts to the end of the landing; with a split, to the lock and lockWait after it)
+            const bool split = placed.split > 0;
             Timing objective = timing;
             if (split) objective.landFrames = timing.lockWait;
-            const int fixedTime = split ? split + timing.landFrames - timing.lockWait : 0;
+            const int fixedTime = split ? timing.lockToCheck(placed.split, placed.lockY) - timing.lockWait : timing.checkFrames;
             const int limit = best - fixedTime - 1;
-            quickest.low = keepLow;
             if (limit <= 0 || quickest.estimate(field, from, where, objective, rules.speedPercent) > limit) continue;
             quickest.maxStates = stateLimit;
             quickest.stop = nullptr;
@@ -451,7 +529,6 @@ public:
         out.softDropRows = 0;
         out.states = 0;
         if (from.locked) return false;
-        low = keepLow && from.y < ROW_13;
 
         bool clean;
         int soft;
@@ -537,10 +614,8 @@ private:
             soft += stepPair(control, cells, b, timing, speedPercent).dropBonus;
         }
         if (!control.locked || control.x != target.x || control.dir != target.dir) return {};
-        const int split = timing.splitFrames(drop.split, target.x, drop.lockY);
-        const int land = split ? timing.landFrames : std::max(timing.lockWait, timing.landFrames - restedFrames(control, timing));
         // The same settled field has the same waves and next-pair delay.
-        return {path.frames() + split + land, soft};
+        return {path.frames() + timing.lockToCheck(drop.split, drop.lockY, restedFrames(control, timing)), soft};
     }
 
     static constexpr int MAX_FRAMES = 600;
@@ -549,7 +624,6 @@ private:
     static constexpr uint8_t WAIT = 8;
     static constexpr uint8_t TAP_BUTTONS = BTN_LEFT | BTN_RIGHT | BTN_CW | BTN_CCW;
     static constexpr int ROW_13 = 12; // (row index)
-    bool low = false; // keepLow for the way being planned
     FastestSearch quickest; // (planSure with `fastest`)
     // What a search for the way over soonest found: for which pair, and the end of the straight way it had to beat (`now`).
     struct Found {
@@ -584,11 +658,75 @@ private:
         if (ahead.job.valid() && ahead.job.wait_for(std::chrono::seconds(0)) == std::future_status::ready) cached = ahead.job.get();
     }
 
+    // The picture ways made ahead (preparePicture): what each was made for, and the way.
+    struct PictureKey {
+        GameField field;
+        PairControl pose;
+        Timing timing;
+        InputSettings settings;
+        Placement target;
+        int speed = 100;
+        bool operator==(const PictureKey& o) const {
+            return field == o.field && pose == o.pose && timing == o.timing && settings == o.settings &&
+                   placementId(target) == placementId(o.target) && speed == o.speed;
+        }
+    };
+    struct PictureWay {
+        PictureKey key;
+        InputPath path;
+        bool found = false;
+    };
+    // (A planner copied takes none with it; one that goes gives up its thread's work and waits for it.)
+    struct PictureAhead {
+        std::future<std::vector<PictureWay>> job;
+        std::shared_ptr<std::atomic<bool>> stop;
+        std::optional<PictureKey> asked;
+        std::vector<PictureWay> ready;
+        int turn = 0;
+        std::vector<std::future<std::vector<PictureWay>>> given; // (given up, their threads still ending)
+        // The way under way is given up: its thread is told to stop, and it is let end on its own.
+        void retire() {
+            std::erase_if(given, [](const auto& g) { return g.wait_for(std::chrono::seconds(0)) == std::future_status::ready; });
+            if (!job.valid()) return;
+            stop->store(true);
+            given.push_back(std::move(job));
+            job = {};
+        }
+        void halt() {
+            if (stop) stop->store(true);
+            if (job.valid()) job.wait();
+            job = {};
+            given.clear(); // (each waits for its thread, told to stop already)
+        }
+        PictureAhead() = default;
+        PictureAhead(const PictureAhead&) {}
+        PictureAhead& operator=(const PictureAhead&) { return halt(), asked.reset(), ready.clear(), turn = 0, *this; }
+        ~PictureAhead() { halt(); }
+    } picture;
+    std::atomic<bool>* pictureCancel = nullptr; // (the planner of preparePicture's thread: its search is given up so)
+
+    void collectPicture() {
+        if (picture.job.valid() && picture.job.wait_for(std::chrono::seconds(0)) == std::future_status::ready) picture.ready = picture.job.get();
+    }
+    // shortenPictureWay as a pair appears (pictureTurn): the way made ahead for it, or `out` as it is. (aheadWaits: a way
+    // being made for this pair is waited for, as tests and tools that play faster than the clock have it.)
+    void takePicture(const GameField& field, const PairControl& from, Placement target, const Timing& timing, int speedPercent,
+                     InputPath& out) {
+        const PictureKey key{field, from, timing, *this, target, speedPercent};
+        if (aheadWaits && picture.job.valid() && picture.turn == pictureTurn) picture.job.wait();
+        collectPicture();
+        if (picture.turn == pictureTurn)
+            for (const PictureWay& w : picture.ready)
+                if (w.found && w.key == key) {
+                    out = w.path;
+                    ++pictureReady;
+                    return;
+                }
+        ++pictureMissed;
+    }
+
     // waitQuickLock: a turn pressed now would not be taken.
     bool locked(const PairControl& p) const { return waitQuickLock && p.quickLock; }
-
-    // A step that keepLow forbids: a quick turn, or the axis lifted into the 13th row.
-    bool tooHigh(const ControlEvents& e, const PairControl& p) const { return low && (e.quickTurned || p.y >= ROW_13); }
 
     // The buttons of `way` played with the pair `p` on `g`, then the down button: true when it locks.
     static bool lands(const GameField& g, PairControl& p, const InputPath& way, const Timing& timing, int speedPercent) {
@@ -657,7 +795,6 @@ private:
             const ControlEvents e = stepPair(p, field, b, timing, speedPercent);
             if (((b & (BTN_CW | BTN_CCW)) && !e.rotated) || ((b & (BTN_LEFT | BTN_RIGHT)) && !e.moved) || e.kicked || e.quickTurned)
                 clean = false;
-            if (tooHigh(e, p)) return 0;
             soft += e.dropBonus;
             if (buttons) buttons->push_back(b);
             if (e.locked) return p.x == target.x && p.dir == target.dir ? frame : 0;
@@ -686,7 +823,6 @@ private:
             const uint8_t pressed = uint8_t(b & ~p.held);
             const ControlEvents e = stepPair(p, field, b, timing, speedPercent);
             if (((pressed & KIND[0]) && !e.rotated) || ((pressed & KIND[1]) && !e.moved) || e.kicked || e.quickTurned) clean = false;
-            if (tooHigh(e, p)) return 0;
             for (int k = 0; k < 2; ++k) {
                 if (b & KIND[k]) ++on[k], off[k] = 0;
                 else ++off[k], on[k] = 0;
@@ -751,9 +887,8 @@ private:
         Node root{from, -1, 0, WAIT};
         rootRelease = (from.held & TAP_BUTTONS) || from.moveWait;
         if (rootRelease) {
-            bool high = false;
-            for (int k = 0; k < tapHold && !root.pair.locked; ++k) high = tooHigh(stepPair(root.pair, field, 0, timing, speedPercent), root.pair) || high, ++root.frames;
-            if (root.pair.locked || high) return;
+            for (int k = 0; k < tapHold && !root.pair.locked; ++k) stepPair(root.pair, field, 0, timing, speedPercent), ++root.frames;
+            if (root.pair.locked) return;
         }
         nodes.push_back(root);
         seen(pack(root.pair));
@@ -786,12 +921,10 @@ private:
                 if (tapHold > 1 && macro >= 4 && macro < WAIT) continue;
                 if (macro != WAIT && (TAPS[macro] & (BTN_CW | BTN_CCW)) && locked(nodes[size_t(parent)].pair)) continue;
                 Node n{nodes[size_t(parent)].pair, parent, nodes[size_t(parent)].frames, macro};
-                bool high = false;
                 if (macro != WAIT)
-                    for (int k = 0; k < tapHold && !n.pair.locked; ++k) high = tooHigh(stepPair(n.pair, field, TAPS[macro], timing, speedPercent), n.pair) || high, ++n.frames;
+                    for (int k = 0; k < tapHold && !n.pair.locked; ++k) stepPair(n.pair, field, TAPS[macro], timing, speedPercent), ++n.frames;
                 for (int k = 0; k < (macro == WAIT ? 1 : tapHold) && !n.pair.locked; ++k)
-                    high = tooHigh(stepPair(n.pair, field, 0, timing, speedPercent), n.pair) || high, ++n.frames;
-                if (high) continue;
+                    stepPair(n.pair, field, 0, timing, speedPercent), ++n.frames;
                 if (n.pair.locked) {
                     if (n.pair.x == target.x && n.pair.dir == target.dir && (!best || n.frames < best))
                         nodes.push_back(n), best = n.frames, bestNode = int(nodes.size()) - 1;

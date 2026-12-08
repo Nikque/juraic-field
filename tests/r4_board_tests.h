@@ -70,7 +70,7 @@ static void testR4OutlastAfterEarlierDrop() {
             if (events[him].spawned && spawned < 0) spawned = round.frame - 1;
             if (events[him].waveStarted) {
                 const auto& wave = round.player[him].wave;
-                reply = wave.sent + wave.offsetted;
+                reply = wave.made;
             }
         }
         check(confirmed > landing.frame && spawned > confirmed + round.timing.nextFrames,

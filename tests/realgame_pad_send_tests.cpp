@@ -8,6 +8,9 @@
 
 static int sends = 0;
 static bool failNext = false;
+static bool indexReady = true;
+static int indexQueries = 0;
+static ULONG userIndex = 0;
 static USHORT sentButtons = 0;
 static int handles[2];
 
@@ -21,7 +24,9 @@ void vigem_target_free(PVIGEM_TARGET) {}
 VIGEM_ERROR vigem_target_add(PVIGEM_CLIENT, PVIGEM_TARGET) { return VIGEM_ERROR_NONE; }
 VIGEM_ERROR vigem_target_remove(PVIGEM_CLIENT, PVIGEM_TARGET) { return VIGEM_ERROR_NONE; }
 VIGEM_ERROR vigem_target_x360_get_user_index(PVIGEM_CLIENT, PVIGEM_TARGET, PULONG index) {
-    *index = 0;
+    ++indexQueries;
+    if (!indexReady) return VIGEM_ERROR_XUSB_USERINDEX_OUT_OF_RANGE;
+    *index = userIndex;
     return VIGEM_ERROR_NONE;
 }
 VIGEM_ERROR vigem_target_x360_update(PVIGEM_CLIENT, PVIGEM_TARGET, XUSB_REPORT report) {
@@ -52,6 +57,23 @@ int main() {
     check(sends == 4 && sentButtons == XUSB_GAMEPAD_DPAD_LEFT, "after a report not sent, the buttons held before it are not sent");
     pad.press(juraic::BTN_LEFT);
     check(sends == 4, "buttons sent after the failure are sent again");
+    // The number XInput gives the pad, not known yet as it is plugged in: asked again a quarter of a second later at
+    // the soonest (while it is not known the pad would be read as one of this program's own pads).
+    {
+        indexReady = false;
+        play::VirtualPad late;
+        check(late.start(error) && late.xinputSlot() == -1, "an unavailable XInput index is not guessed");
+        const int first = indexQueries;
+        late.retryXInputSlot(0);
+        check(indexQueries == first, "a repeat query is deferred");
+        indexReady = true;
+        userIndex = 2;
+        late.retryXInputSlot(GetTickCount64() + 250);
+        check(indexQueries == first + 1 && late.xinputSlot() == 2, "a later query identifies the same virtual target");
+        late.stop();
+        late.retryXInputSlot(GetTickCount64() + 500);
+        check(indexQueries == first + 1 && late.xinputSlot() == -1, "a disconnected target is not queried or reused");
+    }
     // The same buttons by keys (play/realgame_input_win.h) to a window of this test: not in front, no key is sent, and
     // the buttons are told as not taken - none held -, so that the play sends them again; as messages to a window
     // that is gone, the same. (No key goes to any other window.)

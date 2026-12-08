@@ -3,6 +3,38 @@
 
 namespace juraic::ai {
 
+// The way over soonest `way` (fastestEnd: way.end > 0) puts the pair as `placed`: the frames from the frame its pair
+// appears in to the check after it - from the lock, the fall of a split and all of the landing; else to the end of its
+// landing, as Duel::place counts it.
+inline int fastestToCheck(const FastestWay& way, const PlaceResult& placed, const Timing& timing) {
+    return placed.split ? way.lock - 1 + timing.lockToCheck(placed.split, placed.lockY) : way.end - 1 + timing.checkFrames;
+}
+
+// Params::reach (Builder::reachFirst) for a seat that takes the ways over soonest: for each first placement of the pair
+// as it appears on `field`, the frames to the frame before the next pair (as Timing::straightFrames counts the straight
+// way) by the way over soonest that quietSetupFrames counts - 0 where the search finds none sooner (the straight way).
+inline void reachFirstFrames(const GameField& field, Pair pair, const Timing& timing, int speed, int states,
+                             std::array<int, PLACEMENTS>& frames) {
+    frames.fill(0);
+    const unsigned legal = legalPlacements(field);
+    for (int id = 0; id < PLACEMENTS; ++id) {
+        if (!(legal >> id & 1)) continue;
+        const Placement target = placement(id);
+        const FastestWay way = fastestEnd(field, spawnPair(timing), 0, target, timing, speed, states);
+        if (way.end <= 0) continue;
+        GameField g = field;
+        frames[size_t(id)] = fastestToCheck(way, juraic::place(g, target, pair), timing) + timing.nextFrames;
+    }
+}
+// ... for the choice of `o`, the pair in hand `pair`: when its own pairs are read the way over soonest
+// (Observation::FASTEST_OWN), with Rules::cancel. From the pair as it appears, also when it is in mid-air already, as
+// the search counts the straight way. False: the straight way.
+inline bool reachFirstFrames(const Observation& o, Pair pair, std::array<int, PLACEMENTS>& frames) {
+    if (o.fastestRead[o.me] != Observation::FASTEST_OWN || !o.rules.cancel) return false;
+    reachFirstFrames(o.self().field, pair, o.timing, o.rules.speedPercent, o.fastestReadStates[o.me], frames);
+    return true;
+}
+
 // Elapsed frames from the first input to the next pair for a quiet placement.
 // The wait before the current pair appears is common to all placements.
 inline int quietSetupFrames(const Observation& o, const PlanSet& mine, int id, InputPlanner& planner) {
@@ -29,10 +61,9 @@ inline int quietSetupFrames(const Observation& o, const PlanSet& mine, int id, I
     if (!air && o.fastestRead[o.me] == Observation::FASTEST_OWN) {
         GameField g = self.field;
         const PlaceResult r = juraic::place(g, target, mine.pair[0]);
-        const int split = o.timing.splitFrames(r.split, target.x, r.lockY);
         const FastestWay way = fastestEnd(self.field, spawnPair(o.timing), o.frame, target, o.timing, o.rules.speedPercent,
                                           o.fastestReadStates[o.me]);
-        if (way.end > 0) at = std::min(at, split ? o.frame + way.lock - 1 + split + o.timing.landFrames : o.frame + way.end - 1);
+        if (way.end > 0) at = std::min(at, o.frame + fastestToCheck(way, r, o.timing));
     }
     return int(at - o.frame) + o.timing.nextFrames;
 }

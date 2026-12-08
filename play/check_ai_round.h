@@ -8,6 +8,7 @@ namespace play {
 // buttons with a recorded arena round. The case supplies clocks and seeds.
 inline int checkAiRound(const std::filesystem::path& directory, const std::filesystem::path& report) {
     std::ofstream result(report);
+    juraic::ai::route::countFromEnvironment(); // (JURAIC_ROUTE_COUNT: the lookups of the tables, written at the end)
     Replay replay;
     if (!result || !loadReplay(directory / "inputs.jfreplay", replay) ||
         replay.rounds.size() != 1 || replay.players != 2) return 2;
@@ -49,7 +50,7 @@ inline int checkAiRound(const std::filesystem::path& directory, const std::files
         juraic::PlayerEvents events[2];
         session->game.step(buttons, events);
     }
-    result << "matched every button of both seats in " << log.frames.size() << " frames\n";
+    result << "matched every button of both seats in " << log.frames.size() << " frames\n" << juraic::ai::route::countLine();
     return result.good() ? 0 : 2;
 }
 } // namespace play

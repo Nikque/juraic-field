@@ -56,23 +56,23 @@ bool runRecordedRound(const Options& opt, const RoundRequest& request) {
         std::vector<ai::X3Agent::CutAnswerRecord> cutAnswers;
         std::vector<ai::X3Agent::CutDecisionRecord> cutDecisions;
         std::array<std::vector<ai::X3Agent::PartNote>, 2> audited;
-        auto a = ai::makeConfiguredAgent(opt.a, opt.paramsA), b = ai::makeConfiguredAgent(opt.b, opt.paramsB);
+        auto a = ai::makeConfiguredAgent(opt.a, opt.paramsA, &opt.givenA), b = ai::makeConfiguredAgent(opt.b, opt.paramsB, &opt.givenB);
         if (!a || !b) return false;
 #ifdef JURAIC_DECISION_METRICS
         if (auto* x3 = dynamic_cast<ai::X3Agent*>(a.get())) x3->recordDecisionMetrics = true;
 #endif
-        const auto config = ai::configuredParams(opt.a, opt.paramsA);
-        if (ai::configuredParams(opt.a, opt.paramsA).lv38FireOrLose > 0) {
+        const auto config = ai::configuredParams(opt.a, opt.paramsA, &opt.givenA);
+        if (ai::configuredParams(opt.a, opt.paramsA, &opt.givenA).lv38FireOrLose > 0) {
             auto* candidate = dynamic_cast<ai::X3Agent*>(a.get());
             if (!candidate || opt.paramsA.thinkBudget > 0) return false;
             candidate->fireOrLoseLog = &fireDecisions;
         }
-        if (ai::configuredParams(opt.a, opt.paramsA).lv38TakeSmall > 0) {
+        if (ai::configuredParams(opt.a, opt.paramsA, &opt.givenA).lv38TakeSmall > 0) {
             auto* candidate = dynamic_cast<ai::X3Agent*>(a.get());
             if (!candidate || opt.paramsA.thinkBudget > 0) return false;
             candidate->takeSmallLog = &takeSmallDecisions;
         }
-        if (ai::configuredParams(opt.a, opt.paramsA).lv38Midgame) {
+        if (ai::configuredParams(opt.a, opt.paramsA, &opt.givenA).lv38Midgame) {
             auto* candidate = dynamic_cast<ai::X3Agent*>(a.get());
             if (!candidate || opt.paramsA.thinkBudget > 0) return false;
             candidate->partLog = &partDecisions;

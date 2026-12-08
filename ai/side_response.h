@@ -43,7 +43,7 @@ Window quietWindow(const Observation& o, const Duel& afterChain, const PlanSet& 
         }
     }
     if (!reached) return {};
-    const int64_t firstWave = enemy.spawnFrame + 2 * o.timing.nextFrames + 3 * (o.timing.landFrames - 1);
+    const int64_t firstWave = enemy.spawnFrame + 2 * o.timing.nextFrames + 3 * (o.timing.lockToCheck(0, 0, o.timing.dropRested()) - 1);
     return {firstWave, firstWave + o.timing.waveFrames(0)};
 }
 
@@ -53,7 +53,7 @@ int prefer(const Observation& o, const Duel& afterChain, const PlanSet& mine, co
     if (!p.readMidgame || !p.checkKnownExchange || p.handWait || o.players != 2 ||
         mine.knownCount < 2 ||
         ordinary < 0 || !(legal >> ordinary & 1u) || o.busyLeft[o.me] ||
-        !chainShown(o.opponent()) || !o.self().incoming.pending || o.self().incoming.confirmed ||
+        !chainShown(o.opponent()) || !o.self().incoming.running() || o.self().incoming.settled() ||
         o.opponent().incoming.total() || o.self().scoring.allClear || o.opponent().scoring.allClear ||
         arriving <= W || stop()) return ordinary;
     if (o.self().phase != Phase::Next || o.self().wait != 1 || mine.midAir) return ordinary;

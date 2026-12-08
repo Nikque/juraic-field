@@ -65,15 +65,30 @@ static void notePair(const Player& p, const PlayerEvents& e) {
         std::printf("SP %d own %06llu%s%s\n", p.nextPair - 1, (unsigned long long)fieldHash(p.field), std::getenv("TOPROWS") ? " top " : "", std::getenv("TOPROWS") ? topRows(p.field).c_str() : "");
 }
 // P2PARAMS=name=value,...: settings of 2P's AI (P1PARAMS: of 1P's)
-static ai::Params forTwo(ai::Params p, const char* name = "P2PARAMS") {
+static ai::Params forTwo(ai::Params p, const char* name = "P2PARAMS", ai::ParamGiven* given = nullptr) {
     if (const char* s = std::getenv(name)) {
         std::string t(s);
         std::replace(t.begin(), t.end(), ',', '\n');
         std::istringstream in(t);
         std::string error;
-        if (!ai::loadParams(in, p, error)) std::fprintf(stderr, "%s: %s\n", name, error.c_str()), std::exit(2);
+        if (!ai::loadParams(in, p, error, given)) std::fprintf(stderr, "%s: %s\n", name, error.c_str()), std::exit(2);
     }
     return p;
+}
+// The AI of 1P (P1AI, x3 when unset): the defaults of its name, the search of `narrow`, and P1PARAMS over both.
+static std::unique_ptr<ai::Agent> firstAgent(const ai::Params& narrow) {
+    const std::string name = std::getenv("P1AI") ? std::getenv("P1AI") : "x3";
+    ai::Params p = ai::namedDefaults(name);
+    p.beamWidth = narrow.beamWidth, p.beamDepth = narrow.beamDepth, p.beamQueues = narrow.beamQueues;
+    ai::ParamGiven given;
+    p = forTwo(p, "P1PARAMS", &given);
+    return ai::makeConfiguredAgent(name, p, &given);
+}
+// The AI of 2P, x3 with the search of `narrow` and P2PARAMS over it.
+static std::unique_ptr<ai::Agent> secondAgent(const ai::Params& narrow) {
+    ai::ParamGiven given;
+    const ai::Params p = forTwo(narrow, "P2PARAMS", &given);
+    return ai::makeConfiguredAgent("x3", p, &given);
 }
 // TIMED=name=value,...: the pictures and the pad in time (TimedRun of tests/realgame_tests.cpp; "on" alone with its
 // defaults): phase drift shown shownSpread comes comesSpread read readSpread drive driveSpread input inputSpread dropOneIn
@@ -145,7 +160,7 @@ static void driveMatch(uint64_t seed, DriveCounts& n, DriveScenario how, int* re
     Rng noise(seed, how.noiseStream), shake(seed, 9), skipper(seed, 11), glitcher(seed, 13), twicer(seed, 15);
     ai::Params narrow;
     narrow.beamWidth = 30, narrow.beamDepth = 8, narrow.beamQueues = 3;
-    const std::unique_ptr<ai::Agent> other = ai::makeAgent(std::getenv("P1AI") ? std::getenv("P1AI") : "x3", forTwo(narrow, "P1PARAMS"));
+    const std::unique_ptr<ai::Agent> other = firstAgent(narrow);
     other->startRound(0, seed);
     Follower follow;
     Driver d;
@@ -197,7 +212,6 @@ static void driveMatch(uint64_t seed, DriveCounts& n, DriveScenario how, int* re
     bool quickMissed = false; // the last pair of 2P locked was turned quickly and locked elsewhere than the AI chose
     int sinceQuick = -1;      // frames since the pair of 2P in play last turned quickly (-1: it has not)
     bool earlyPair = false;   // ... and it took a turn sooner after it than the driver's engine takes one
-    int spawnIndex = -1;   // ... its number
     int64_t garbageAt = -1, clearAt = -1, lockedAt = -1; // the frames of the clock garbage last fell on 2P, its last clear picture, its last lock
     bool beginning = false; // the pair in play has taken no button sent for it yet ...
     long unbegun = 0;       // ... in so many frames
@@ -437,7 +451,7 @@ static void driveMatch(uint64_t seed, DriveCounts& n, DriveScenario how, int* re
         // (from the frame a pair appears in, until the frames take buttons the driver sent once it had begun that pair)
         if (e[1].spawned) ++spawns, n.early += ps.appear(clock, r.player[1].nextPair), n.appeared.push_back(clock), n.wordsSpawns += words;
         ps.take(from);
-        if (e[1].spawned) beginning = true, unbegun = 0, spawnIndex = r.player[1].nextPair - 1;
+        if (e[1].spawned) beginning = true, unbegun = 0;
         if (beginning && ps.firstBegunAt >= 0 && from >= ps.firstBegunAt) beginning = false;
         if (beginning && !e[1].spawned && r.player[1].phase == Phase::Control) n.mostUnbegun = std::max(n.mostUnbegun, ++unbegun), ++n.unbegunFrames;
         if (e[1].garbageFell) garbageAt = clock;
@@ -503,10 +517,6 @@ static void driveMatch(uint64_t seed, DriveCounts& n, DriveScenario how, int* re
         if (how.glitchAfterTurn && e[1].control.moved && f - turnedAt <= 2 && !ps.leftOver && !e[1].spawned && r.player[1].phase == Phase::Control && recent.size() == 3 &&
             glitcher.below(2) == 0)
             glitchAt = recent.front(), glitchNext = true;
-        if (e[1].locked && highPair) {
-            const auto* placing = dynamic_cast<const ai::PlacementAgent*>(d.agent.get());
-            n.highUnallowed += !placing || std::find(placing->climbing.begin(), placing->climbing.end(), spawnIndex) == placing->climbing.end();
-        }
         if (!ps.leftOver && !e[1].spawned && e[1].control.quickTurned) quickPair = true;
         if (e[1].spawned) sinceQuick = -1;
         else if (sinceQuick >= 0 && ++sinceQuick <= realGameTiming().quickTurnLock && e[1].control.rotated) ++n.quickEarly, earlyPair = true;
@@ -536,7 +546,7 @@ static void driveMatch(uint64_t seed, DriveCounts& n, DriveScenario how, int* re
     for (int s = 0; s < 2; ++s) G_score[s] = r.player[s].scoring.score;
     n.quickLost += quickMissed && r.state != RoundState::Playing && r.state != RoundState::Won1;
     if (const auto* placing = dynamic_cast<const ai::PlacementAgent*>(d.agent.get())) {
-        n.rerouted += placing->rerouted, n.steered += placing->steered, n.steeredLow += placing->steeredLow, n.climbs += placing->climbs;
+        n.rerouted += placing->rerouted, n.steered += placing->steered;
         const ai::InputPlanner& w = placing->ways();
         n.ways[0] += w.sureWays, n.ways[1] += w.steadyWays, n.ways[2] += w.probingWays, n.ways[3] += w.seenWays, n.ways[4] += w.blindWays;
     }
@@ -728,7 +738,7 @@ int main(int argc, char** argv) {
         r.start(rules, seed, 2, timing);
         // (HOLDSTART=N: the first pair of 2P appears N frames after that of 1P, and all of 2P's round with it)
         if (const char* h = std::getenv("HOLDSTART")) r.player[1].wait += std::atoi(h);
-        auto a = ai::makeAgent(std::getenv("P1AI") ? std::getenv("P1AI") : "x3", forTwo(narrow, "P1PARAMS"));
+        auto a = firstAgent(narrow);
         ai::Params seeing = forTwo(narrow);
         if (const char* e = std::getenv("SEELATE")) seeing.seeLate = std::atoi(e);
         std::unique_ptr<ai::Agent> b = std::make_unique<Oracle>(seeing);
@@ -848,7 +858,7 @@ int main(int argc, char** argv) {
                             (long long)placing->againBegun, (long long)placing->againSwitched, (long long)placing->againNoPath);
     } else {
         std::unique_ptr<ai::Agent> a;
-        if (const char* e = std::getenv("ORACLE")) { auto o = std::make_unique<Oracle>(forTwo(narrow)); o->bits = std::atoi(e); a = std::move(o); } else a = ai::makeAgent("x3", forTwo(narrow));
+        if (const char* e = std::getenv("ORACLE")) { auto o = std::make_unique<Oracle>(forTwo(narrow)); o->bits = std::atoi(e); a = std::move(o); } else a = secondAgent(narrow);
         if (mode >= 2) Driver::prepare(a.get());
         // THINK=n: the choices of 2P take n frames as on a machine that thinks in real time - the second choice comes n
         // frames after its pair appeared (PlacementAgent::againLate), and the first one, begun `ahead` frames before the pair

@@ -47,8 +47,8 @@ int surviveBonus(const Observation& o, unsigned legal, uint64_t seed, const Para
     ReplayCheckpoint nextOwn;
     const auto standing = playOut(o, own, &poke, enemy, nullptr, p, seed, true, nullptr, &bounded, nullptr, &nextOwn);
     if (!nextOwn.duel.rules || !followed(standing.player[me], o.self().moves, &poke)) return -1;
-    const int64_t settle = standing.player[me].spawnFrame - o.timing.nextFrames;
-    const int64_t minimumFire = o.timing.landFrames + o.timing.waveFrames(0);
+    const int64_t settle = chainConfirmFrame(standing.player[me], o.timing);
+    const int64_t minimumFire = o.timing.lockToCheck(0, 0, o.timing.dropRested()) + o.timing.waveFrames(0);
     const int64_t initialSpawn = o.frame + o.self().wait - 1;
 
     Observation fromRival = o;
@@ -179,7 +179,7 @@ int prefer(const Observation& o, unsigned legal, int rate, uint64_t seed, const 
             const bool complete = ours(d, line) && theirs(d, reply) && !a.scoring.allClear && !b.scoring.allClear;
             int reserve = 0;
             if (complete) buildValue(a.field, o.rules, o.timing, p, &reserve);
-            return Result{complete, a.fallen, a.incoming.total(), b.fallen, b.incoming.confirmed,
+            return Result{complete, a.fallen, a.incoming.total(), b.fallen, b.incoming.settled(),
                           int64_t(a.scoring.score) - o.self().scoring.score + reserve};
         };
         // The attack and the reply start from the same observation for every hold.

@@ -206,6 +206,11 @@ public:
     // A pair begun before it appears (early) is chosen before the third pair shows in the own window: the second choice
     // is asked for in the air too, when the screen shows that pair after the pair has appeared (PlacementAgent::
     // askInAir; in rounds drawn of X3 against X3 the choices that knew two pairs only went from 25% to 0.6%).
+    // The frame counts the own seat is played with, by the engine of this driver and in the AI's reading (observeWith):
+    // with the cancels (Rules::cancel: the ways over soonest) the rules read off records of the real game, as the play by
+    // the memory has them; the other seat is followed with the tracker's, as its player presses its buttons.
+    juraic::Timing ownTiming(const Tracker& t) const { return rules.cancel ? juraic::recordedRules(t.timing) : t.timing; }
+
     void setPictureRules(const juraic::ai::Agent* selected) {
         const auto* placing = dynamic_cast<const juraic::ai::PlacementAgent*>(selected);
         rules.cancel = placing && placing->fastestWays && !placing->ordinaryFastest;
@@ -1082,7 +1087,7 @@ private:
         own = startOwn;
         own.wait = 1;
         next = first;
-        remembered(own, next, t.timing);
+        remembered(own, next, ownTiming(t));
         startOwn = own, startNext = next, shiftBegun = seen.movedAt, putAim = -1;
         earlyAt = next - 1; // (the picture of that frame shows it as it appears: correct)
         past.clear();
@@ -1095,7 +1100,7 @@ private:
         while (active && next < t.frame + lag) {
             const uint8_t took = givenAt(next - lag);
             juraic::Incoming nobody;
-            juraic::advancePlayer(own, nobody, took, tsumo, rules, t.timing, t.roundFrame(next));
+            juraic::advancePlayer(own, nobody, took, tsumo, rules, ownTiming(t), t.roundFrame(next));
             past.push_back({next, own, took});
             ++next;
             if (own.phase != juraic::Phase::Next && own.phase != juraic::Phase::Control) lockEngine(t.frame);
@@ -1159,8 +1164,8 @@ private:
         // (as wait: the field dead only as the pair would appear)
         for (int k = 0; k < 600 && own.phase != juraic::Phase::Next && own.phase != juraic::Phase::Control && own.phase != juraic::Phase::Dead; ++k) {
             juraic::Incoming nobody;
-            juraic::PlayerEvents e = juraic::advancePlayer(own, nobody, 0, tsumo, rules, t.timing, t.roundFrame(next));
-            juraic::settlePlayer(own, rules, t.timing, noGarbage, e);
+            juraic::PlayerEvents e = juraic::advancePlayer(own, nobody, 0, tsumo, rules, ownTiming(t), t.roundFrame(next));
+            juraic::settlePlayer(own, rules, ownTiming(t), noGarbage, e);
         }
         if (own.phase != juraic::Phase::Next) return;
         // (garbage the screen showed come to rest after the pair before: the field as the last clear picture showed it,
@@ -1274,8 +1279,8 @@ private:
         // (the engine on to the frame its next pair would appear in, a chain it still ran run to its end: as beginBlind)
         for (int k = 0; k < 600 && own.phase != juraic::Phase::Next && own.phase != juraic::Phase::Control && own.phase != juraic::Phase::Dead; ++k) {
             juraic::Incoming nobody;
-            juraic::PlayerEvents e = juraic::advancePlayer(own, nobody, 0, tsumo, rules, t.timing, t.roundFrame(next));
-            juraic::settlePlayer(own, rules, t.timing, noGarbage, e);
+            juraic::PlayerEvents e = juraic::advancePlayer(own, nobody, 0, tsumo, rules, ownTiming(t), t.roundFrame(next));
+            juraic::settlePlayer(own, rules, ownTiming(t), noGarbage, e);
         }
         if (own.phase != juraic::Phase::Next) return;
         // (the twelve rows as the screen shows them: the engine's with the garbage that fell, its 13th row as far as the
@@ -1462,7 +1467,7 @@ private:
         //  taken again from the screen, as it was held now, had its first move played twice, a column too far)
         const uint8_t took = send ? held : givenAt(next - lag);
         juraic::Incoming nobody;
-        juraic::advancePlayer(own, nobody, took, tsumo, rules, f.tracker.timing, f.tracker.roundFrame(next));
+        juraic::advancePlayer(own, nobody, took, tsumo, rules, ownTiming(f.tracker), f.tracker.roundFrame(next));
         past.push_back({next, own, took});
         if (past.size() > 240) past.pop_front();
         ++next;
@@ -1499,8 +1504,8 @@ private:
             //  game's pair was left alone, in rounds drawn with the screen of 2P lit as pairs appear)
             while (next < at && !(own.phase == juraic::Phase::Next && own.wait <= 2) && own.phase != juraic::Phase::Dead) {
                 juraic::Incoming nobody;
-                juraic::PlayerEvents e = juraic::advancePlayer(own, nobody, 0, tsumo, rules, t.timing, t.roundFrame(next));
-                juraic::settlePlayer(own, rules, t.timing, noGarbage, e); // (the garbage it does not know of: none)
+                juraic::PlayerEvents e = juraic::advancePlayer(own, nobody, 0, tsumo, rules, ownTiming(t), t.roundFrame(next));
+                juraic::settlePlayer(own, rules, ownTiming(t), noGarbage, e); // (the garbage it does not know of: none)
                 ++next;
             }
             if (own.phase == juraic::Phase::Control) {
@@ -1825,7 +1830,7 @@ private:
             uint8_t b = padAt(g - by);
             if (swap) b = swapTurns(b);
             juraic::Incoming nobody;
-            const juraic::PlayerEvents e = juraic::advancePlayer(p, nobody, b, fitted.tsumo, rules, t.timing, t.roundFrame(g));
+            const juraic::PlayerEvents e = juraic::advancePlayer(p, nobody, b, fitted.tsumo, rules, ownTiming(t), t.roundFrame(g));
             if (e.locked) out.placed = fitted.placed >= 0 && juraic::placementId(p.pair.placement()) == fitted.placed;
             if (g <= last) states.push_back(p);
             if (p.phase != juraic::Phase::Next && p.phase != juraic::Phase::Control) break;
@@ -2073,7 +2078,7 @@ private:
             again.clear();
             for (const Past& q : past) {
                 juraic::Incoming nobody;
-                juraic::advancePlayer(p, nobody, q.buttons, tsumo, rules, t.timing, t.roundFrame(q.frame));
+                juraic::advancePlayer(p, nobody, q.buttons, tsumo, rules, ownTiming(t), t.roundFrame(q.frame));
                 again.push_back({q.frame, p, q.buttons});
             }
             bool shown = false;
@@ -2160,7 +2165,7 @@ private:
         std::vector<juraic::Player> projectedStates;projectedStates.reserve(past.size()-i-1);
         // Reuse only the buttons actually sent (including the output gate).
         for(size_t k=i+1;k<past.size();++k){juraic::Incoming nobody;
-            juraic::advancePlayer(projected,nobody,past[k].buttons,tsumo,rules,f.tracker.timing,f.tracker.roundFrame(past[k].frame));
+            juraic::advancePlayer(projected,nobody,past[k].buttons,tsumo,rules,ownTiming(f.tracker),f.tracker.roundFrame(past[k].frame));
             projectedStates.push_back(projected);
         }
         int64_t explainedAt=-1;
@@ -2312,7 +2317,7 @@ private:
         own = past[i].state;
         for (size_t k = i + 1; k < past.size(); ++k) {
             juraic::Incoming nobody;
-            juraic::advancePlayer(own, nobody, past[k].buttons, tsumo, rules, t.timing, t.roundFrame(past[k].frame));
+            juraic::advancePlayer(own, nobody, past[k].buttons, tsumo, rules, ownTiming(t), t.roundFrame(past[k].frame));
             past[k].state = own;
         }
         if (own.phase != juraic::Phase::Control) {

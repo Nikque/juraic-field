@@ -123,14 +123,23 @@ inline bool toPairOf(Duel& d, int who, int64_t limit) {
 // What is above the field of the player other than `who` (waiting, and fallen since `d` began) when his landing or
 // chain that runs in `d` is over, with `who` placing nothing and no wave of `who` played: of the garbage that waited
 // there, what falls on him stays in the count and what his chain offsets leaves it.
-inline int aboveAfterHis(const Duel& d, int who, int64_t limit) {
+// The Duel `d` played on until that landing or chain is over (aboveAfterHis): `over` false when it is not over before
+// `limit`.
+inline Duel afterHis(const Duel& d, int who, int64_t limit, bool* over = nullptr) {
     Duel alone = d;
     alone.exchangeTrace = nullptr, alone.firstDrops = nullptr;
     const DuelPlayer& he = alone.player[1 - who];
+    bool done = true;
     if (he.phase == DuelPhase::Check || he.phase == DuelPhase::Settle) {
         if (alone.player[who].phase != DuelPhase::Dead) alone.player[who].phase = DuelPhase::Control; // (run() passes a player in Control by)
-        toPairOf(alone, 1 - who, limit);
+        done = toPairOf(alone, 1 - who, limit);
     }
+    if (over) *over = done;
+    return alone;
+}
+inline int aboveAfterHis(const Duel& d, int who, int64_t limit) {
+    const Duel alone = afterHis(d, who, limit);
+    const DuelPlayer& he = alone.player[1 - who];
     return he.fallen + he.incoming.total();
 }
 // What waits above the field of the player other than `who` in the observation; with Params::x3SentAfterHis, what
@@ -387,7 +396,7 @@ private:
             plan.fallen = mine.fallen + mine.incoming.total();
             plan.lockFrame = mine.lockFrame;
             plan.endFrame = c.frame;
-            plan.confirmFrame = mine.settleFrame > 0 ? mine.settleFrame : 0;
+            plan.confirmFrame = settledConfirmFrame(mine) > 0 ? settledConfirmFrame(mine) : 0;
             int finalLoss = -1;
             if (retainOffset && fired && !plan.allClear) {
                 // A short answer often finishes while most of the rival chain is still to come.

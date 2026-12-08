@@ -49,7 +49,6 @@
 #include "lv38_lifeline.h"
 #include "lv38_threat.h"
 #include "lv38_foundation.h"
-#include "lv38_ready_cover.h"
 #include "lv38_two_wave.h"
 #include "lv38_tail_build.h"
 #include "lv38_tail_answer.h"
@@ -222,7 +221,7 @@ protected:
         if (p.lv38ShortClear) shortInput = ways();
         // Capture the driver's input state before the search starts on its own thread.
         tailInput = {tapHold, {tapsHeldFor[0], tapsHeldFor[1]}, spareFrame, waitQuickLock, downWhenPlaced,
-                     keepLow || unsure13 || unsure14};
+                     unsure13 || unsure14};
     }
 
     int choose(const Observation& o, Pair pair, unsigned legal) override {
@@ -348,8 +347,24 @@ protected:
         if (depth > 0 && depth < q.beamDepth) q.beamDepth = depth;
         // Keep the third column low, unless it is already higher (then no placement would be left).
         q.beamThirdMax = thirdLimit(o.self().field);
-        return search(builder, o.self().field, mine.pair, mine.knownCount, o, q, roundSeed * 1000 + uint64_t(o.self().moves),
-                      percent, p.thinkFit >= 1, cutBuild);
+        reachParams(o, q);
+        std::array<int, PLACEMENTS> first; // (Params::reach: the pair in hand as the choice counts it, reachFirstFrames)
+        builder.reachFirst = p.reach && reachFirstFrames(o, mine.pair[0], first) ? first.data() : nullptr;
+        BuildResult r = search(builder, o.self().field, mine.pair, mine.knownCount, o, q, roundSeed * 1000 + uint64_t(o.self().moves),
+                               percent, p.thinkFit >= 1, cutBuild);
+        builder.reachFirst = nullptr;
+        return r;
+    }
+    // The search begun while the pair before falls (X3Pace::airborne) for the choice of a seat that takes the ways over
+    // soonest: reachFirstFrames on the field as that pair leaves it.
+    bool earlyFirst(const GameField& field, Pair pair, const Rules& rules, const Timing& timing, int states,
+                    std::array<int, PLACEMENTS>& frames) const override {
+        reachFirstFrames(field, pair, timing, rules.speedPercent, states, frames);
+        return true;
+    }
+    // Params::reach: what a search of the own field takes from the observation - the all clear bonus that waits.
+    void reachParams(const Observation& o, Params& q) {
+        if (p.reach && p.reachClear > 0) q.reachClearHeld = o.self().scoring.allClear;
     }
     // The beam search of the own field `field` as the pair in hand leaves it: the pairs after it on the screen (at least
     // one), then the queues; `depth` placements deep, to end at three quarters of the time of the choice. (What can be
@@ -473,7 +488,8 @@ protected:
             if (pick < 0 || sum > bestSum || (sum == bestSum && (reached > bestReached || (reached == bestReached && tie > bestTie))))
                 pick = id, bestSum = sum, bestReached = reached, bestTie = tie;
         }
-        if (soon && p.x3Soon > 0 && pick >= 0 && b.pointsBy[pick][0] < p.beamEndPoints) {
+        const bool timedSums = soon && p.x3Soon > 0 && pick >= 0 && b.pointsBy[pick][0] < p.beamEndPoints;
+        if (timedSums) {
             // x3Soon. The placement the sums choose fires no chain that ends a line of the search (the main chain) with
             // the pair in hand: among the placements that fire none either, the one with the largest sum as soonSum
             // counts it (the same chance and the same numbers for equal ones as above).
@@ -486,6 +502,14 @@ protected:
                     timed = id, bestTimed = sum;
             }
             if (timed >= 0) pick = timed;
+        }
+        if (p.reach && p.reachSoon && !timedSums && pick >= 0) {
+            // reachSoon: of the placements the sums choose (as above, with what was added to them), and that reached the
+            // same fields when the clock stopped the search, the one fired soonest. (x3Soon's choice stands.)
+            unsigned among = 0;
+            for (int id = 0; id < PLACEMENTS; ++id)
+                if ((legal >> id & 1) && reach[id] == reach[pick]) among |= 1u << id;
+            pick = b.soonest(pick, among, added);
         }
         return pick;
     }
@@ -866,7 +890,7 @@ protected:
     // secondOffsets: a chain standing on his field, `frames` from its first wave to its end, locked when the last pair of
     // `s` does: the frames from the one in which the own pair after `s` appears to the end of his chain (as Plan::endFrame).
     static int64_t standingSpare(const Plan& s, int frames, const Timing& timing) {
-        return frames + timing.landFrames + timing.nextFrames + 1 - (s.endFrame - s.lockFrame);
+        return frames + timing.lockToCheck(0, 0, timing.dropRested()) + timing.nextFrames + 1 - (s.endFrame - s.lockFrame);
     }
 
     // x3Crush: plan `s` keeps a main chain of `keyed` points (x3CrushKeep percent of it), for either player.
@@ -1155,7 +1179,7 @@ protected:
                     const DuelPlayer& ready = d.player[o.me];
                     const DuelPlayer& rival = d.player[1 - o.me];
                     if (ready.phase == DuelPhase::Control && !ready.fallen && ready.moves == o.self().moves + setup.count &&
-                        rival.phase == DuelPhase::Control && ready.spawnFrame < rival.spawnFrame - o.timing.nextFrames &&
+                        rival.phase == DuelPhase::Control && ready.spawnFrame < chainConfirmFrame(rival, o.timing) &&
                         next(next, ready.field, setup, setups - 1)) return true;
                 }
             }
@@ -1197,7 +1221,7 @@ protected:
             if (exchangeOutOfTime(75)) return -1;
             const Duel quiet = playOut(o, mine, attack, theirs, nullptr, p, seed, true);
             if (!pressureLands(o, *attack, quiet)) continue;
-            const int64_t confirm = quiet.player[o.me].spawnFrame - o.timing.nextFrames;
+            const int64_t confirm = chainConfirmFrame(quiet.player[o.me], o.timing);
             if (confirm < o.frame) continue;
             bool holds = true;
             bool drewMain = false;
@@ -1321,7 +1345,7 @@ protected:
             plan.points = quiet.player[o.me].scoring.score - o.self().scoring.score;
             plan.sent = quiet.player[1 - o.me].incoming.total();
             plan.endFrame = quiet.player[o.me].spawnFrame + 1;
-            plan.confirmFrame = quiet.player[o.me].settleFrame > 0 ? quiet.player[o.me].settleFrame : 0;
+            plan.confirmFrame = settledConfirmFrame(quiet.player[o.me]) > 0 ? settledConfirmFrame(quiet.player[o.me]) : 0;
             if (plan.points >= ordinary + 2 * W * rate) exact.push_back(plan);
         }
         return exact;
@@ -1603,7 +1627,7 @@ protected:
                 if (!gaze.tryThirdPair(o, p, seed, mine, theirs, deadline, continuation)) {
                     thirdTimer.cut();
                     pairs = 2;
-                    ++shortPlans;
+                    ++shortPlans, ++shortPlansCut, againShortPlans += secondChoice;
                     if (noting) notes.back().pairs = pairs;
                 }
             }
@@ -1977,21 +2001,13 @@ protected:
         const auto& settledRival = afterChain.player[1 - me];
         const auto rivalPhase = o.opponent().phase;
         // The settle simulation also runs while a quiet pair is landing.
-        // A quiet landing still permits the tail and ready-main checks.
+        // A quiet landing still permits the tail check.
         const bool quietRivalLanding = chainRuns && !arriving &&
             (rivalPhase == Phase::Land || rivalPhase == Phase::Split) &&
             !o.opponent().chain.chains && afterChain.state == RoundState::Playing &&
             settledRival.phase == DuelPhase::Control && !settledRival.chain.chains && !settledRival.fallen;
-        unsigned readyChoices = 0;
-        id = buildMove(o, legal, rate, seed, arriving, chainRuns, &readyChoices, quietRivalLanding);
-        int covered = id;
-        if (kind == Build && readyChoices && lv38PartEnabled(p.lv38ReadyCover, Lv38Part::ReadyCover)) {
-            traceLv38Part(Lv38Part::ReadyCover);
-            covered = lv38_ready_cover::prefer(o, mine, theirs, id, readyChoices, p, seed,
-                                               [&] { return exchangeOutOfTime(96); });
-            recordLv38Part(o, "ready_cover", id, covered, arriving, kind);
-        }
-        if (covered != id || !(kind == Build || kind == AnswerBuild)) return covered;
+        id = buildMove(o, legal, rate, seed, arriving, chainRuns, quietRivalLanding);
+        if (!(kind == Build || kind == AnswerBuild)) return id;
         return (arriving || retained) ? checkTwoWave(id, arriving) : id;
     }
 
@@ -2033,11 +2049,11 @@ protected:
         const Duel regular = playOut(o, mine, delayed, theirs, nullptr, p, seed, true);
         const auto& quick = alternative.player[o.me];
         const auto& late = regular.player[o.me];
-        const int sent = alternative.player[1 - o.me].incoming.confirmed;
+        const int sent = alternative.player[1 - o.me].incoming.settled();
         if (quick.fallen || quick.chain.chains != earlier->chains || quick.moves != o.self().moves + 1 ||
             late.fallen || late.chain.chains != delayed->chains || late.moves != o.self().moves + delayed->count ||
             quick.spawnFrame >= late.spawnFrame || o.rules.rateAt(quick.spawnFrame) != rate ||
-            sent < delayed->sent || sent < regular.player[1 - o.me].incoming.confirmed ||
+            sent < delayed->sent || sent < regular.player[1 - o.me].incoming.settled() ||
             stop() || !outlasts(o, earlier->id[0], rate, seed, rival, earlier)) return baseline;
         return knownWinFire(o, mine, theirs, *earlier, p, seed, alternative, stop) ? earlier->id[0] : baseline;
     }
@@ -2103,7 +2119,7 @@ protected:
     int clearNow(unsigned legal) {
         const Plan* clear = nullptr;
         for (const Plan& s : mine.plans) {
-            if (!s.allClear || s.fireDepth != 1 || s.chains > p.x3ClearNow || !(legal >> s.id[0] & 1)) continue;
+            if (!s.allClear || !p.clearNowTakes(s.chains, s.fireDepth) || !(legal >> s.id[0] & 1)) continue;
             if (!clear || s.points > clear->points) clear = &s;
         }
         if (clear) return kind = Clear, clear->id[0];
@@ -2215,17 +2231,17 @@ protected:
         const auto& after = afterChain.player[me];
         const auto& rival = afterChain.player[him];
         if (!p.readMidgame || p.x3Enough <= 100 || p.handWait || b.cut || b.told != p.queues() ||
-            !chainShown(o.opponent()) || o.self().incoming.confirmed || o.opponent().incoming.total() ||
+            !chainShown(o.opponent()) || o.self().incoming.settled() || o.opponent().incoming.total() ||
             o.self().scoring.allClear || o.opponent().scoring.allClear ||
             (o.self().phase != Phase::Control && (o.self().phase != Phase::Next || o.busyLeft[me])) ||
-            afterChain.state != RoundState::Playing || after.fallen || after.incoming.confirmed != arriving ||
-            after.incoming.pending || rival.phase != DuelPhase::Control || rival.fallen || rival.scoring.allClear ||
+            afterChain.state != RoundState::Playing || after.fallen || after.incoming.settled() != arriving ||
+            after.incoming.running() || rival.phase != DuelPhase::Control || rival.fallen || rival.scoring.allClear ||
             exchangeOutOfTime(75)) return ordinary;
 
         int heights[W];
         o.self().field.heights(heights);
         if (heights[DEATH_X] + std::min(arriving, o.rules.maxGarbagePerDrop) / W <= DEATH_Y) return ordinary;
-        const int64_t confirm = rival.spawnFrame - o.timing.nextFrames;
+        const int64_t confirm = chainConfirmFrame(rival, o.timing);
         if (confirm <= o.frame) return ordinary;
         const int64_t need = int64_t(arriving) * rate - o.self().scoring.pool;
         if (need <= 0) return ordinary;
@@ -2256,7 +2272,7 @@ protected:
             const auto readyAt = own.spawnFrame - (fromReady ? o.timing.nextFrames : 0);
             if (d.state != RoundState::Playing || own.moves != o.self().moves + 1 || own.phase != DuelPhase::Control ||
                 own.chain.chains || own.scoring.allClear || own.fallen || own.spawnFrame < 0 ||
-                own.incoming.confirmed != arriving || own.incoming.pending ||
+                own.incoming.settled() != arriving || own.incoming.running() ||
                 foe.chain.chains != rival.chain.chains || foe.spawnFrame != rival.spawnFrame) continue;
             const auto readyBefore = [&](int64_t at) {
                 return at < confirm && p.movesIn(confirm - at, own.field.f.count(), handWait) >= b.depth - 1;
@@ -2493,8 +2509,7 @@ protected:
         const int cells = o.self().field.f.count();
         const Plan* clear = nullptr;
         for (const Plan& s : mine.plans) {
-            if (!s.allClear || s.chains > p.x3AllClear || !(legal >> s.id[0] & 1)) continue;
-            if (s.chains >= 3 && cells + 2 * s.fireDepth > p.x3ClearThree) continue; // too late for so small a chain
+            if (!s.allClear || !p.clearInReachTakes(s.chains, cells, s.fireDepth) || !(legal >> s.id[0] & 1)) continue;
             if (!clear || s.fireDepth < clear->fireDepth || (s.fireDepth == clear->fireDepth && s.points > clear->points)) clear = &s;
         }
         if (clear) return kind = Clear, clear->id[0];
@@ -2534,7 +2549,7 @@ protected:
             detect(o.opponent().field, o.rules, o.timing, p.trialMaxAdd, trials);
             for (int i = 0; i < trials.count; ++i)
                 if (trials.item[i].chains >= o.rules.chainRequirement && trials.item[i].points > hisDirect)
-                    hisDirect = trials.item[i].points, hisFrames = trials.item[i].frames + o.timing.landFrames + o.timing.nextFrames + 1; // (as a plan's endFrame - lockFrame: from the lock)
+                    hisDirect = trials.item[i].points, hisFrames = trials.item[i].frames + o.timing.lockToCheck(0, 0, o.timing.dropRested()) + o.timing.nextFrames + 1; // (as a plan's endFrame - lockFrame: from the lock)
         }
         // Near a full field one mostly pokes; with anything that does not
         // break much of the main chain; and normally not when the opponent holds an answer of
@@ -2717,7 +2732,7 @@ protected:
         detect(o.opponent().field, o.rules, o.timing, p.trialMaxAdd, trials);
         for (int i = 0; i < trials.count; ++i)
             if (trials.item[i].chains >= o.rules.chainRequirement && trials.item[i].points > his)
-                his = trials.item[i].points, hisFrames = trials.item[i].frames + o.timing.landFrames + o.timing.nextFrames + 1, hisEnd = -1; // (as a plan's endFrame - lockFrame: from the lock)
+                his = trials.item[i].points, hisFrames = trials.item[i].frames + o.timing.lockToCheck(0, 0, o.timing.dropRested()) + o.timing.nextFrames + 1, hisEnd = -1; // (as a plan's endFrame - lockFrame: from the lock)
         std::vector<const Plan*> keepers; // his plans that fire and keep his main chain
         std::vector<const Plan*> partials;
         for (const auto* list : {&theirs.plans, &theirs.tactical})
@@ -2740,7 +2755,7 @@ protected:
             if (exchangeOutOfTime(75)) return ++exchangeCounts.late, -1;
             const Duel quiet = run(s, nullptr);
             const int lands = reaches(quiet.player[him]);
-            const int64_t confirm = quiet.player[me].spawnFrame - o.timing.nextFrames;
+            const int64_t confirm = chainConfirmFrame(quiet.player[me], o.timing);
             if (!pressureOwnIntact(o, *s, quiet) || lands < p.pokeExchangeMin || confirm < o.frame) {
                 ++exchangeCounts.lands;
                 continue;
@@ -2840,7 +2855,7 @@ protected:
     // Build: the placement of the beam search, among those the rules below leave it - and, by rules that are switched
     // off, fire. `arriving`: the garbage pieces on their way (an answer was looked for and none lives).
     int buildMove(const Observation& o, unsigned legal, int rate, uint64_t seed, int arriving, bool chainRuns,
-                  unsigned* readyChoices = nullptr, bool quietRivalLanding = false) {
+                  bool quietRivalLanding = false) {
         // Near a full field the pairs to come cannot be waited for. The beam search counts on
         // them: its fixed queues bring every colour within two pairs, and a queue in which the
         // field closes costs nothing. (Seen: at 64 cells a chain of twelve could be fired with the
@@ -3080,10 +3095,9 @@ protected:
             };
             const unsigned safe = choices & ~shelter.buried;
             if (chainRuns) {
-                if (quietRivalLanding && setup == id && !keepLow && !unsure13 && !unsure14) {
+                if (quietRivalLanding && setup == id && !unsure13 && !unsure14) {
                     const int ranked = rankTail(setup, safe);
                     if (ranked != setup) return finished(ranked);
-                    if (readyChoices && !b.cut) *readyChoices = safe & b.alive;
                 }
                 return setup;
             }
@@ -3094,7 +3108,7 @@ protected:
                                                 [&] { return exchangeOutOfTime(97); }, ahead);
                 recordLv38Part(o, "threat", setup, threatened, arriving, Build);
             }
-            if (threatened != setup || setup != id || keepLow || unsure13 || unsure14) return finished(threatened);
+            if (threatened != setup || setup != id || unsure13 || unsure14) return finished(threatened);
             int foundation = setup;
             if (lv38PartEnabled(p.lv38Foundation, Lv38Part::Foundation)) {
                 traceLv38Part(Lv38Part::Foundation);
@@ -3105,7 +3119,6 @@ protected:
             if (foundation != setup) return finished(foundation);
             const int ranked = rankTail(foundation, safe);
             if (ranked != foundation) return finished(ranked);
-            if (readyChoices && !b.cut) *readyChoices = safe & b.alive;
             return foundation;
         };
         if (p.x3BuildHold && arriving == 0) {

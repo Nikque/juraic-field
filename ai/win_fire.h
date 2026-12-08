@@ -12,7 +12,7 @@ inline bool knownWinFireHolds(const Observation& o, const Plan& fire, const Duel
         self.phase != DuelPhase::Control || rival.scoring.allClear) return false;
     int heights[W];
     rival.field.heights(heights);
-    return rival.incoming.confirmed >= W * (12 - heights[DEATH_X]);
+    return rival.incoming.settled() >= W * (12 - heights[DEATH_X]);
 }
 
 template<class Stop>

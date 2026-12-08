@@ -198,11 +198,24 @@ static void testPlacements() {
 // ---- garbage arithmetic ---------------------------------------------------------------
 static void testGarbage() {
     Rules r;
-    check(r.rateAt(0) == 70 && r.rateAt(96 * 60 - 1) == 70 && r.rateAt(96 * 60) == 52 && r.rateAt(112 * 60) == 34 &&
-              r.rateAt(255 * 60) == 2 && r.rateAt(256 * 60) == 1 && r.rateAt(100000 * 60) == 1,
+    // The real game: 70 to frame 5,759, 52 from 5,760 (96 seconds), 35 from 7,680 (128 seconds), 26 from 9,600 (160 seconds);
+    // the later steps every 32 seconds.
+    check(r.rateAt(0) == 70 && r.rateAt(5759) == 70 && r.rateAt(5760) == 52 && r.rateAt(7679) == 52 && r.rateAt(7680) == 35 &&
+              r.rateAt(9599) == 35 && r.rateAt(9600) == 26 && r.rateAt(11519) == 26 && r.rateAt(11520) == 17 && r.rateAt((96 + 32 * 9) * 60) == 2 && r.rateAt((96 + 32 * 10) * 60 - 1) == 2 && r.rateAt((96 + 32 * 10) * 60) == 1 &&
+              r.rateAt(100000 * 60) == 1,
           "margin time table");
+    constexpr MarginTable t70 = marginTable(70);
+    static_assert(t70.steps == 11 && t70.rates[0] == 52 && t70.rates[1] == 35 && t70.rates[2] == 26 && t70.rates[3] == 17 && t70.rates[4] == 13 &&
+                  t70.rates[5] == 8 && t70.rates[6] == 6 && t70.rates[7] == 4 && t70.rates[8] == 3 && t70.rates[9] == 2 && t70.rates[10] == 1);
+    static_assert(marginTable(120).steps == 12 && marginTable(120).rates[0] == 90 && marginTable(120).rates[1] == 60 && marginTable(120).rates[11] == 1);
+    static_assert(marginTable(9990).steps == MARGIN_STEPS_OF_GAME && marginTable(9990).rates[13] > 1 && marginTable(1).steps == 0);
     Scoring s;
     check(convert(s, 40, 70) == 0 && s.pool == 40 && convert(s, 320, 70) == 5 && s.pool == 10 && s.score == 360, "convert");
+    // At 35 the points held over and those of the wave make the garbage together (records of the real game: 115 = 35 x 3 + 10,
+    // then 10 + 47 = 57 = 35 + 22).
+    Scoring late;
+    late.pool = 20;
+    check(convert(late, 95, r.rateAt(7680)) == 3 && late.pool == 10 && convert(late, 47, r.rateAt(8000)) == 1 && late.pool == 22, "convert at 35");
     Incoming in{3, 4};
     check(offset(in, 2) == 0 && in.pending == 1 && in.confirmed == 4, "offset takes pending first");
     check(offset(in, 9) == 4 && in.total() == 0, "offset remainder");
@@ -292,7 +305,7 @@ static void writeLog(const std::string& path, int games) {
     for (auto& row : tm.garbageCell)
         for (int v : row) out << ' ' << v;
     for (int v : tm.garbageShake) out << ' ' << v;
-    out << '\n';
+    out << ' ' << tm.landFrames << ' ' << tm.splitLandFrames << ' ' << tm.garbageWaveBase << '\n';
     Rng rng(20261005, 3);
     long turns = 0, chains = 0, sent = 0, drops = 0, allClears = 0, deaths = 0;
     for (int game = 0; game < games; ++game) {

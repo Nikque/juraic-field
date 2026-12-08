@@ -49,7 +49,7 @@ inline SetupThreat setupThreat(const Observation& o, const PlanSet& mine, const 
     const auto placed = juraic::place(field, target, theirs.pair[0]);
     // Full landing time is an upper bound on when the first wave is visible; with FASTEST_BOUND no sooner than the
     // straight way shows the chain, and never when the straight way fires none.
-    const int64_t landed = rival.lockFrame + o.timing.landFrames + o.timing.splitFrames(placed.split, target.x, placed.lockY);
+    const int64_t landed = rival.lockFrame + o.timing.lockToCheck(placed.split, placed.lockY, o.timing.dropRested());
     const int64_t straight = rivalSeenCheck(o, mine, nullptr, theirs, fire, p, seed, landed);
     return {fire, sent, straight < 0 ? INT64_MAX : straight};
 }

@@ -98,7 +98,8 @@ public:
             thinking_ << "us\trounds\tchoices\tstopped_by_clock\tmade_narrower\ttwo_pairs_known\tsecond_made\tsecond_poor"
                          "\tall_switched\tall_no_path\tall_held\tall_again_ways\tall_ahead_used\tall_ahead_missed\tall_faster_ways\tall_frames_saved"
                          "\tall_again_asked\tall_again_nothing_new\tall_again_no_speed\tall_again_no_time\tall_again_need_ms\tall_again_have_ms"
-                         "\tahead_frames\tbudget_ms\tfirst_width\tall_rival_searches\tall_rival_reused\tall_rival_missed\tall_level\tall_revised\n";
+                         "\tahead_frames\tbudget_ms\tfirst_width\tall_rival_searches\tall_rival_reused\tall_rival_missed\tall_level\tall_revised"
+                         "\tall_two_pairs_learned\tall_two_pairs_cut\tall_second_two_pairs\n";
             // (the reader: a row whenever it has scanned, bound or let go of the seats)
             reader_.open(setup_.record / L"primary-reader.tsv"), readerLine_.clear();
             reader_ << "us\tstate\tscans\tbinds\trebinds\tboards\tscan_ms\tscan_bytes\tplayer0\tfield0\tboard0\tplayer1\tfield1\tboard1\toperate0\toperate1\tbind_note\tabsent_pages\tpaged_in\trecord_dropped\n";
@@ -348,6 +349,9 @@ private:
                   << pace->againHaveMs << '\t' << pace->ahead << '\t' << pace->budgetMs() << '\t' << pace->widthOfFirst() << '\t' << pace->rivalSearches << '\t'
                   << pace->rivalReused << '\t' << pace->rivalMissed;
         if (placing) note << '\t' << placing->againLevel << '\t' << placing->revisedChoices;
+        // (of the choices with plans of two pairs: those whose plans of three were reckoned too long, those whose third
+        //  pair the clock cut, and the second choices among the latter)
+        note << '\t' << pace->shortPlansLearned << '\t' << pace->shortPlansCut << '\t' << pace->againShortPlans;
         note << '\n';
         queueRecord(true, std::move(note).str());
     }

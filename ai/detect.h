@@ -126,7 +126,7 @@ inline int trialChain(BitField& f, const Rules& rules, const Timing& timing, Tri
         if constexpr (Garbage) if (rules.clearTopGarbage) addTopGarbage(f, w);
         ++t.chains;
         const FieldBits erased = w.cleared | w.garbage;
-        if (timed) t.frames += timing.waveFrames(longestFall(f, erased));
+        if (timed) t.frames += waveFramesOf(timing, f, erased);
         t.points += gameWaveScore(w, t.chains);
         t.cleared += w.pieces;
         // When nothing falls, no further group has formed.
@@ -141,8 +141,21 @@ inline int runTrialChain(BitField& f, const Rules& rules, const Timing& timing, 
 }
 
 // The child builder needs the wave scores even on the blind last layer.
-inline void resolveBuildChild(BitField& field, const Rules& rules, const Timing& timing, Trial& chain) {
-        runTrialChain(field, rules, timing, chain, false);
+// timed: Trial::frames counted too (Params::reach).
+inline void resolveBuildChild(BitField& field, const Rules& rules, const Timing& timing, Trial& chain, bool timed = false) {
+        runTrialChain(field, rules, timing, chain, timed);
+}
+
+// Params::reach. The frames of `pairs` pairs placed one after the other from a field of `cells` cells, each straight
+// and none torn: the mean over the columns of Timing::straightFrames, its axis on the row the cells fill when they lie
+// flat (every pair adds two cells).
+inline int64_t reachWindow(const Timing& timing, int cells, int pairs) {
+    int64_t all = 0;
+    for (int k = 0; k < pairs; ++k) {
+        const int row = std::min((cells + 2 * k) / W, 12);
+        for (int x = 0; x < W; ++x) all += timing.straightFrames(x, row, 0);
+    }
+    return all / W;
 }
 
 // The plain way of detect: every piece is put on a copy of the field, and the field is looked at.
@@ -269,7 +282,7 @@ inline int detect(const GameField& g, const Rules& rules, const Timing& timing, 
         }
         const FieldBits erased = group | w.garbage;
         t.chains = 1;
-        if (timed) t.frames = timing.waveFrames(longestFall(g.f, erased)); // (the added pieces lie on top: nothing falls because of them)
+        if (timed) t.frames = waveFramesOf(timing, g.f, erased); // (the added pieces lie on top: nothing falls because of them)
         t.points = gameWaveScore(w, 1);
         t.cleared = size;
         const int index = out.count++;
@@ -496,8 +509,10 @@ inline void runQuietKey(const FirstWaves& first, int index, int representative, 
 // them (stallKeysQuiet), and the key piece is run without looking first whether it clears
 // by itself: the trials have told. timed = false: Trial::frames is not filled in.
 // first, index: the first waves of those trials (detect), and which of them cur.t is. A key piece
-// of another colour than the trigger, on another column, has no part in the first wave: it comes
-// to rest on top of its column of the field after that wave, and the chain is run from there.
+// that has no part in the first wave (on another column: of another colour than the trigger, or of
+// its colour without touching the trigger's group; on the trigger's column: in a group of fewer
+// than four) comes to rest on top of its column of the field after that wave, and the chain is
+// run from there.
 // (Only without the frames: the fall of the key piece may be the longest of that wave.)
 inline void addKey(const BitField& field, const int heights[W], const Rules& rules, const Timing& timing, const KeyPlan& cur, const BitField& stall,
                    int& runs, KeyPlan& best, const Trials* known = nullptr, bool timed = true, FirstWaves* first = nullptr,
@@ -541,7 +556,18 @@ inline void addKey(const BitField& field, const int heights[W], const Rules& rul
             if (kx != x ? heights[kx] >= 12 || (known->alone[kx] >> color & 1) : heights[x] + cur.t.added >= 12 || color == cur.t.color) continue;
             if (countTrialsOnly) --runs;
             t = Trial{cur.t.x, cur.t.color, cur.t.added, cur.t.y};
-            if (first && !timed && kx != x && color != cur.t.color) {
+            bool quietKey = first && !timed && kx != x && color != cur.t.color;
+            if (!quietKey && first && !timed) {
+                if (kx != x) {
+                    const FieldBits added = FieldBits::columnCells(x, uint16_t(((1u << cur.t.added) - 1) << heights[x]));
+                    const FieldBits within = (field.colorMask(color) & MASK_12) | added;
+                    FieldBits group = added;
+                    for (int step = 0; step < 3; ++step) group = around(group) & within;
+                    quietKey = around(FieldBits::cell(kx, heights[kx])).disjoint(group);
+                } else
+                    quietKey = BitField::cells(keyGroup(field, x, heights[x] + cur.t.added, color)) < 4;
+            }
+            if (quietKey) {
                 if (shared && (shared->known >> i & 1u)) {
                     const auto& saved = shared->increase[i];
                     const int size = first->size[index];

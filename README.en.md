@@ -2,7 +2,7 @@
 
 [日本語 README](README.md)
 
-[Changes from v0.9.7 to v0.9.9.2 (Japanese)](docs/changes-since-0.9.7.md)
+[Changes from v0.9.7 to v0.9.9.3 (Japanese)](docs/changes-since-0.9.7.md)
 
 Juraic Field is a falling-block puzzle program for versus and solo play. It has solo chain building ("toko"), two players on one PC, matches against the versus AI "Juraic", AI-versus-AI matches to watch, network matches between two people, saving and playing back replays, and a generator of chain boards. It runs on Windows 10 / 11 (64-bit), Linux (x86-64), macOS (Apple silicon) and Android (arm64). The screens are in Japanese.
 
@@ -122,7 +122,7 @@ The settings have four parts.
 | --- | --- |
 | ルール (rules) | colours (3 to 5), pieces that clear, correction of the first pairs, game speed, drop bonus, garbage rate, margin time, chain requirement, all-clear bonus, garbage that falls at once, rounds to win a set, sets to win a match, delay of a network match |
 | 操作 (controls) | pre-input, diagonal input, quick drop |
-| AI | search (automatic / by hand) with its width, depth, number of made-up sequences and threads, when a choice begins, its time, whether a building move may fire the main chain, the kind of AI and its level (the 2P side, and the 1P side when two AIs are watched) |
+| AI | search (automatic / by hand) with its width, depth, number of made-up sequences and threads, when a choice begins, its time, whether a building move may fire the main chain, the route tables, larger caches of the reading, the kind of AI and its level (the 2P side, and the 1P side when two AIs are watched) |
 | 表示と音 (display and sound) | volume, chain preview, landing position, pictures (1P field, 2P field, the rest) and how dark, music (match, solo, menu) and its volume |
 
 先取本数 is the number of rounds needed to win a set, and 先取セット数 is the number of sets needed to win a match. The default is one set of two rounds; both can be set up to 99.
@@ -159,17 +159,27 @@ During a match, the number won is shown between the two fields: up to five as a 
   - Lv 21 to 25: beginner to intermediate
   - Lv 26 to 30: intermediate to advanced
   - Lv 31 to 35: advanced to expert
-  - Levels 36 through 38 are for experts
+  - Levels 36 through 39 are for experts
 - The lower the level, the slower it places pairs, the later it sees the opponent's field, and the less it reads ahead.
 - Settings and the arrows after a local match use the same level list. After Lv35 the choices are Lv36催促小, Lv36催促極小, Lv36Ex, Lv37, Lv37Ex, Lv38, Lv38Ex, Lv39 and Lv39Ex before the list wraps to Lv1. Choosing Ex enables cancels for the next match.
 - In matches against the AI and in AI-versus-AI matches, you can change the AI level using a single selector on the screen shown after the match. The change applies from the next match. Holding the button down on a level keeps changing it.
 - It uses up to 24 CPU threads: two fewer than the logical cores of the PC, or one fewer on PCs with fewer than eight logical cores.
-- Each decision is kept within 180 ms; on a slow PC the search is made narrower. After a round in which the AI was short of time, the top of the screen shows 処理落ち: AI が弱くなった可能性 ("slowdown: the AI may have played weaker").
+- Each decision is kept within 180 ms and is finished before the frame in which the next pair appears; on a slow PC the search is made narrower. After a round in which the AI was short of time, the top of the screen shows 処理落ち: AI が弱くなった可能性 ("slowdown: the AI may have played weaker").
+- The moves that place a pair are looked up in the AI's route tables in the folder `route-tables` next to the game's executable instead of being searched. The AI plays the same moves as without them and decides sooner. The Windows and Linux packages have these four tables (about 1 GB in all once extracted); the macOS and Android versions do not, and search the ways instead (the same moves):
+  - `straight-default.jrt`: dropping a pair straight down, without cancels
+  - `straight-recorded.jrt`: dropping a pair straight down, with cancels
+  - `fastest-recorded.jrt`: the soonest way to place a pair, with cancels (the reading of the Ex levels)
+  - `picture-recorded.jrt`: whether the Ex of the real game's screen capture can skip its search for a shorter way
+- The tables are read at start. When a table is missing, broken or of another version, no table is used and the ways are searched (the same moves, decided more slowly). The setting AI の置き方の表 can also turn them off (from the next start).
 
 ## Juraic playing 2P of the real game (Windows, a trial)
 
 - Use this mode in an offline two-player match of the real game on the same PC. The person plays on the left and Juraic plays on the right.
-- Open 実機の 2P を Juraic が操作 from the menu. Choose the real game's window with 読み取り開始, then choose 2P の操作を開始.
+- Open 実機の 2P を Juraic が操作 from the menu. The real game's window is found by itself; once it is found the reading begins, and you choose 2P の操作を開始.
+  - Only the window of the real game's program is looked for. The window in front, or another program's window that shows the real game's picture, is never read. When the real game is started later, it is looked for twice a second until it is found.
+  - After the reading is stopped, 読み取り開始 looks for the window again.
+- With keys as the input, the real game's window is brought to the front when Juraic sends the keys for its pair.
+- During a round, the window of Juraic Field takes no key but Esc. Pressing Esc twice within two seconds stops the mode.
 - 盤面の取得方法 defaults to メモリ読み取り（キャンセルなし）. Choosing Ex in the default memory mode switches to メモリ読み取り（キャンセルあり）. Screen capture also supports Ex. Screen capture holds each tap for two frames and accepts a faster route only if a one-frame input delay still lands the pair at the same position and orientation.
 - 入力方式 defaults to キー（スキャンコード）. Assign a keyboard to the 2P side in the real game.
 - The kind and the level of the AI can be changed on that screen. Each time it opens, they start from those of the 2P side in the settings.

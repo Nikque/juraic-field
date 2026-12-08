@@ -32,12 +32,12 @@ int prefer(const Observation& o, const Duel& afterChain, const PlanSet& mine, co
     const auto& rival = afterChain.player[1 - me];
     const auto& self = o.self();
     if (arriving <= 0 || arriving >= 30 || !mine.pairCount || !mine.knownCount || p.handWait ||
-        o.busyLeft[me] || self.incoming.confirmed || self.scoring.allClear || o.opponent().scoring.allClear ||
+        o.busyLeft[me] || self.incoming.settled() || self.scoring.allClear || o.opponent().scoring.allClear ||
         (self.phase != Phase::Next && self.phase != Phase::Control) || self.field.f.normal().count() < 40 ||
         afterChain.state != RoundState::Playing || rival.phase != DuelPhase::Control || rival.fallen ||
         rival.scoring.allClear || stop()) return ordinary;
 
-    const int64_t confirm = rival.spawnFrame - o.timing.nextFrames;
+    const int64_t confirm = chainConfirmFrame(rival, o.timing);
     const int64_t start = o.frame + (self.phase == Phase::Next ? std::max(0, self.wait - 1) : 0);
     if (confirm <= start) return ordinary;
     const bool guarded = p.lv38Plan7Guard > 0;

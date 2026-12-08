@@ -5,7 +5,7 @@
                            const auto& expired) {
         const int me = o.me, him = 1 - me;
         const auto& forecast = afterChain.player[him];
-        const int64_t confirm = forecast.spawnFrame - o.timing.nextFrames;
+        const int64_t confirm = chainConfirmFrame(forecast, o.timing);
         // Before appearance, require the actual three pairs already shown.
         // Duel still schedules the first placement after the remaining wait.
         const auto& self = o.self();
@@ -14,7 +14,7 @@
         if (!p.readMidgame || p.handWait || mine.pairCount != 3 || mine.knownCount < mine.pairCount ||
             !ready ||
             roomPairs(o.self().field) >= mine.pairCount || !chainShown(o.opponent()) ||
-            o.self().incoming.confirmed || o.opponent().incoming.total() || o.self().scoring.allClear ||
+            o.self().incoming.settled() || o.opponent().incoming.total() || o.self().scoring.allClear ||
             o.opponent().scoring.allClear || afterChain.state != RoundState::Playing ||
             forecast.phase != DuelPhase::Control || arriving <= o.rules.maxGarbagePerDrop ||
             confirm <= o.frame || beam.depth <= 2 || beam.cut || beam.told != p.queues()) {

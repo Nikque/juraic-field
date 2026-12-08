@@ -8,6 +8,8 @@
 #include <cstdint>
 #include <istream>
 #include <algorithm>
+#include <bitset>
+#include <iterator>
 #include <ostream>
 #include <fstream>
 #include <sstream>
@@ -33,7 +35,7 @@ inline void countComponent([[maybe_unused]] CountedComponent part) {
 
 inline constexpr int MAX_KNOWN = 16;
 
-enum class Lv38Part { TailAnswer, Response, Lifeline, Unannounced, Threat, Foundation, ShelterNarrow, TailRank, TailValue, PartialVeto, TwoWave, ReadyCover, WinRecheck, AnswerLegal, FullOffsetNext, Count };
+enum class Lv38Part { TailAnswer, Response, Lifeline, Unannounced, Threat, Foundation, ShelterNarrow, TailRank, TailValue, PartialVeto, TwoWave, WinRecheck, AnswerLegal, FullOffsetNext, Count };
 
 #ifdef JURAIC_LV38_PART_AUDIT
 inline thread_local Lv38Part bypassLv38Switch = Lv38Part::Count;
@@ -98,7 +100,6 @@ struct Params {
     int lv38TailRank = 1;
     int lv38TailValue = 1;
     int lv38PartialVeto = 1;
-    int lv38ReadyCover = -1; // Named Lv38 default when negative.
     int lv38TwoWave = 1;
     int lv38TwoWaveNoMain = -1; // Named Lv38 default when negative.
     int lv38TwoWaveReselect = 0;
@@ -194,7 +195,7 @@ struct Params {
     int evStandPoints = 1000;
     int evFireKeep = 85;    // "fires it": a chain with this many percent of the points of the largest
     // Time. The search counts pairs, but a match is played against the clock: a pair that is torn (one piece
-    // falls further after the other has landed) takes 19 to 48 frames more (Timing::split), nearly half the
+    // falls further after the other has landed) takes 17 to 46 frames more (Timing::splitFrames), nearly half the
     // time of a pair. One wave of the chain (evChain) is about 4.7 pieces, 2.35 pairs, 110 frames of building.
     int evTearFrame = 7;    // per frame a torn pair takes longer, on the way (0 = off)
     // Key pieces (detect.h): the chain of a trial drop carried on with the piece that is missing where it stops.
@@ -225,7 +226,7 @@ struct Params {
     int vAllClear = 10;      // per garbage piece of an all clear bonus that waits
 
     // X3 chooses the placement of a pair this many frames before the pair appears (agent.h; 1: in the
-    // frame in which it appears; 12 = Timing::nextFrames: as soon as the last pair has come to rest).
+    // frame in which it appears; 10 = Timing::nextFrames: as soon as the check after the last pair has found nothing).
     // 0 with thinkBudget (the game's automatic setting): X3 sets it for every round from how fast the
     // machine searches, as late as its searches still get their full width (pace.h, X3Pace::chooseAhead).
     int thinkAhead = 1;
@@ -235,7 +236,12 @@ struct Params {
     // they run to their depth). With it the choice depends on how fast the machine is, so the tools leave it
     // at 0; the game sets it for its AI seats, where a pair must not wait long for its choice.
     int thinkBudget = 0;
-    int thinkRival = 50;    // ... and the search of the opponent's field, which comes first, after this many percent of that time
+    // with thinkBudget: a first choice ends no later than this many milliseconds before the frame its pair appears in
+    // (Player::wait frames from the frame it is begun in), and thinkBudget is cut to fit (pace.h, X3Pace::choiceBudget);
+    // what a choice does after its clock (the layer under way, the choice among the plans) is made in this time. The
+    // reading of the ways over soonest keeps the same clock (duel.h, fastestReadBy).
+    int thinkSpare = 40;
+    int thinkRival = 50;   // ... and the search of the opponent's field, which comes first, after this many percent of that time
     // with thinkBudget (the game): 1 = the search of the opponent's field for a "win" (x3WinCheck) is made as wide as
     // the search of the own field may get (thinkWidthMax; the width the AI is measured with) and as deep as he may have
     // moves, on a thread of its own, begun in the frame his field is known; a choice waits for it up to thinkRival
@@ -476,6 +482,24 @@ struct Params {
     int x3Soon = 0;         // thousandths of that mean in the mix (0 = off: the sums alone; 1000: the mean alone)
     int x3SoonFrom = 2;     // ... the first placement counted (1 = the pair in hand)
     int x3SoonTo = 0;       // ... and the last (0 = the depth of the search)
+    // The final comparison of a building placement by the largest chain fired within one and the same time (build.h,
+    // Builder::search; off: the largest chain found below it, whenever it is fired). Every line of the search counts
+    // its frames from the rules of the game (Timing): the move of each pair, its split, the waves of a chain on the way.
+    // The window is the time of placing the search's depth of pairs straight, none torn, on the field as it fills
+    // (reachWindow): a chain fired after that counts for nothing in the sum. The tables by depth (BuildResult::sumBy,
+    // pointsBy) count every chain by the placements, as without reach.
+    int reach = 0;          // 1: on, with the parts below (0: off, whatever they are)
+    int reachTime = 1000;   // the window: thousandths of that time (0 = this part off)
+    int reachFrames = 0;    // (set by the code for one search) the window in frames, instead of that time (0 = none)
+    // Of the placements whose sums are the largest, the one below which the chains of the queues are fired soonest
+    // (BuildResult::soon: the frames each queue's largest chain is fired in, summed over the queues).
+    int reachSoon = 1;      // 1: on (0: off)
+    // A chain that empties the field earns the all clear bonus (Rules::allClearBonus) for the next one: it counts with
+    // the chain that earns it, when the rule of the all clear takes that all clear (allClearTaken: x3ClearNow, x3AllClear,
+    // x3ClearThree; the root's pieces and the pairs placed before it). A bonus that waits at the root (reachClearHeld)
+    // counts with the first chain of a line.
+    int reachClear = 1000;  // thousandths of the bonus (0 = off)
+    int reachClearHeld = 0; // (set by the code for one search) 1: the bonus waits for the next chain of the own field
     // The plans kept of all the ways to put the pairs on the screen (gaze.h Gaze::keep; the two switches below are off
     // and not measured). Of the plans with one first placement that fire with the same pair an attack of the same size,
     // one is kept: the one that leaves the best field (sends most, from five rows on). What falls on the own field is
@@ -499,6 +523,15 @@ struct Params {
     int queues() const { return beamQueues < 1 ? 1 : beamQueues; }
     int depth() const { return beamDepth < 1 ? 1 : beamDepth; }
     int width() const { return beamWidth < 1 ? 1 : beamWidth; }
+    // The all clears the rule of the all clear takes (ai/tactics.h clearNow, clearInReach): by a chain of `chains`
+    // waves fired with the fireDepth-th pair (1: the pair in hand) on a field of `cells` pieces before the pairs.
+    bool clearNowTakes(int chains, int fireDepth) const { return x3ClearNow > 0 && fireDepth == 1 && chains <= x3ClearNow; }
+    bool clearInReachTakes(int chains, int cells, int fireDepth) const {
+        return x3AllClear > 0 && chains <= x3AllClear && (chains < 3 || cells + 2 * fireDepth <= x3ClearThree);
+    }
+    bool allClearTaken(int chains, int cells, int fireDepth) const {
+        return clearNowTakes(chains, fireDepth) || clearInReachTakes(chains, cells, fireDepth);
+    }
     // The frames that `pairs` pairs that do not help take on a field of `cells` cells (each adds a pair to it).
     int64_t wildFrames(int pairs, int cells) const {
         const int mid = xWildFramesMid > 0 ? xWildFramesMid : xWildFrames, late = xWildFramesLate > 0 ? xWildFramesLate : mid;
@@ -579,6 +612,7 @@ inline constexpr ParamItem PARAM_ITEMS[] = {
     {"thinkAhead", &Params::thinkAhead},
     {"searchThreads", &Params::searchThreads},
     {"thinkBudget", &Params::thinkBudget},
+    {"thinkSpare", &Params::thinkSpare},
     {"thinkRival", &Params::thinkRival},
     {"thinkRivalFull", &Params::thinkRivalFull},
     {"thinkFit", &Params::thinkFit},
@@ -648,6 +682,12 @@ inline constexpr ParamItem PARAM_ITEMS[] = {
     {"x3Soon", &Params::x3Soon},
     {"x3SoonFrom", &Params::x3SoonFrom},
     {"x3SoonTo", &Params::x3SoonTo},
+    {"reach", &Params::reach},
+    {"reachTime", &Params::reachTime},
+    {"reachFrames", &Params::reachFrames},
+    {"reachSoon", &Params::reachSoon},
+    {"reachClear", &Params::reachClear},
+    {"reachClearHeld", &Params::reachClearHeld},
     {"x3KeepFall", &Params::x3KeepFall},
     {"x3KeepFine", &Params::x3KeepFine},
     {"x3SentAfterHis", &Params::x3SentAfterHis},
@@ -724,7 +764,6 @@ inline constexpr ParamItem PARAM_ITEMS[] = {
     {"lv38TailRank", &Params::lv38TailRank},
     {"lv38TailValue", &Params::lv38TailValue},
     {"lv38PartialVeto", &Params::lv38PartialVeto},
-    {"lv38ReadyCover", &Params::lv38ReadyCover},
     {"lv38TwoWave", &Params::lv38TwoWave},
     {"lv38TwoWaveNoMain", &Params::lv38TwoWaveNoMain},
     {"lv38TwoWaveReselect", &Params::lv38TwoWaveReselect},
@@ -772,16 +811,34 @@ inline constexpr ParamItem PARAM_ITEMS[] = {
     {"xWildExact", &Params::xWildExact},
 };
 
+// Settings the AI no longer has. A line that gives one is read and changes nothing, so files written
+// with them still load.
+inline constexpr const char* RETIRED_PARAMS[] = {"lv38ReadyCover"};
+
 inline void saveParams(std::ostream& out, const Params& p) {
     for (const ParamItem& item : PARAM_ITEMS) out << item.name << '=' << p.*item.member << '\n';
 }
 
+// The settings a tool was given by name (bit i: PARAM_ITEMS[i]). The defaults of an AI's name and the settings of its
+// level (ai/agents.h, ai/level.h) leave those as given.
+using ParamGiven = std::bitset<std::size(PARAM_ITEMS)>;
+
+inline bool paramGiven(const ParamGiven* given, int Params::*member) {
+    if (!given) return false;
+    for (size_t i = 0; i < std::size(PARAM_ITEMS); ++i)
+        if (PARAM_ITEMS[i].member == member) return given->test(i);
+    return false;
+}
+
 // Reads "name=value" lines into p; names that are not in the text keep their
-// value. Empty lines and lines that start with # are skipped. A name that is
-// not known or a value that is not a whole number is an error: `error` says
-// which line, and p is left as it was.
-inline bool loadParams(std::istream& in, Params& p, std::string& error) {
+// value. Empty lines and lines that start with # are skipped, and so are those
+// of RETIRED_PARAMS. A name that is not known or a value that is not a whole
+// number is an error: `error` says which line, and p is left as it was.
+// `given`, when there is one, gets the names read (and is left as it was on an
+// error).
+inline bool loadParams(std::istream& in, Params& p, std::string& error, ParamGiven* given = nullptr) {
     Params next = p;
+    ParamGiven read;
     std::string line;
     for (int number = 1; std::getline(in, line); ++number) {
         while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '\t')) line.pop_back();
@@ -790,9 +847,12 @@ inline bool loadParams(std::istream& in, Params& p, std::string& error) {
         const ParamItem* found = nullptr;
         for (const ParamItem& item : PARAM_ITEMS)
             if (eq != std::string::npos && line.compare(0, eq, item.name) == 0) found = &item;
+        bool retired = false;
+        for (const char* name : RETIRED_PARAMS)
+            retired = retired || (eq != std::string::npos && line.compare(0, eq, name) == 0);
         size_t used = 0;
         int value = 0;
-        bool ok = found != nullptr;
+        bool ok = found != nullptr || retired;
         if (ok) {
             try {
                 value = std::stoi(line.substr(eq + 1), &used);
@@ -805,9 +865,13 @@ inline bool loadParams(std::istream& in, Params& p, std::string& error) {
             error = "line " + std::to_string(number) + ": " + line;
             return false;
         }
-        next.*found->member = value;
+        if (found) {
+            next.*found->member = value;
+            read.set(size_t(found - PARAM_ITEMS));
+        }
     }
     p = next;
+    if (given) *given |= read;
     return true;
 }
 

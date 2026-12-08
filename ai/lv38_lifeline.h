@@ -15,10 +15,10 @@ int prefer(const Observation& o, const Duel& afterChain, const PlanSet& mine, co
            int ordinary, unsigned legal, int arriving, const Params& p, uint64_t seed, Stop stop) {
     metrics::Scope scope(metrics::Part::Lifeline);
     const int me = o.me, him = 1 - me;
-    const bool pending = chainShown(o.opponent()) && !o.self().incoming.confirmed &&
-        o.self().incoming.pending && afterChain.player[him].phase == DuelPhase::Control &&
+    const bool pending = chainShown(o.opponent()) && !o.self().incoming.settled() &&
+        o.self().incoming.running() && afterChain.player[him].phase == DuelPhase::Control &&
         !afterChain.player[him].scoring.allClear && afterChain.player[him].chain.chains <= 4;
-    const bool confirmed = o.self().incoming.confirmed == arriving && !o.self().incoming.pending &&
+    const bool confirmed = o.self().incoming.settled() == arriving && !o.self().incoming.running() &&
         (o.opponent().phase == Phase::Next || o.opponent().phase == Phase::Control);
     if (!p.lv38Midgame || o.players != 2 || p.handWait || ordinary < 0 || !(legal >> ordinary & 1u) ||
         !mine.knownCount || o.busyLeft[me] || (!pending && !confirmed) || o.opponent().incoming.total() ||

@@ -75,8 +75,15 @@ namespace play {
 //     version 13 or before with x3Enough 0 and x3Guard 0.
 //  15: the rules of 5 to 14, and garbage in the 13th row right above a coloured piece that clears is cleared with it
 //     (Rules::clearTopGarbage). A replay of version 14 or before is played without that.
+//  16: the rules of 5 to 15 with the frame counts of the real game's records: the rate of margin time by its steps
+//     (Rules::rateAt), a landing after a lock of LOCK_WAIT_FLOOR frames at least, the frame a pair lies before it
+//     locks (Timing::spawnToLock), and a chain confirmed no earlier than its last attack lands
+//     (Timing::confirmAfterLanding). A replay of version 15 or before is played with these.
+//  17: the rules of 5 to 16, and a match of two machines keeps the preview of the garbage as a round on one machine
+//     does, seen `delay` frames late (game/link.h). A replay of a match of two machines of version 16 or before is
+//     played with this; a game of version 16 or before is refused as the other side of a match over a network.
 // Replays of the versions before 5 are refused, and so is a file that begins with another first word.
-constexpr int TIMING_VERSION = 15;
+constexpr int TIMING_VERSION = 17;
 constexpr int OLDEST_VERSION = 5; // the oldest version that is read
 
 // One choice of an AI seat, and the AI of a seat in a round (name empty = a person, or a replay without AI lines).

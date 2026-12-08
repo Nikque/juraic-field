@@ -26,6 +26,29 @@ Then start the game with `.\JuraicField.exe` in `build/Release`.
 Always measure performance with a **Release** build. The build copies the pictures and the music of `media/`
 next to the executable (`background`, `bgm`).
 
+### The AI's route tables (`route-tables`)
+
+At start the game reads the AI's route tables from the folder `route-tables` next to the executable (the setting
+`aiRouteTables=1`, the default). The tables are not in git, so a build alone does not place them. Without them the AI
+finds the same moves by its search (and takes longer to decide).
+
+| File | What it holds | Size |
+| --- | --- | --- |
+| `straight-default.jrt` | dropping a pair straight down, without cancels | about 200 MB |
+| `straight-recorded.jrt` | dropping a pair straight down, with cancels | about 400 MB |
+| `fastest-recorded.jrt` | the soonest way to place a pair, with cancels (`fastestEnd`) | about 400 MB |
+| `picture-recorded.jrt` | whether the Ex of the real game's screen capture can skip its search for a shorter way (`shortenPictureWay`) | about 50 MB |
+
+- The tables are keyed by the heights of the columns (up to the 13th row and the 14th) and the placement, and are made
+  with `tools/route_table_gen` (its use is at the top of `tools/route_table_gen.cpp`). Making them takes much CPU time.
+- When a table is read, 16 of its entries are searched again. If a table does not agree, is cut short, or was made for
+  another version or other settings, no table is used.
+- `route_table_tests` (the CTest `ai_route_tables`) checks the keys, the lookups and the refusal of tables that do not agree.
+- The PGO training (`tools/native_training.py`) trains the lookups too when the tables are placed next to the
+  executable. The check after the training (`--recheck`) writes how often they were looked up as
+  `route tables in all rounds: … hits, … misses`. On Windows it also plays the way of the real game's screen capture
+  (`--check-picture-rounds`).
+
 On Windows, when SDL 3 is found, PlayStation pads and the Switch Pro Controller and Joy-Con are read through it.
 Once another program has asked these pads to send reports of their own kind (the Pro Controller on USB always
 does), the generic reading of Windows sees directions and buttons held that nobody holds.
@@ -114,6 +137,6 @@ python tests/verify_output.py generator.log --allow-extra
 | `media/` | the pictures and the music that come with the game, how they were made, and the font of the Linux version (`fonts/`) |
 | `third_party/` | the single-file libraries the Linux version uses (stb, dr_libs), ViGEmClient the Windows version uses for its virtual pad, and their licences |
 | `tests/` | the tests; `tests/reference/v030_engine.h` is the v0.3.0 engine kept for comparison |
-| `tools/` | matches between AIs (`ai_match`), measuring and tuning solo search (`ai_toko`, `ai_tune`), benchmarks, the reach rule comparison, making the release packages |
+| `tools/` | matches between AIs (`ai_match`), measuring and tuning solo search (`ai_toko`, `ai_tune`), benchmarks, the reach rule comparison, making the AI's route tables (`route_table_gen`), making the release packages |
 | `examples/`, `benchmarks/` | examples of the generator and the record of its speed measurements |
 | `licenses/` | licences and notices for code used by the versus AI; the licences of what the Linux version contains (SDL 3, stb, dr_libs, BIZ UDPGothic; SDL 3 also in the Windows version) and of ViGEmClient in the Windows version |

@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <deque>
+#include <iostream>
 #include <map>
 using namespace juraic;
 using namespace play::realgame;
@@ -24,6 +25,7 @@ struct Played {
     long long aheadUsed = 0, aheadMissed = 0; // ways taken from a search made before / searched in the frame itself (InputPlanner)
     long long switched = 0, noPath = 0, held = 0, againWays = 0, begun = 0; // the second choices (PlacementAgent::againSwitched and those beside it)
     int measured = -1, measuredRun = 0;       // the frames a button took as the player measured them, and taps in a row that gave them
+    bool network = false;                     // the AI reckoned with the rules of a match over a network in some frame
     RoundState state = RoundState::Playing;
     std::vector<int> placements; // where the own pairs were put, one after the other
     std::vector<int> appeared;   // ... and the frame the pair after each of them could first be moved in (0: the round ended first)
@@ -93,6 +95,27 @@ static PrimarySeat14 seatOf(int seat, uint32_t tick, uint32_t put, bool operatin
         s.windowKnown = true, s.window = pairs;
     }
     return s;
+}
+
+// The counter of the frame in which the AI's reading of `o` (a sample of the counter `tick`, the same for both seats)
+// has the garbage waiting above seat `r` sure: none of it pending any more (-1: not within `most` frames).
+static int64_t sureAt(const ai::Observation& o, int r, int64_t tick, int most = 400) {
+    ai::Duel d(o);
+    for (int64_t f = o.frame; f < o.frame + most; ++f) {
+        while (d.state == RoundState::Playing && d.frame <= f) d.run(f + 1);
+        if (d.player[r].incoming.pending == 0) return f - o.frame + tick;
+    }
+    return -1;
+}
+// The same with nothing on its way either: none of the garbage waiting above seat `r` pending, flying or in the air.
+static int64_t landedSureAt(const ai::Observation& o, int r, int64_t tick, int most = 400) {
+    ai::Duel d(o);
+    for (int64_t f = o.frame; f < o.frame + most; ++f) {
+        while (d.state == RoundState::Playing && d.frame <= f) d.run(f + 1);
+        const Incoming& in = d.player[r].incoming;
+        if (in.pending == 0 && in.flying() == 0 && in.inAir() == 0) return f - o.frame + tick;
+    }
+    return -1;
 }
 
 static Played playRound(const Setup& u) {
@@ -274,6 +297,7 @@ static Played playRound(const Setup& u) {
         command = player.frame(sample, notice);
         // 回戦終了で測定器を初期化する前の、対戦中の結果を検証する。
         if (round.state == RoundState::Playing) out.measured = player.measured(), out.measuredRun = player.measuredRun();
+        out.network = out.network || player.observer.overNetwork;
         if (player.rounds && player.shown().self().phase == Phase::Next && player.shown().self().nextPair == 0 && player.shown().self().wait > 1 && !round.player[me].moves) ++out.shownBefore;
         if (player.foreseenWhole()) aim(player.foreseen().self());
         if (u.real && round.state == RoundState::Playing && player.rounds) {
@@ -370,11 +394,11 @@ static bool testMeasuredDelays() {
             Setup u;
             u.seed = 61, u.delay = delay, u.limit = 1500;
             const Played a = playRound(u);
-            right = right && a.measured == delay; // (few taps tell with the delay reckoned right: most are sent before the pair appears)
+            right = right && a.measured == delay && !a.network; // (few taps tell with the delay reckoned right: most are sent before the pair appears)
             Setup v = u;
             v.playerDelay = 0; // (the player reckons with none: its pairs go astray, and the taps still tell)
             const Played b = playRound(v);
-            right = right && b.measured == delay && b.measuredRun >= 3;
+            right = right && b.measured == delay && b.measuredRun >= 3 && !b.network; // (a delay is no match over a network)
         }
     return right;
 }
@@ -639,6 +663,40 @@ static bool testPrimaryGenerationChange(int me) {
     return player.frame(sample, {}) == BTN_DOWN && agent.begun == 3;
 }
 
+// A match over a network is read once, as a round begins (PrimarySample14::overNetwork), and kept for the round: a
+// sample of the same round that does not say so changes nothing; the next round (another binding: a room left and
+// another joined, or the count of pairs put going back: the next match) reads it again.
+static bool testNetworkFromSample() {
+    struct Probe : ai::Agent {
+        bool network = false;
+        void startRound(int, uint64_t) override {}
+        uint8_t frame(const ai::Observation& o) override { return network = o.timing.earlyConfirm && o.timing.floatingConfirm, 0; }
+    } agent;
+    PrimaryPlayer14 player(agent, 0, 0);
+    const std::array<Pair, 3> pairs{{{Cell(1), Cell(2)}, {Cell(2), Cell(3)}, {Cell(3), Cell(4)}}};
+    PrimarySample14 sample;
+    sample.generation = 1, sample.overNetwork = true;
+    sample.seat = {seatOf(0, 500, 3, true, pairs), seatOf(1, 500, 3, true, pairs)};
+    player.frame(sample, {});
+    const bool begun = player.observer.overNetwork && agent.network;
+    sample.overNetwork = false;
+    sample.seat = {seatOf(0, 501, 3, true, pairs), seatOf(1, 501, 3, true, pairs)};
+    player.frame(sample, {});
+    const bool kept = player.observer.overNetwork && agent.network;
+    sample.generation = 2;
+    sample.seat = {seatOf(0, 20, 0, true, pairs), seatOf(1, 20, 0, true, pairs)};
+    player.frame(sample, {});
+    const bool rebound = !player.observer.overNetwork && !agent.network;
+    sample.overNetwork = true;
+    sample.seat = {seatOf(0, 600, 3, true, pairs), seatOf(1, 600, 3, true, pairs)};
+    player.frame(sample, {});
+    const bool keptOff = !player.observer.overNetwork && !agent.network;
+    sample.seat = {seatOf(0, 20, 0, true, pairs), seatOf(1, 20, 0, true, pairs)};
+    player.frame(sample, {});
+    const bool nextMatch = player.observer.overNetwork && agent.network;
+    return begun && kept && rebound && keptOff && nextMatch;
+}
+
 static bool testPrimaryDelayChange(int me) {
     struct Probe : ai::Agent {
         int begun = 0;
@@ -662,6 +720,74 @@ static bool testPrimaryDelayChange(int me) {
     return agent.begun == 1 && player.rounds == 1 && player.observer.round() == round &&
         player.seed == seed && player.frames == frames + 1 && player.delay() == 2 &&
         player.foreseen().frame == player.shown().frame + 2;
+}
+
+// The board's clock at which the rate the AI is shown (o.rules at o.frame) leaves 70 for 52, in a round seen from its
+// beginning or read first in its middle (`joined`, at the clock 1913); -1 none in 5,600..5,900.
+static int64_t rateEdgeShown(bool joined) {
+    const std::array<Pair, 3> first{Pair{Cell(2), Cell(1)}, Pair{Cell(1), Cell(1)}, Pair{Cell(1), Cell(4)}};
+    const std::array<int, 2> notice{0, 0};
+    PrimaryObserver14 seen(juraic::realGameRules(), primaryTiming14(false));
+    ai::Observation o;
+    const auto at = [&](uint32_t tick, uint32_t put, bool hands, bool window) {
+        PrimarySample14 s;
+        s.generation = 1, s.serial = tick;
+        for (int i = 0; i < 2; ++i) s.seat[size_t(i)] = seatOf(i, tick, put, hands, first, window);
+        return seen.observe(s, 1, notice, o);
+    };
+    if (!joined)
+        for (uint32_t tick = 1; tick <= 11; ++tick) at(tick, 0, tick >= 10, tick >= 2);
+    else at(1913, 6, true, false);
+    for (uint32_t tick = 5600; tick <= 5900; ++tick)
+        if (at(tick, 60, true, false) && o.rules.rateAt(o.frame) == 52) return tick;
+    return -1;
+}
+
+// A round's end read in a seat's field state: 9/1 (the seat lost) at once; any other state of a round's end (5, 8, 9 to
+// 12: the loser 9/1 > 12/6 > 12/7, the winner 5/3 > 8/4 > 8/5) once a second read of the seat shows it again, so that
+// the end is not missed when 9/1 itself is not read. A single such read plays on. Buttons: those of the agent while the
+// round is played, none after its end, the agent's again in the next round.
+static bool endedRoundLetsGo(int field, int playerState, int seat) {
+    struct Down : ai::Agent {
+        void startRound(int, uint64_t) override {}
+        uint8_t frame(const ai::Observation&) override { return BTN_DOWN; }
+    } agent;
+    PrimaryPlayer14 player(agent, 0, 0);
+    PrimarySample14 s;
+    s.generation = 1;
+    const std::array<Pair, 3> pairs{{{Cell(1), Cell(2)}, {Cell(3), Cell(4)}, {Cell(2), Cell(1)}}};
+    const auto sample = [&](uint32_t tick, uint32_t put) {
+        ++s.serial;
+        for (int i = 0; i < 2; ++i) s.seat[size_t(i)] = seatOf(i, tick, put, true, pairs);
+    };
+    const auto ended = [&] {
+        auto& pose = s.seat[size_t(seat)]->pose;
+        pose.fieldState = uint8_t(field), pose.playerState = uint8_t(playerState), pose.operating = false;
+    };
+    sample(200, 3);
+    if (player.frame(s, {0, 0}) != BTN_DOWN) return false;
+    const long rounds = player.rounds;
+    sample(201, 3);
+    ended();
+    if (field == 9 && playerState == 1) {
+        if (player.frame(s, {0, 0})) return false;
+    } else {
+        if (player.frame(s, {0, 0}) != BTN_DOWN) return false; // (one read: played on)
+        sample(202, 3);
+        if (player.frame(s, {0, 0}) != BTN_DOWN) return false;
+        sample(203, 3);
+        ended();
+        player.frame(s, {0, 0});
+        ++s.serial;
+        if (player.frame(s, {0, 0})) return false;
+    }
+    ++s.serial;
+    if (player.frame(s, {0, 0})) return false;
+    sample(0, 0);
+    for (auto& one : s.seat) one->pose.fieldState = one->pose.playerState = 0, one->pose.operating = false;
+    if (player.frame(s, {0, 0})) return false;
+    sample(1, 0);
+    return player.frame(s, {0, 0}) == BTN_DOWN && player.rounds == rounds + 1;
 }
 
 int main(int argc, char** argv) {
@@ -746,6 +872,19 @@ int main(int argc, char** argv) {
         if (!b) ++failed, std::printf("FAIL %s\n", s);
     };
     check(testQuickTurnDelay(), "クイックターンを入力遅延と誤認しない。回戦間の測定を引き継がない");
+    {
+        const int64_t begun = rateEdgeShown(false), joined = rateEdgeShown(true);
+        std::printf("rate 70->52 at the board's clock: %lld (read first in its middle %lld)\n", (long long)begun, (long long)joined);
+        check(begun == 5760, "the AI is shown 52 from the board's clock 5,760 (a round seen from its beginning)");
+        check(joined == 5760, "... and in a round read first in its middle: its frames are those of the board's clock");
+    }
+    for (int seat : {0, 1}) {
+        check(endedRoundLetsGo(9, 1, seat), "a seat read as lost (9/1): the buttons let go at once, and taken again in the next round");
+        check(endedRoundLetsGo(12, 6, seat) && endedRoundLetsGo(11, 1, seat),
+              "a loser's end read without 9/1 (12/6, 11/1): the buttons let go once a second read shows it");
+        check(endedRoundLetsGo(5, 3, seat) && endedRoundLetsGo(8, 4, seat),
+              "a winner's end (5/3, 8/4): the buttons let go once a second read shows it");
+    }
     // Buttons that reach the game at once: the round is the one the AI plays when shown the round itself.
     for (int rules = 0; rules < 2; ++rules) {
         bool same = true, clean = true;
@@ -1219,6 +1358,74 @@ int main(int argc, char** argv) {
             check(sent == 50 && in.pending == 50, "the game's account not read for a sample while the other seat's chain runs: what it has sent is not counted again");
         }
     }
+    // Garbage on its way when the other seat is in no chain, the game's account read: sure when it comes, not before
+    // (records of the real game: what comes after the chain is over is sure as it comes).
+    {
+        const std::array<Pair, 3> none{}, pairs{Pair{Cell(1), Cell(2)}, Pair{Cell(3), Cell(3)}, Pair{Cell(4), Cell(4)}};
+        PrimaryObserver14 seen(Rules{}, primaryTiming14(false));
+        ai::Observation o;
+        const auto at = [&](uint32_t tick, int flying, int confirmed) {
+            PrimarySample14 s;
+            s.generation = 1, s.serial = tick;
+            s.seat[0] = seatOf(0, tick, 5, true, pairs);
+            s.seat[1] = seatOf(1, tick, 5, false, none);
+            s.seat[0]->counted = true, s.seat[0]->pieces = 0, s.seat[0]->trayKnown = true;
+            PrimarySeat14& mine = *s.seat[1];
+            mine.trayKnown = true, mine.trayFlying = flying, mine.trayConfirmed = confirmed;
+            return seen.observe(s, 1, std::array<int, 2>{0, flying + confirmed}, o);
+        };
+        bool ok = at(100, 6, 2);
+        const Incoming& on = o.player[1].incoming;
+        check(ok && on.confirmed == 2 && on.pending == 0 && on.flyCount == 1 && on.fly[0].amount == 6 &&
+                  on.fly[0].at == o.frame + primaryTiming14(false).attackFlight && on.chainDone,
+              "garbage on its way after the other seat's chain: not sure before it comes - it lands sure Timing::attackFlight frames after it is first seen");
+        ok = at(101, 0, 8);
+        check(ok && o.player[1].incoming.confirmed == 8 && o.player[1].incoming.pending == 0,
+              "... and sure once it has come");
+    }
+    // The all-clear bonus the other seat's chain takes: by the rate at the clock of that seat's field, which may be some
+    // frames behind the own one (records of the real game: each seat's events by the clock of its field).
+    {
+        const std::array<Pair, 3> none{};
+        const Rules rules;
+        PrimaryObserver14 seen(rules, primaryTiming14(false));
+        ai::Observation o;
+        const auto at = [&](uint32_t tick, bool waits) {
+            PrimarySample14 s;
+            s.generation = 1, s.serial = tick;
+            s.seat[0] = seatOf(0, tick - 8, 5, false, none);
+            s.seat[1] = seatOf(1, tick, 5, false, none);
+            s.seat[0]->counted = true, s.seat[0]->pieces = 0, s.seat[0]->bonusKnown = true, s.seat[0]->bonusWaits = waits;
+            return seen.observe(s, 1, std::array<int, 2>{0, 0}, o);
+        };
+        // (the round's frame 0 is the counter 1 here: the first pair was not seen)
+        const int64_t his = 5755, mine = his + 8;
+        bool ok = at(uint32_t(mine - 1), true);
+        ok = at(uint32_t(mine), false) && ok;
+        const int bonus = rules.allClearBonus / rules.rateAt(his);
+        check(rules.rateAt(his) != rules.rateAt(mine) && ok && o.player[1].incoming.total() == bonus,
+              "the other seat takes its all-clear bonus as the rate changes: by the rate at the clock of its field");
+    }
+    // The rate the game has, where it is read: the all-clear bonus is divided by it (records of the real game).
+    {
+        const std::array<Pair, 3> none{};
+        const Rules rules;
+        PrimaryObserver14 seen(rules, primaryTiming14(false));
+        ai::Observation o;
+        const auto at = [&](uint32_t tick, int rate, bool waits) {
+            PrimarySample14 s;
+            s.generation = 1, s.serial = tick;
+            s.seat[0] = seatOf(0, tick, 5, false, none);
+            s.seat[1] = seatOf(1, tick, 5, false, none);
+            s.seat[0]->counted = true, s.seat[0]->pieces = 0, s.seat[0]->bonusKnown = true, s.seat[0]->bonusWaits = waits;
+            for (size_t i = 0; i < 2; ++i) s.seat[i]->rateKnown = true, s.seat[i]->rate = rate;
+            return seen.observe(s, 1, std::array<int, 2>{0, 0}, o);
+        };
+        // (the round's frame 0 is the counter 1 here: the first pair was not seen; the clock says 52 there)
+        bool ok = at(7000, 35, true);
+        ok = at(7001, 35, false) && ok;
+        check(ok && rules.rateAt(7001) == 52 && o.player[1].incoming.total() == rules.allClearBonus / 35, "the other seat's all-clear bonus by the rate the game has");
+    }
     // The other seat's chain: shown with the frames it still runs. (The board has the end of the chain in the frame the
     // pair is put; the wave that runs is told by the field's phase and by the pieces the game still counts.)
     {
@@ -1258,14 +1465,21 @@ int main(int argc, char** argv) {
                 }
                 continue;
             }
-            check(ok && o.player[0].phase == Phase::Land && o.player[0].wait == land + first + second && o.player[0].moves == 6,
+            // (the pair rested a frame: its landing land - 1 frames from the frame after the last in the hands; records of
+            //  the real game: the first wave Timing::checkFrames after the landing)
+            check(ok && o.player[0].phase == Phase::Land && o.player[0].wait == land - 1 + timing.checkFrames + first + second &&
+                      o.player[0].moves == 6,
                   "the other seat's chain: in the frame its pair is put, the frames of the landing and of both waves");
+            // (records of the real game: each wave its frames from its first frame marked 1, the last to the frame marked 8,
+            //  the last busy one; the chain shown running to the frame after that one)
             ok = at(uint32_t(101 + land), false, 1, 8, true);
-            check(ok && o.player[0].phase == Phase::Land && o.player[0].wait == first + second, "the other seat's chain: the first wave begins - the frames of both waves");
+            check(ok && o.player[0].phase == Phase::Land && o.player[0].wait == first + second + 1, "the other seat's chain: the first wave begins - the frames of both waves");
             ok = at(190, false, 2, 4, true);
-            check(ok && o.player[0].phase == Phase::Land && o.player[0].wait == 101 + land + first + second - 190, "the other seat's chain: its pieces falling - the same end");
-            ok = at(uint32_t(101 + land + first + 3), false, 1, 4, true);
-            check(ok && o.player[0].phase == Phase::Land && o.player[0].wait == second, "the other seat's chain: the second wave seen to begin three frames late - its frames from there");
+            check(ok && o.player[0].phase == Phase::Land && o.player[0].wait == 101 + land + first + second + 1 - 190, "the other seat's chain: its pieces falling - the same end");
+            // (the frame before it read: it begins where it is seen to, not where the model has it among frames not read)
+            ok = at(uint32_t(101 + land + first + 2), false, 2, 4, true) && ok;
+            ok = at(uint32_t(101 + land + first + 3), false, 1, 4, true) && ok;
+            check(ok && o.player[0].phase == Phase::Land && o.player[0].wait == second + 1, "the other seat's chain: the second wave seen to begin three frames late - its frames from there");
             ok = at(uint32_t(101 + land + first + 3 + second), false, 0, 0, false);
             check(ok && o.player[0].phase == Phase::Next, "the other seat's chain: over - the seat waits for its pair");
         }
@@ -1316,6 +1530,473 @@ int main(int argc, char** argv) {
         }
         check(ok && o.player[0].phase == Phase::Land && o.player[0].wait > 0 && o.player[0].wait <= first + second,
               "the other seat's chain: a wave not seen to begin, its pieces gone - no later wave than the count allows, and still running");
+    }
+    // The end of a chain reckoned the same in every frame from the pair put to the last wave (records of the real game: the
+    // first wave Timing::checkFrames after the landing, each wave its frames from its first frame marked 1, the last to
+    // the frame marked 8 - the last busy one -, the next pair in the hands Timing::nextFrames after that): the other seat
+    // shown in its chain to the frame after the last busy one, the own seat's next pair in the hands nextFrames after it.
+    {
+        const std::array<Pair, 3> none{}, pairs{Pair{Cell(1), Cell(2)}, Pair{Cell(3), Cell(3)}, Pair{Cell(4), Cell(4)}};
+        const std::array<int, 2> notice{0, 0};
+        const Timing timing = primaryTiming14(false);
+        GameField before;
+        for (int y = 0; y < 3; ++y) before.f.set(0, y, Cell(2)), before.f.set(0, y + 3, Cell(1));
+        const int first = timing.waveFrames(4), second = timing.waveFrames(0);
+        // (the pair in the hands in the frame 100, put in 101, having rested a frame: its landing over landFrames - 1 frames
+        //  after the frame 100; the first wave from the frame `wave`, the last busy frame `last`)
+        const int64_t wave = 100 + (timing.landFrames - 1) + timing.checkFrames, last = wave + first + second;
+        for (int me : {1, 0}) {
+            PrimaryObserver14 seen(Rules{}, timing);
+            ai::Observation o;
+            std::string wrong; // (the first frame reckoned otherwise)
+            for (int64_t tick = 100; tick < last && wrong.empty(); ++tick) {
+                const bool hands = tick == 100;
+                PrimarySample14 s;
+                s.generation = 1, s.serial = uint32_t(tick);
+                s.seat[0] = seatOf(0, uint32_t(tick), hands ? 5 : 6, hands, pairs);
+                s.seat[1] = seatOf(1, uint32_t(tick), 5, false, none);
+                PrimarySeat14& his = *s.seat[0];
+                his.field = hands ? before : GameField{};
+                his.pose.phase = tick < wave ? 0 : tick == wave || tick == wave + first ? 1 : 2, his.pose.fieldActive = !hands;
+                his.counted = true, his.pieces = hands ? 6 : tick <= wave ? 8 : tick <= wave + first ? 4 : 0, his.chainGarbage = hands ? 0 : 10;
+                const bool ok = seen.observe(s, me, notice, o);
+                if (hands) continue;
+                const Player& q = o.player[0];
+                // (the own seat: in the last frames of the chain the floor of a field busy with a chain may hold the pair
+                //  later - never sooner)
+                const int64_t hand = tick + q.wait - 1, due = last + timing.nextFrames;
+                const bool right = me == 1 ? ok && q.phase == Phase::Land && tick + q.wait == last + 1
+                                           : ok && q.phase == Phase::Next && (tick < last - 30 ? hand == due : hand >= due);
+                if (!right) wrong = " (frame " + std::to_string(tick) + ", phase " + std::to_string(int(q.phase)) + ", wait " + std::to_string(q.wait) + ")";
+            }
+            const std::string what = me == 1 ? "the other seat's chain: shown running to the frame after its last busy one in every frame" + wrong
+                                             : "the own seat's chain: its next pair reckoned in the hands nextFrames after the last busy frame in every frame" + wrong;
+            check(wrong.empty(), what.c_str());
+        }
+    }
+    // The garbage of the other seat's chain, in a match over a network: sure in the frame the game has it so, from the
+    // start of the last wave of the chain (Timing::floatingConfirm: the chain ends with a piece of the 14th row over an
+    // empty 13th - later than its end; Timing::earlyConfirm: no piece above those its last wave erases - sooner) - in
+    // every frame from the pair put to the end of the chain, and after its end. Against the game's own player: at the
+    // end of the chain, as before.
+    {
+        const std::array<Pair, 3> none{}, pairs{Pair{Cell(1), Cell(1)}, Pair{Cell(3), Cell(3)}, Pair{Cell(4), Cell(4)}};
+        const Timing timing = primaryTiming14(false);
+        // (the pair upright on the fifth column, its pieces with those of colour 1 beside it on the sixth. floating: the
+        //  three on top of the sixth column, twelve high under a piece of its 14th row, clear, nothing falls, and that
+        //  piece is left over four empty rows. early: two pieces of the sixth column clear with a piece between them,
+        //  which falls a row; nothing is above them)
+        GameField floating, early;
+        for (int y = 0; y < 9; ++y) floating.f.set(4, y, Cell(y % 2 ? 2 : 3)), floating.f.set(5, y, Cell(y % 2 ? 3 : 2));
+        for (int y = 9; y < 12; ++y) floating.f.set(5, y, Cell(1));
+        floating.row14[5] = Cell(4);
+        for (int y = 0; y < 9; ++y) early.f.set(4, y, Cell(y % 2 ? 2 : 3)), early.f.set(5, y, Cell(y % 2 ? 3 : 2));
+        early.f.set(4, 9, Cell(1)), early.f.set(5, 9, Cell(1)), early.f.set(5, 10, Cell(4)), early.f.set(5, 11, Cell(1));
+        const auto pieces = [](const GameField& g) {
+            int n = 0;
+            for (int x = 0; x < W; ++x) n += std::popcount(unsigned(g.f.occupied().column(x))) + (g.row14[size_t(x)] != EMPTY);
+            return n;
+        };
+        for (int shape = 0; shape < 2; ++shape) {
+            const GameField& before = shape ? early : floating;
+            GameField end = before;
+            place(end, Placement{4, UP}, pairs[0]);
+            Wave w;
+            const bool waves = findWaveFor(end.f, w, Rules{}.clearCount);
+            const FieldBits erased = w.cleared | w.garbage;
+            const int frames = waves ? waveFramesOf(timing, end.f, erased) : 0;
+            if (waves) end.f.erase(erased), end.f.drop();
+            Wave more;
+            const int fall = floatingFall(end);
+            const bool fits = waves && !findWaveFor(end.f, more, Rules{}.clearCount) &&
+                              (shape ? fall == 0 && frames > timing.quickConfirm : fall > 0 && timing.floatingBase + timing.floatingPerRow * (fall - 1) > frames);
+            check(fits, shape ? "(the board of the last wave that has its garbage sure sooner)" : "(the board of the chain that has its garbage sure later)");
+            if (!fits) continue;
+            // (the pair in the hands in the frame 100, put in 101 having rested a frame; the wave from the frame `wave`, the
+            //  last busy frame `last` - the frame of the engine's check that finds nothing)
+            const int64_t wave = 100 + (timing.landFrames - 1) + timing.checkFrames, last = wave + frames;
+            const int64_t network = shape ? wave + timing.quickConfirm : wave + timing.floatingBase + timing.floatingPerRow * (fall - 1);
+            for (int net = 1; net >= 0; --net) {
+                const int64_t due = net ? network : last;
+                PrimaryObserver14 seen(Rules{}, timing);
+                ai::Observation o;
+                std::string wrong; // (the first frame reckoned otherwise)
+                for (int64_t tick = 100; tick < last + 40 && wrong.empty(); ++tick) {
+                    const bool hands = tick == 100, running = tick > 100 && tick <= last;
+                    PrimarySample14 s;
+                    s.generation = 1, s.serial = uint32_t(tick), s.overNetwork = net;
+                    s.seat[0] = seatOf(0, uint32_t(tick), hands ? 5 : 6, hands, pairs);
+                    s.seat[1] = seatOf(1, uint32_t(tick), 5, false, none);
+                    PrimarySeat14& his = *s.seat[0];
+                    his.field = hands ? before : end;
+                    his.pose.phase = !running ? 0 : tick < wave ? 0 : tick == wave ? 1 : 2, his.pose.fieldActive = running;
+                    his.counted = true, his.pieces = hands ? pieces(before) : tick <= wave ? pieces(before) + 2 : pieces(end);
+                    his.chainGarbage = running ? 10 : 0;
+                    // (the game's account of the garbage above the receiving seat: what the chain has sent, pending until
+                    //  the game has it sure)
+                    PrimarySeat14& mine = *s.seat[1];
+                    mine.trayKnown = true, mine.trayPending = hands || tick > due ? 0 : 10, mine.trayConfirmed = tick > due ? 10 : 0;
+                    if (!seen.observe(s, 1, std::array<int, 2>{0, 0}, o)) wrong = " (not observed in the frame " + std::to_string(tick) + ")";
+                    if (hands || tick > due || !wrong.empty()) continue;
+                    const int64_t sure = sureAt(o, 1, tick);
+                    if (sure != std::max(due, tick)) wrong = " (frame " + std::to_string(tick) + ": sure in " + std::to_string(sure) + ", not " + std::to_string(due) + ")";
+                }
+                const std::string what = std::string("the other seat's chain ") + (shape ? "whose last wave has nothing above what it erases" : "that ends with a piece of the 14th row over an empty 13th") +
+                                         (net ? ", over a network: its garbage sure as the game has it" : ", against the game's own player: its garbage sure at its end") + wrong;
+                check(wrong.empty(), what.c_str());
+            }
+        }
+    }
+    // The other seat's chain where two placements of its pair leave the board it ends in, with chains of different
+    // waves: the chain of the placement the pair was last read in (records of the real game: the pair's last pose in the
+    // hands, every such chain). And a wave whose first frame was not read: begun in the frame the wave before it ends
+    // in, when that is one of the frames not read (records of the real game: the counter read a few frames apart).
+    {
+        const std::array<Pair, 3> none{}, pairs{Pair{Cell(1), Cell(2)}, Pair{Cell(3), Cell(3)}, Pair{Cell(4), Cell(4)}};
+        const Timing timing = primaryTiming14(false);
+        // (three pieces of colour 1 in the first column, three of colour 2 in the second: the pair upright on the first,
+        //  the 1s clear and the 2 falls to the 2s - two waves; across both columns, all clear at once - one wave)
+        GameField before;
+        for (int y = 0; y < 3; ++y) before.f.set(0, y, Cell(1)), before.f.set(1, y, Cell(2));
+        for (int y = 0; y < 4; ++y) before.f.set(2, y, Cell(y % 2 ? 4 : 3));
+        before.f.set(3, 0, Cell(3));
+        const auto chainOf = [&](Placement at, GameField& g) {
+            g = before;
+            place(g, at, pairs[0]);
+            std::vector<int> frames;
+            Wave w;
+            while (findWaveFor(g.f, w, Rules{}.clearCount)) {
+                const FieldBits erased = w.cleared | w.garbage;
+                frames.push_back(waveFramesOf(timing, g.f, erased));
+                g.f.erase(erased);
+                if (!g.f.drop()) break;
+            }
+            return frames;
+        };
+        GameField end, endAcross;
+        const std::vector<int> upright = chainOf(Placement{0, UP}, end), across = chainOf(Placement{0, RIGHT}, endAcross);
+        const bool fits = upright.size() == 2 && across.size() == 1 && end == endAcross;
+        check(fits, "(the board two placements of the pair end in, with chains of two waves and of one)");
+        for (int shape = 0; fits && shape < 5; ++shape) {
+            // (0: put across, 1: upright, 2: upright, with the first frame of its second wave and the two after it not read;
+            //  3: as 2, the second wave begun a frame sooner than the first ends, the pieces the game counts read - they go
+            //  down PRIMARY_ERASE_SHOWN14 frames after a wave begins; 4: as 0, the seat's counter read standing for three
+            //  frames in its wave, the own one going on. The pair in the hands in the frame 100, put in 101 having rested a frame)
+            const bool acrossShape = shape == 0 || shape == 4;
+            const std::vector<int>& frames = acrossShape ? across : upright;
+            const int64_t wave = 100 + (timing.landFrames - 1) + timing.checkFrames;
+            const int64_t second = frames.size() > 1 ? wave + frames[0] - (shape == 3) : -1;
+            const int64_t last = frames.size() > 1 ? second + frames[1] : wave + frames[0];
+            const int64_t from = shape == 3 ? second + PRIMARY_ERASE_SHOWN14 : 101; // (the frames checked: from this one on)
+            PrimaryObserver14 seen(Rules{}, timing);
+            ai::Observation o;
+            std::string wrong; // (the first frame reckoned otherwise)
+            for (int64_t tick = 100; tick <= last && wrong.empty(); ++tick) {
+                if ((shape == 2 || shape == 3) && tick >= second && tick < second + 3) continue;
+                const bool standing = shape == 4 && tick > wave + 10 && tick <= wave + 13; // (read as in the frame wave + 10)
+                const bool hands = tick == 100;
+                PrimarySample14 s;
+                s.generation = 1, s.serial = uint32_t(tick);
+                s.seat[0] = seatOf(0, uint32_t(standing ? wave + 10 : tick), hands ? 5 : 6, hands, pairs);
+                s.seat[1] = seatOf(1, uint32_t(tick), 5, false, none);
+                PrimarySeat14& his = *s.seat[0];
+                his.field = hands ? before : end;
+                if (hands) his.pose.x = 0, his.pose.y = 12, his.pose.upper = false, his.pose.dir = acrossShape ? RIGHT : UP;
+                const bool begins = tick == wave || tick == second || ((shape == 2 || shape == 3) && tick == second + 3);
+                his.pose.phase = hands || tick < wave ? 0 : begins ? 1 : 2, his.pose.fieldActive = !hands;
+                his.chainGarbage = hands ? 0 : 10;
+                if (shape == 3) {
+                    const int64_t erased = (tick >= wave + PRIMARY_ERASE_SHOWN14) + (tick >= second + PRIMARY_ERASE_SHOWN14);
+                    his.counted = true, his.pieces = hands ? 11 : 13 - 4 * int(erased);
+                }
+                if (!seen.observe(s, 1, std::array<int, 2>{0, 0}, o)) wrong = " (not observed in the frame " + std::to_string(tick) + ")";
+                if (hands || tick < from || !wrong.empty()) continue;
+                const Player& q = o.player[0];
+                if (q.phase != Phase::Land || q.chain.chains != int(frames.size()) || q.wait != last + 1 - tick)
+                    wrong = " (frame " + std::to_string(tick) + ": " + std::to_string(q.chain.chains) + " waves, over in " + std::to_string(q.wait) +
+                            " frames, not " + std::to_string(last + 1 - tick) + ")";
+            }
+            const std::string what = std::string("the other seat's chain, of the pair ") +
+                                     (shape == 0 ? "last read across two columns: one wave, not the two of the first placement that ends so"
+                                      : shape == 1 ? "last read upright: two waves"
+                                      : shape == 2 ? "last read upright, the first frames of its second wave not read: that wave begun as the first ends"
+                                      : shape == 3 ? "last read upright, its second wave begun sooner and its first frames not read: begun as the pieces counted go down"
+                                                   : "last read across, its counter read standing for frames: over when it is, by the own counter") + wrong;
+            check(wrong.empty(), what.c_str());
+        }
+    }
+    // The garbage of the other seat's chain on its way to the seat: sure no sooner than it lands, as the game's ledger
+    // has it - seen on its way (the game's account: PrimarySeat14::trayFlying) 2 Timing::attackFlight frames after its wave
+    // began, Timing::attackOffset frames later when the sending seat had garbage in its own preview in the frame before,
+    // and landed Timing::attackFlight frames after that (records of the real game) -, in every frame from the pair put:
+    // after the end of the chain when it is sent with an offset first. Against the game's own player and over a network.
+    {
+        const std::array<Pair, 3> none{}, pairs{Pair{Cell(1), Cell(1)}, Pair{Cell(3), Cell(3)}, Pair{Cell(4), Cell(4)}};
+        const Timing timing = primaryTiming14(false);
+        // (the pair upright on two pieces of colour 1: four clear, nothing above them; 10 sent, 3 of it taken off the
+        //  sending seat's own preview where it had them)
+        GameField before, end;
+        before.f.set(0, 0, Cell(1)), before.f.set(0, 1, Cell(1)), before.f.set(1, 0, Cell(2)), before.f.set(2, 0, Cell(3));
+        end = before;
+        place(end, Placement{0, UP}, pairs[0]);
+        Wave w;
+        const bool waves = findWaveFor(end.f, w, Rules{}.clearCount);
+        const int frames = waves ? waveFramesOf(timing, end.f, w.cleared | w.garbage) : 0;
+        const int early = waves ? earlyConfirmFrames(end.f, w.cleared | w.garbage, timing) : -1;
+        if (waves) end.f.erase(w.cleared | w.garbage), end.f.drop();
+        const int64_t wave = 100 + (timing.landFrames - 1) + timing.checkFrames, last = wave + frames;
+        const bool fits = waves && early >= 0 && wave + 2 * timing.attackFlight < last && wave + timing.attackOffset + 2 * timing.attackFlight > last;
+        check(fits, "(the board of a chain of one wave whose garbage lands before its end, and after it when sent with an offset)");
+        for (int owed = 0; fits && owed < 2; ++owed)
+            for (int net = 1; net >= 0; --net) {
+                const int64_t rise = wave + (owed ? timing.attackOffset : 0) + timing.attackFlight, lands = rise + timing.attackFlight;
+                const int sent = owed ? 7 : 10;
+                const int64_t due = std::max(lands, net ? wave + early : last);
+                PrimaryObserver14 seen(Rules{}, timing);
+                ai::Observation o;
+                std::string wrong;
+                for (int64_t tick = 100; tick < lands + 5 && wrong.empty(); ++tick) {
+                    const bool hands = tick == 100, running = tick > 100 && tick <= last;
+                    PrimarySample14 s;
+                    s.generation = 1, s.serial = uint32_t(tick), s.overNetwork = net;
+                    s.seat[0] = seatOf(0, uint32_t(tick), hands ? 5 : 6, hands, pairs);
+                    s.seat[1] = seatOf(1, uint32_t(tick), 5, false, none);
+                    PrimarySeat14& his = *s.seat[0];
+                    his.field = hands ? before : end;
+                    if (hands) his.pose.x = 0, his.pose.y = 12, his.pose.upper = false, his.pose.dir = UP;
+                    his.pose.phase = !running || tick < wave ? 0 : tick == wave ? 1 : 2, his.pose.fieldActive = running;
+                    his.counted = true, his.pieces = hands ? 4 : tick <= wave ? 6 : 2, his.chainGarbage = running ? 10 : 0;
+                    his.trayKnown = true, his.trayConfirmed = owed && tick < wave + timing.attackOffset ? 3 : 0;
+                    PrimarySeat14& mine = *s.seat[1];
+                    mine.trayKnown = true;
+                    mine.trayFlying = tick >= rise && tick < lands ? sent : 0;
+                    mine.trayPending = tick >= lands && tick <= last ? sent : 0, mine.trayConfirmed = tick >= lands && tick > last ? sent : 0;
+                    if (!seen.observe(s, 1, std::array<int, 2>{0, 0}, o)) wrong = " (not observed in the frame " + std::to_string(tick) + ")";
+                    if (hands || tick >= due || !wrong.empty()) continue;
+                    const int64_t sure = landedSureAt(o, 1, tick);
+                    if (sure != due) wrong = " (frame " + std::to_string(tick) + ": sure in " + std::to_string(sure) + ", not " + std::to_string(due) + ")";
+                }
+                const std::string what = std::string("the other seat's chain, its garbage ") + (owed ? "sent with an offset first" : "sent at once") +
+                                         (net ? ", over a network" : ", against the game's own player") + ": sure when it has landed" + wrong;
+                check(wrong.empty(), what.c_str());
+            }
+    }
+    // The other seat's chain of two waves with garbage in its own preview that the first wave's garbage does not take
+    // off: the last wave takes the rest off first, and what it sends lands Timing::attackOffset frames later - known
+    // from the waves still to come before the last begins (each wave's garbage, from its points, the pool and the rate,
+    // takes off the sending seat's preview Timing::attackOffset frames after the wave began: records of the real game,
+    // 49 of 49 chains of two waves or more that no garbage of the other seat came into). Against the game's own player
+    // and over a network.
+    {
+        const std::array<Pair, 3> none{}, pairs{Pair{Cell(1), Cell(2)}, Pair{Cell(3), Cell(3)}, Pair{Cell(4), Cell(4)}};
+        const Timing timing = primaryTiming14(false);
+        // (colour 2 under three of colour 1, two of colour 2 beside: the pair, 1 under 2, clears the four of colour 1
+        //  and its 2 falls onto the other three)
+        GameField before, put, mid;
+        before.f.set(0, 0, Cell(2)), before.f.set(0, 1, Cell(1)), before.f.set(0, 2, Cell(1)), before.f.set(0, 3, Cell(1));
+        before.f.set(1, 0, Cell(2)), before.f.set(1, 1, Cell(2));
+        put = before;
+        place(put, Placement{0, UP}, pairs[0]);
+        mid = put;
+        Wave w;
+        std::array<int, 2> frames{};
+        bool waves = true;
+        for (int k = 0; k < 2 && waves; ++k) {
+            waves = findWaveFor(mid.f, w, Rules{}.clearCount);
+            if (!waves) break;
+            frames[size_t(k)] = waveFramesOf(timing, mid.f, w.cleared | w.garbage);
+            mid.f.erase(w.cleared | w.garbage), mid.f.drop();
+        }
+        waves = waves && !findWaveFor(mid.f, w, Rules{}.clearCount);
+        const int64_t first = 100 + (timing.landFrames - 1) + timing.checkFrames, second = first + frames[0], last = second + frames[1];
+        // (points 40 and 320, rate 70, nothing pooled before: the first wave makes nothing, the second 5 - 3 taken off
+        //  the preview of 3, 2 sent)
+        const int64_t rise = second + timing.attackOffset + timing.attackFlight, lands = rise + timing.attackFlight;
+        const bool fits = waves && lands > last && second + 2 * timing.attackFlight < last;
+        check(fits, "(the board of a chain of two waves whose garbage, sent with an offset first, lands after its end)");
+        for (int net = 1; fits && net >= 0; --net) {
+            PrimaryObserver14 seen(Rules{}, timing);
+            ai::Observation o;
+            std::string wrong;
+            for (int64_t tick = 100; tick < lands + 5 && wrong.empty(); ++tick) {
+                const bool hands = tick == 100, running = tick > 100 && tick <= last;
+                PrimarySample14 s;
+                s.generation = 1, s.serial = uint32_t(tick), s.overNetwork = net;
+                s.seat[0] = seatOf(0, uint32_t(tick), hands ? 5 : 6, hands, pairs);
+                s.seat[1] = seatOf(1, uint32_t(tick), 5, false, none);
+                PrimarySeat14& his = *s.seat[0];
+                his.field = hands ? before : mid; // (the board has the end of the chain from the frame the pair is put)
+                if (hands) his.pose.x = 0, his.pose.y = 12, his.pose.upper = false, his.pose.dir = UP;
+                his.pose.phase = !running || tick < first ? 0 : tick == first || tick == second ? 1 : 2, his.pose.fieldActive = running;
+                his.counted = true, his.pieces = hands ? 6 : tick <= first ? 8 : tick <= second ? 4 : 0, his.chainGarbage = running ? 5 : 0;
+                his.trayKnown = true, his.trayConfirmed = tick < second + timing.attackOffset ? 3 : 0;
+                his.score = PrimaryScore14{tick < first ? 0u : tick < second ? 40u : 360u, tick < first ? 0u : tick < second ? 40u : 10u,
+                                           tick < first ? 0u : tick < second ? 40u : 320u};
+                PrimarySeat14& mine = *s.seat[1];
+                mine.trayKnown = true;
+                mine.trayFlying = tick >= rise && tick < lands ? 2 : 0;
+                mine.trayPending = tick >= lands && tick <= last ? 2 : 0, mine.trayConfirmed = tick >= lands && tick > last ? 2 : 0;
+                if (!seen.observe(s, 1, std::array<int, 2>{0, 0}, o)) wrong = " (not observed in the frame " + std::to_string(tick) + ")";
+                if (hands || tick >= lands || !wrong.empty()) continue;
+                const int64_t sure = landedSureAt(o, 1, tick);
+                if (sure != lands) wrong = " (frame " + std::to_string(tick) + ": sure in " + std::to_string(sure) + ", not " + std::to_string(lands) + ")";
+            }
+            const std::string what = std::string("the other seat's chain of two waves, garbage in its preview its first wave does not take off") +
+                                     (net ? ", over a network" : ", against the game's own player") + ": what its last wave sends sure when it lands" + wrong;
+            check(wrong.empty(), what.c_str());
+        }
+    }
+    // Both seats in a chain of two waves, the seat's own a little sooner: the garbage of its last wave, after taking off
+    // the 3 in its own preview, goes into the other seat's preview before that seat's last wave begins, which then takes
+    // that off first and sends the rest Timing::attackOffset frames later - known before the seat's garbage is seen on
+    // its way (records of the real game: as the other seat's first wave began, 95 of 97 chains of two waves or more,
+    // the other two where the seat's own pair was put after that).
+    {
+        const std::array<Pair, 3> pairs{Pair{Cell(1), Cell(2)}, Pair{Cell(3), Cell(3)}, Pair{Cell(4), Cell(4)}};
+        const Timing timing = primaryTiming14(false);
+        GameField before, mid;
+        before.f.set(0, 0, Cell(2)), before.f.set(0, 1, Cell(1)), before.f.set(0, 2, Cell(1)), before.f.set(0, 3, Cell(1));
+        before.f.set(1, 0, Cell(2)), before.f.set(1, 1, Cell(2));
+        mid = before;
+        place(mid, Placement{0, UP}, pairs[0]);
+        Wave w;
+        std::array<int, 2> frames{};
+        bool waves = true;
+        for (int k = 0; k < 2 && waves; ++k) {
+            waves = findWaveFor(mid.f, w, Rules{}.clearCount);
+            if (!waves) break;
+            frames[size_t(k)] = waveFramesOf(timing, mid.f, w.cleared | w.garbage);
+            mid.f.erase(w.cleared | w.garbage), mid.f.drop();
+        }
+        // (each seat's chain from the frame its pair is put: `put`; the seat's own 60 frames sooner)
+        const int64_t mine0 = 100, his0 = 160, land = (timing.landFrames - 1) + timing.checkFrames;
+        const auto second = [&](int64_t put) { return put + land + frames[0]; };
+        const auto lastOf = [&](int64_t put) { return second(put) + frames[1]; };
+        // (the seat's own: 40 and 320 points, 5 made, 3 taken off its preview, 2 seen on its way to the other seat
+        //  Timing::attackFlight frames after that offset and landed Timing::attackFlight frames later; the other
+        //  seat's: 5 made by its last wave, 2 taken off, 3 sent Timing::attackFlight frames after that offset)
+        const int64_t sent = second(mine0) + timing.attackOffset + timing.attackFlight, arrived = sent + timing.attackFlight;
+        const int64_t rise = second(his0) + timing.attackOffset + timing.attackFlight, lands = rise + timing.attackFlight;
+        const bool fits = waves && sent < second(his0) && lands > lastOf(his0) && second(his0) + 2 * timing.attackFlight < lastOf(his0);
+        check(fits, "(two chains of two waves, the own sending into the other's preview before its last wave)");
+        const auto chaining = [&](PrimarySeat14& seat, int64_t tick, int64_t put) {
+            const bool hands = tick <= put, running = tick > put && tick <= lastOf(put);
+            const int64_t first = put + land, two = second(put);
+            seat.field = hands ? before : mid;
+            if (hands) seat.pose.x = 0, seat.pose.y = 12, seat.pose.upper = false, seat.pose.dir = UP;
+            seat.pose.phase = !running || tick < first ? 0 : tick == first || tick == two ? 1 : 2, seat.pose.fieldActive = running;
+            seat.counted = true, seat.pieces = hands ? 6 : tick <= first ? 8 : tick <= two ? 4 : 0, seat.chainGarbage = running ? 5 : 0;
+            seat.score = PrimaryScore14{tick < first ? 0u : tick < two ? 40u : 360u, tick < first ? 0u : tick < two ? 40u : 10u,
+                                        tick < first ? 0u : tick < two ? 40u : 320u};
+            seat.trayKnown = true;
+        };
+        for (int net = 1; fits && net >= 0; --net) {
+            PrimaryObserver14 seen(Rules{}, timing);
+            ai::Observation o;
+            std::string wrong;
+            for (int64_t tick = mine0; tick < lands + 5 && wrong.empty(); ++tick) {
+                PrimarySample14 s;
+                s.generation = 1, s.serial = uint32_t(tick), s.overNetwork = net;
+                s.seat[0] = seatOf(0, uint32_t(tick), tick <= his0 ? 5 : 6, tick <= his0, pairs);
+                s.seat[1] = seatOf(1, uint32_t(tick), tick <= mine0 ? 5 : 6, tick <= mine0, pairs);
+                PrimarySeat14& his = *s.seat[0];
+                PrimarySeat14& mine = *s.seat[1];
+                chaining(his, tick, his0), chaining(mine, tick, mine0);
+                // (the other seat's chain counted bigger by the game than the seat's own, so that some of it is left
+                //  to come after what the seat's own chain still makes takes off its preview: only the frame it lands
+                //  in is looked at)
+                if (his.chainGarbage) his.chainGarbage = 12;
+                his.trayFlying = tick >= sent && tick < arrived ? 2 : 0;
+                his.trayConfirmed = tick >= arrived && tick < second(his0) + timing.attackOffset ? 2 : 0;
+                mine.trayConfirmed = tick < second(mine0) + timing.attackOffset ? 3 : tick >= lands ? 3 : 0;
+                mine.trayFlying = tick >= rise && tick < lands ? 3 : 0;
+                if (!seen.observe(s, 1, std::array<int, 2>{0, 0}, o)) wrong = " (not observed in the frame " + std::to_string(tick) + ")";
+                // (the garbage the other seat's chain is still to send, as it is told to the AI: landing in `lands` - the
+                //  AI's own reading would play the seat's own chain against it, so the landing told is looked at)
+                if (tick <= his0 || tick >= rise || !wrong.empty()) continue;
+                const Incoming& in = o.player[1].incoming;
+                int64_t told = -1;
+                for (int k = 0; k < in.flyCount; ++k) told = std::max<int64_t>(told, in.fly[size_t(k)].at - o.frame + tick);
+                if (told != lands) wrong = " (frame " + std::to_string(tick) + ": told to land in " + std::to_string(told) + ", not " + std::to_string(lands) + ")";
+            }
+            const std::string what = std::string("both seats in a chain, the own garbage going into the other seat's preview before its last wave") +
+                                     (net ? ", over a network" : ", against the game's own player") + ": what the other's last wave sends told to land when it does" + wrong;
+            check(wrong.empty(), what.c_str());
+        }
+    }
+    // Garbage seen on its way to the seat (the game's account: PrimarySeat14::trayFlying) when the chain that sent it is
+    // over before it lands: sure when it lands - records of the real game: Timing::attackFlight frames after it is first
+    // seen on its way (251 of 257) -, not at the end of the chain. Against the game's own player and over a network.
+    {
+        const std::array<Pair, 3> none{}, pairs{Pair{Cell(1), Cell(1)}, Pair{Cell(3), Cell(3)}, Pair{Cell(4), Cell(4)}};
+        const Timing timing = primaryTiming14(false);
+        // (the pair upright on two pieces of colour 1: four clear, nothing above them)
+        GameField before, end;
+        before.f.set(0, 0, Cell(1)), before.f.set(0, 1, Cell(1)), before.f.set(1, 0, Cell(2)), before.f.set(2, 0, Cell(3));
+        end = before;
+        place(end, Placement{0, UP}, pairs[0]);
+        Wave w;
+        const bool waves = findWaveFor(end.f, w, Rules{}.clearCount);
+        const int frames = waves ? waveFramesOf(timing, end.f, w.cleared | w.garbage) : 0;
+        if (waves) end.f.erase(w.cleared | w.garbage), end.f.drop();
+        check(waves, "(the board of a chain of one wave)");
+        const int64_t wave = 100 + (timing.landFrames - 1) + timing.checkFrames, last = wave + frames;
+        const int64_t rise = last - 7, lands = rise + timing.attackFlight; // (seen on its way 7 frames before the end)
+        for (int net = 1; waves && net >= 0; --net) {
+            PrimaryObserver14 seen(Rules{}, timing);
+            ai::Observation o;
+            std::string wrong;
+            for (int64_t tick = 100; tick < lands + 5 && wrong.empty(); ++tick) {
+                const bool hands = tick == 100, running = tick > 100 && tick <= last;
+                PrimarySample14 s;
+                s.generation = 1, s.serial = uint32_t(tick), s.overNetwork = net;
+                s.seat[0] = seatOf(0, uint32_t(tick), hands ? 5 : 6, hands, pairs);
+                s.seat[1] = seatOf(1, uint32_t(tick), 5, false, none);
+                PrimarySeat14& his = *s.seat[0];
+                his.field = hands ? before : end;
+                if (hands) his.pose.x = 0, his.pose.y = 12, his.pose.upper = false, his.pose.dir = UP;
+                his.pose.phase = !running || tick < wave ? 0 : tick == wave ? 1 : 2, his.pose.fieldActive = running;
+                his.chainGarbage = running ? 10 : 0;
+                PrimarySeat14& mine = *s.seat[1];
+                mine.trayKnown = true, mine.trayPending = 0;
+                mine.trayFlying = tick >= rise && tick < lands ? 10 : 0, mine.trayConfirmed = tick >= lands ? 10 : 0;
+                if (!seen.observe(s, 1, std::array<int, 2>{0, 0}, o)) wrong = " (not observed in the frame " + std::to_string(tick) + ")";
+                if (tick < rise || tick >= lands || !wrong.empty()) continue;
+                const int64_t sure = landedSureAt(o, 1, tick);
+                if (sure != lands) wrong = " (frame " + std::to_string(tick) + ": sure in " + std::to_string(sure) + ", not " + std::to_string(lands) + ")";
+            }
+            const std::string what = std::string("garbage seen on its way when the chain that sent it is over before it lands") +
+                                     (net ? ", over a network" : ", against the game's own player") + ": sure when it lands" + wrong;
+            check(wrong.empty(), what.c_str());
+        }
+    }
+    // A chain the model does not play (a board it does not end in), of the own seat: its next pair reckoned in the hands
+    // no sooner than the quickest wave after the field last began to clear - the last wave of a chain may be one (records
+    // of the real game: 55 frames, 184 of 818 last waves) - and Timing::nextFrames after it.
+    {
+        const std::array<Pair, 3> none{}, pairs{Pair{Cell(1), Cell(2)}, Pair{Cell(3), Cell(3)}, Pair{Cell(4), Cell(4)}};
+        const std::array<int, 2> notice{0, 0};
+        const Timing timing = primaryTiming14(false);
+        GameField before;
+        for (int y = 0; y < 3; ++y) before.f.set(0, y, Cell(2)), before.f.set(0, y + 3, Cell(1));
+        PrimaryObserver14 seen(Rules{}, timing);
+        ai::Observation o;
+        bool ok = true;
+        const int64_t cleared = 100 + (timing.landFrames - 1) + timing.checkFrames;
+        for (const int64_t tick : {int64_t(100), int64_t(101), cleared}) {
+            PrimarySample14 s;
+            s.generation = 1, s.serial = uint32_t(tick);
+            s.seat[0] = seatOf(0, uint32_t(tick), tick == 100 ? 5 : 6, tick == 100, pairs);
+            s.seat[1] = seatOf(1, uint32_t(tick), 5, false, none);
+            PrimarySeat14& mine = *s.seat[0];
+            mine.field = before;
+            mine.pose.phase = tick == cleared ? 1 : 0, mine.pose.fieldActive = tick > 100;
+            mine.counted = true, mine.pieces = tick == 100 ? 6 : 8, mine.chainGarbage = tick == 100 ? 0 : 10;
+            ok = seen.observe(s, 0, notice, o) && ok;
+        }
+        const std::string what = "the own seat's chain the model does not play: its next pair no sooner than the quickest wave and nextFrames (wait " +
+                                 std::to_string(o.player[0].wait) + ")";
+        check(ok && o.player[0].phase == Phase::Next && cleared + o.player[0].wait - 1 == cleared + timing.waveQuick + timing.nextFrames, what.c_str());
     }
     // The frame counts the AI reckons with on the real game with the cancels (what is left of the other model's rules):
     // a round played with them is the one the AI plays when shown the round itself.
@@ -1427,12 +2108,16 @@ int main(int argc, char** argv) {
             s.seat[0] = seatOf(0, 301, 6, false, pairs), s.seat[1] = seatOf(1, 301, 5, true, pairs);
             s.seat[0]->field = after;
             ok = seen.observe(s, 1, notice, o) && ok;
-            right = right && ok && o.player[0].phase == Phase::Land && o.player[0].wait == timing.split[fall] + timing.landFrames - 1;
+            // (records of the real game: the field busy split + 14 frames after the pair left the hands, the frame marked 8 two
+            //  frames later, the engine's check that finds nothing a frame after that - Phase::Land ends with that check)
+            right = right && ok && o.player[0].phase == Phase::Land &&
+                    o.player[0].wait == timing.split[fall] + timing.splitLandFrames + timing.checkFrames + 1;
         }
         check(right, "a pair whose piece falls apart: its next pair is reckoned to come without the frames of that fall");
     }
-    // ... and one whose falling piece fires a chain: the chain's first wave begins after that fall and the landing, its
-    // end as many frames later (the board read has the end of the chain, the placement told by the chain that ends in it)
+    // ... and one whose falling piece fires a chain: the chain's first wave begins after that fall and the landing
+    // (records of the real game: Timing::checkFrames after the landing), its end as many frames later (the board read has
+    // the end of the chain, the placement told by the chain that ends in it)
     {
         const std::array<Pair, 3> pairs{{{Cell(1), Cell(2)}, {Cell(3), Cell(4)}, {Cell(2), Cell(3)}}};
         const std::array<int, 2> notice{0, 0};
@@ -1460,7 +2145,7 @@ int main(int argc, char** argv) {
             s.seat[0]->field = core.field;
             ok = seen.observe(s, 1, notice, o) && ok;
             right = right && ok && chain.chains == 1 && o.player[0].phase == Phase::Land && o.player[0].chain.chains == 1 &&
-                    o.player[0].wait == 1 + timing.split[fall] + timing.landFrames - 1 + chain.frames;
+                    o.player[0].wait == timing.split[fall] + timing.splitLandFrames + 1 + timing.checkFrames + chain.frames;
         }
         check(right, "a pair whose piece falls apart and fires a chain: its first wave is reckoned to begin without the frames of that fall");
     }
@@ -1472,6 +2157,7 @@ int main(int argc, char** argv) {
         check(testPrimaryGenerationChange(me), "a new binding drops the old seat's buttons and waits for a new observation");
         check(testPrimaryDelayChange(me), "changing the input delay keeps the round and its preview history");
     }
+    check(testNetworkFromSample(), "a match over a network read once as a round begins, kept for the round, read again for the next");
     check(testLentPadSentAgain(), "the pad lent to a press by hand and given back: the same buttons as before are not sent again");
     check(testReleaseSentAgain(), "a release not sent while the seats are not read: not sent again");
     check(testPressShared(), "the play's buttons with buttons for the menus held: not told as held back, or not as the pad took them");
@@ -1757,6 +2443,62 @@ int main(int argc, char** argv) {
         ok = feed(false, true, 12);
         check(ok && o.busyLeft[1] >= 1 && o.busyChain[1], "the own seat's chain: busy with a chain");
     }
+    for (int falls : {0, 1})
+    for (int amount : {7, 30}) {
+        // Garbage falling on a seat (marked 10): the next pair is in the hands quietFrames after the last frame of the
+        // fall, which lasts Timing::garbageFrames from its first frame - by the board's columns before it, the pieces
+        // each column has more and the garbage the fall took from above the field (records of the real game: 580 falls
+        // of 581). Counted from the first frame of the fall, not 11 frames from every frame of it.
+        // As other records of the real game were read (243 falls, 62 frames each on average): the frame each frame of the fall
+        // shows the next pair in (its counter and the wait shown) against the frame the pair comes in - 60 frames off on
+        // average there, none off here.
+        const Timing timing = primaryTiming14(true);
+        PrimaryObserver14 seen(Rules{}, timing);
+        ai::Observation o;
+        const std::array<Pair, 3> pairs{{{Cell(1), Cell(2)}, {Cell(3), Cell(4)}, {Cell(2), Cell(3)}}};
+        const std::array<int, 2> notice{0, 0};
+        const int me = 1;
+        uint32_t tick = 500;
+        const auto feed = [&](bool operating, bool active, uint32_t phase, int fallen, int above) {
+            PrimarySample14 sample;
+            sample.generation = 1;
+            sample.seat[size_t(1 - falls)] = seatOf(1 - falls, tick, 4, true, pairs);
+            PrimarySeat14 s = seatOf(falls, tick, operating ? 4 : 5, operating, pairs);
+            s.pose.fieldActive = active, s.pose.phase = phase;
+            if (!operating) s.field.f.set(2, 0, Cell(1)), s.field.f.set(2, 1, Cell(2));
+            s.counted = s.columnsKnown = s.trayKnown = true;
+            const int board = operating ? 0 : 2;
+            s.pieces = board + fallen, s.garbagePieces = fallen;
+            for (size_t x = 0; x < 6; ++x) s.columnPieces[x] = uint8_t((x == 2 ? board : 0) + fallen / 6 + (fallen % 6 && x == 4 ? 1 : 0));
+            s.trayConfirmed = above;
+            sample.seat[size_t(falls)] = s;
+            ++tick;
+            return seen.observe(sample, me, notice, o);
+        };
+        bool ok = feed(true, false, 0, 0, amount) && feed(true, false, 0, 0, amount);
+        for (int k = 0; k < 20; ++k) ok = feed(false, true, 0, 0, amount) && ok;
+        ok = feed(false, true, 8, 0, amount) && ok;
+        int heights[W]{0, 0, 2, 0, 0, 0}, placed[W]{};
+        for (int x = 0; x < W; ++x) placed[x] = amount / 6 + (amount % 6 && x == 4 ? 1 : 0);
+        const int fall = timing.garbageFrames(heights, placed, amount);
+        bool good = true;
+        const int64_t first = tick, comes = first + fall + seen.quietFrames; // (the frame the next pair comes in, as the counter has it)
+        int64_t off = 0, offMost = 0;
+        for (int k = 0; k < fall; ++k) {
+            ok = feed(false, true, 10, amount, 0) && ok;
+            const int left = fall + seen.quietFrames - k;
+            const int64_t miss = std::llabs(int64_t(tick - 1) + o.player[size_t(falls)].wait - comes);
+            off += miss, offMost = std::max(offMost, miss);
+            good = good && o.player[size_t(falls)].phase == Phase::Next && o.player[size_t(falls)].wait == left &&
+                   (falls != me || o.busyLeft[size_t(me)] == left - timing.nextFrames);
+        }
+        ok = feed(false, false, 0, amount, 0) && ok;
+        std::cout << "garbage " << amount << " falling on seat " << falls << ": " << fall << " frames, the next pair's frame off by "
+                  << double(off) / fall << " on average, " << offMost << " at most\n";
+        check(ok && good && o.player[size_t(falls)].wait == seen.quietFrames && fall > 0 && off == 0,
+              falls == me ? "garbage falling on the own seat: its next pair counted from the first frame of the fall"
+                          : "garbage falling on the other seat: its next pair counted from the first frame of the fall");
+    }
     {
         // The other seat not read: shown as it was last read for up to 120 frames, then nothing is shown.
         const std::array<Pair, 3> pairs{{{Cell(1), Cell(2)}, {Cell(3), Cell(4)}, {Cell(2), Cell(3)}}};
@@ -1912,9 +2654,11 @@ int main(int argc, char** argv) {
         check(agent.begun == 2 && player.rounds == 2, "the player: the counter gone back - the next round is begun");
     }
     {
-        // The other seat's chain the model does not play: over no sooner than a wave after the field began to clear.
+        // The other seat's chain the model does not play: over no sooner than a wave after the field began to clear - the
+        // quickest, as the last wave of a chain may be (records of the real game: Timing::waveQuick from its first frame
+        // marked 1 to the frame marked 8; the chain over in the frame after that).
         const Timing timing = primaryTiming14(true);
-        const int wave = timing.waveFrames(1);
+        const int wave = timing.waveQuick + 1;
         PrimaryObserver14 seen(Rules{}, timing);
         ai::Observation o;
         const std::array<Pair, 3> pairs{{{Cell(1), Cell(2)}, {Cell(3), Cell(4)}, {Cell(2), Cell(3)}}};
@@ -1957,7 +2701,8 @@ int main(int argc, char** argv) {
         check(in.confirmed == 3 && in.pending == 2 + 6, "... the seat's own chain cancels 4 of them - 2 there, still 6 to come");
     }
     {
-        // A pair that lay long before it locked: the next pair no sooner than Timing::lockWait and nextFrames after the lock.
+        // A pair that lay long before it locked: the next pair no sooner than Timing::lockWait, the check (checkFrames) and
+        // nextFrames after the lock.
         const Timing timing = primaryTiming14(true);
         PrimaryObserver14 seen(Rules{}, timing);
         ai::Observation o;
@@ -1976,8 +2721,8 @@ int main(int argc, char** argv) {
         bool ok = true;
         for (int k = 0; k < 30; ++k) ok = feed(true) && ok;
         ok = feed(false) && ok;
-        check(ok && o.self().phase == Phase::Next && o.self().wait == timing.lockWait + timing.nextFrames,
-              "a pair that lay long before it locked: its next pair Timing::lockWait and nextFrames after the lock");
+        check(ok && o.self().phase == Phase::Next && o.self().wait == timing.lockWait + timing.checkFrames + timing.nextFrames,
+              "a pair that lay long before it locked: its next pair Timing::lockWait, checkFrames and nextFrames after the lock");
     }
     {
         // The other seat's pair lying: shown with the frames it has lain, as the engine counts them.
