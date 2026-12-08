@@ -86,7 +86,7 @@ jobs:
           check "x3 x3" 2f5d5f02712a5c2d --a x3 --b x3 || ok=1
           check "x3 random" 14c4009f9860b018 --a x3 --b random || ok=1
           check "x3 x3 old" 4b8ae75d36e4b67d --a x3 --b x3 $old || ok=1
-          check "x3 x3 hold" 0c47b2fe35ffc351 --a x3 --b x3 --param-a x3BuildHold=1 || ok=1
+          check "x3 x3 hold" c47b2fe35ffc351 --a x3 --b x3 --param-a x3BuildHold=1 || ok=1
           exit $ok
 
       - name: Self tests of the game
