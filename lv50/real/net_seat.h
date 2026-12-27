@@ -185,7 +185,10 @@ enum : uint32_t {
     FALL_WORLD = 16,    // World の作り手が、当てにならないと言った
     FALL_MISSED = 32,   // 出た組に決定が無いまま、組が動いて見えた事が1局に missedLimit 回（組が出る前の段階の読み落とし）
     FALL_ROOM = 64,     // 考える糸が始められない・続けられない
+    FALL_DEAD = 128,    // 考える部屋から答えが来ないまま（④）の組が、deadLimit 組続いた
 };
+// Lv50 が本当に打てない合図。これだけで控えに替わる。ほかの合図は記録に残すだけで、席は打ち続ける（次の組の根から自分で立て直る）。
+constexpr uint32_t FALL_LEAVE = FALL_RULES | FALL_ROOM | FALL_DEAD;
 
 enum class From { Current = 1, Held = 2, Policy = 3, Lowest = 4, Older = 5, Lv39 = 6 };
 
@@ -256,7 +259,7 @@ struct Config {
     std::shared_ptr<Stats> stats;        // 空：席が自分で持つ
     int minTrials = 0, minDepth = 32;    // 「深い答え」の線
     bool see = true;      // 観測に、窓の先の組やおじゃまの列の順が入っていれば使う（読み取りの設定が入の時だけ入ってくる。切の時は何も変わらない）
-    int shallowLimit = 2, slowLimit = 2, missedLimit = 2;
+    int shallowLimit = 2, slowLimit = 2, missedLimit = 2, deadLimit = 3;
     int missedWait = 1;    // 決め直す時、深い答えの用意が無ければ、下を押したまま待つフレームの上限
     int airFrames = 0;     // 空中の引き直しを待つ上限フレーム（0：しない）
     bool airSwitch = true; // false：数えるだけで手は替えない
@@ -618,7 +621,7 @@ public:
         predicted_ = Predicted{};
         pendingValid_ = false;
         fallback_ = 0;
-        shallow_ = slow_ = 0;
+        shallow_ = slow_ = dead_ = unlike_ = 0;
         refused_ = false;
         setup_ = nullptr; // （古い Setup は、部屋が指しているかもしれないので捨てない）
         used_ = room_->counts(), usedAt_ = 0;
@@ -779,6 +782,8 @@ protected:
         // （②' は見えない組を引いて深く読んだ答えなので、浅い答えには数えない。数は stats の from[5] と記録に残る）
         // （今の根をもう読み切っている時も数えない：どこへ置いても負けが確定した組は、試行0で読み終わる）
         if ((from == From::Policy || from == From::Lowest) && !readOut_ && ++shallow_ >= config_.shallowLimit) signal(FALL_SHALLOW);
+        if (from != From::Lowest || readOut_) dead_ = 0;
+        else if (++dead_ >= config_.deadLimit) signal(FALL_DEAD);
         airPair_ = -1;
         if (config_.airFrames > 0 && rooted && !refused_ && id >= 0 && (from == From::Older || from == From::Policy || from == From::Lowest)) {
             airPair_ = chosenPair_, airLeft_ = config_.airFrames, airMark_ = chosenMark, airKind_ = from == From::Older ? 0 : 1, airSince_ = o.frame;
@@ -790,7 +795,7 @@ protected:
         if (reading_) {
             airPair_ = chosenPair_, airLeft_ = config_.airRead, airMark_ = chosenMark, airSince_ = o.frame, rivalMoves_ = o.opponent().moves, need_.fill(0), differed_ = false;
             airFrom_ = answerTicket_ == ticket_ ? depth : config_.minDepth;
-            airSeen_ = markSeen(o);
+            airSeen_ = markSeen(o), airBlind_ = from == From::Lowest;
             std::lock_guard<std::mutex> g(config_.stats->lock);
             ++config_.stats->moreWatched;
         }
@@ -1049,9 +1054,13 @@ private:
         if (refused_) return;
         if (o.ownTsumo) { // 両席は同じ列を引く前提
             const size_t n = std::min(o.tsumo.pairs.size(), o.tsumo1.pairs.size());
-            for (size_t i = checked_; i < n; ++i)
-                if (o.tsumo.pairs[i].axis != o.tsumo1.pairs[i].axis || o.tsumo.pairs[i].child != o.tsumo1.pairs[i].child) return refuse("両席の組の列が違う");
-            checked_ = n;
+            size_t i = std::min(checked_, n); // （先の組の読み取りを切った時や、読み直した時は、知っている列が短くなる）
+            for (; i < n; ++i)
+                if (o.tsumo.pairs[i].axis != o.tsumo1.pairs[i].axis || o.tsumo.pairs[i].child != o.tsumo1.pairs[i].child) break;
+            checked_ = i;
+            // （1フレームだけの読み違いは、次のフレームで直る。続けて違った時だけ、規則違いにする）
+            if (i == n) unlike_ = 0;
+            else if (++unlike_ >= 2) return refuse("両席の組の列が違う");
         }
         if (setup_ && sameRules(setup_->rules, o.rules)) return;
         std::string why;
@@ -1432,6 +1441,7 @@ private:
         const room::Answer& a = held_.last; // （前の根の深い控えは、相手が動く前の値なので使わない）
         const bool mine = !corrected && held_.hasLast && a.ticket == ticket_ && a.mark.samePlace(airMark_) && a.count > 0;
         bool turned = false;
+        if (mine && a.trials >= config_.minTrials && depthOf(a) >= config_.minDepth) dead_ = 0; // （遅れただけで、この組の答えは来た）
         if (inHand && !struckNow && mine && a.trials >= config_.minTrials && depthOf(a) >= airFrom_) {
             const int id = moveOf(a, p.field, legalPlacements(p.field), false);
             const auto moveAt = [&](int want) -> const room::RankedMove* {
@@ -1439,7 +1449,10 @@ private:
                     if (a.move[k].id == want && a.move[k].visits > 0) return &a.move[k];
                 return nullptr;
             };
+            // 答えを待てずに④（低く置くだけ）で決めた手は、読みに一度も出てこない事がある。その時は値0とみて、届いた答えの手へ替える。
+            static constexpr room::RankedMove UNREAD{};
             const room::RankedMove *now = moveAt(chosen_), *next = id >= 0 && id != chosen_ ? moveAt(id) : nullptr;
+            if (!now && airBlind_) now = &UNREAD;
             const bool differs = now && next;
             const double plain = differs ? double(next->q) - double(now->q) : 0, gain = differs ? plain + (double(next->plus) - double(now->plus)) : 0; // gain：手選びと同じ上乗せを足した差
             const bool first = differs && !std::exchange(differed_, differed_ || differs);
@@ -1727,7 +1740,8 @@ private:
     const ai::Observation* raw_ = nullptr; // frame の間だけ
     Predicted predicted_;
     Held held_;
-    int me_ = 0, chosen_ = -1, chosenPair_ = -1, thirdPair_ = -1, shallow_ = 0, slow_ = 0;
+    int me_ = 0, chosen_ = -1, chosenPair_ = -1, thirdPair_ = -1, shallow_ = 0, slow_ = 0, dead_ = 0, unlike_ = 0; // dead_：続けて④で答えた組。unlike_：両席の組の列が続けて違ったフレーム
+    bool airBlind_ = false; // 空中の読み足しの組は、④で決めた
     int moves_[2]{};
     int missed_ = 0, recovered_ = -1, metPair_ = -1, waited_ = 0;   // 決め直し：読み落としの数、決め終えた組、決定の無いまま見えた組、待ったフレーム
     int nextFor_ = -1;                                              // 次の組を待つ姿が最後に見えた時の、その組とフレーム

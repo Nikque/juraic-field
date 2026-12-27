@@ -121,10 +121,9 @@ public:
 };
 Retired retired_;
 
-// 席と控え。考える所で失敗した時（例外・スレッドが動かない・規則が合わない）は、次の組が出るまでに間のある所で控えに替わり、次の局で戻る。
+// 席と控え。Lv50 が本当に打てない時（規則が合わない・スレッドが動かない・答えが来ない組が続いた。seat::FALL_LEAVE）だけ、次の組が出るまでに間のある所で控えに替わり、次の局で戻る。
 class MatchAgent final : public juraic::ai::Agent {
-    static constexpr uint32_t BROKEN = seat::FALL_EXCEPTION | seat::FALL_RULES | seat::FALL_WORLD | seat::FALL_ROOM;
-    static constexpr int LEAD = 10; // 控えが考える間（組が出るまでのフレーム）
+    static constexpr int LEAD = 9; // 控えが考える間（組が出るまでのフレーム。次の組を待つ姿は、多くて10から見える）
     std::unique_ptr<MatchSeat> seat_;
     std::unique_ptr<juraic::ai::Agent> spare_;
     std::shared_ptr<Chance> chance_;
@@ -135,9 +134,12 @@ class MatchAgent final : public juraic::ai::Agent {
 
 public:
     MatchAgent(seat::Config config, std::shared_ptr<Chance> chance)
-        : seat_(std::make_unique<MatchSeat>(std::move(config), chance)), spare_(juraic::ai::makeAgent("lv39ex")), chance_(std::move(chance)) {
-        if (auto* placing = dynamic_cast<juraic::ai::PlacementAgent*>(spare_.get()))
-            placing->thinking = juraic::ai::Thinking::Free, placing->fastestWays = true;
+        : seat_(std::make_unique<MatchSeat>(std::move(config), chance)), chance_(std::move(chance)) {}
+    // 控えを受け取る。from が Lv50 の席なら、その席の控え。
+    void adopt(std::unique_ptr<juraic::ai::Agent>& from) {
+        auto* const old = dynamic_cast<MatchAgent*>(from.get());
+        spare_ = std::move(old ? old->spare_ : from);
+        if (auto* x3 = dynamic_cast<juraic::ai::X3Agent*>(spare_.get())) x3->noting = false; // （リプレイに残すのは、Lv50 の席の名前だけ）
     }
     ~MatchAgent() override {
         seat_->suspend();
@@ -149,7 +151,7 @@ public:
     }
     uint8_t frame(const juraic::ai::Observation& o) override {
         const juraic::Player& p = o.self();
-        if (!away_ && (seat_->fallback() & BROKEN) && p.phase == juraic::Phase::Next && p.wait > LEAD) {
+        if (!away_ && spare_ && (seat_->fallback() & seat::FALL_LEAVE) && p.phase == juraic::Phase::Next && p.wait >= LEAD) {
             away_ = true;
             seat_->suspend();
             if (chance_) chance_->begin(); // （控えの勝率は無い）
@@ -224,20 +226,27 @@ bool fits(const juraic::Rules& rules) {
     return net::waysFit(net::Setup::of(rules, juraic::recordedRules(juraic::Timing{})));
 }
 
-std::unique_ptr<juraic::ai::Agent> makeMatchAgent(std::shared_ptr<Chance> chance, int seats, std::string& reason) {
+std::unique_ptr<juraic::ai::Agent> makeMatchAgent(std::shared_ptr<Chance> chance, int seats, std::string& reason, std::unique_ptr<juraic::ai::Agent>& spare) {
     const auto p = prepared();
     if (!p) return reason = "Lv50 の準備ができていません", nullptr;
     try {
         auto config = p->config;
         config.room.params.threads = threadsOf(seats);
         reason.clear();
-        return std::make_unique<MatchAgent>(std::move(config), std::move(chance));
+        auto made = std::make_unique<MatchAgent>(std::move(config), std::move(chance));
+        made->adopt(spare);
+        return made;
     } catch (const std::exception& e) {
         reason = e.what();
     } catch (...) {
         reason = "Lv50 を始められません";
     }
     return nullptr;
+}
+
+bool replaced(const juraic::ai::Agent* agent) {
+    auto* const mine = dynamic_cast<const MatchAgent*>(agent);
+    return mine && mine->replaced();
 }
 
 bool shortOfTime(juraic::ai::Agent* agent) {
@@ -332,7 +341,8 @@ bool sameByOthers(const Prepared& p, const fs::path& weight, const std::string& 
 bool liveRound(int frames, std::ostream& report) {
     auto chance = std::make_shared<Chance>();
     std::string reason;
-    auto mine = makeMatchAgent(chance, 1, reason);
+    auto spare = juraic::ai::makeAgent("lv39ex");
+    auto mine = makeMatchAgent(chance, 1, reason, spare);
     if (!mine) return report << "実時間の局 始められない " << reason << '\n', false;
     auto other = juraic::ai::makeAgent("lv39ex");
     if (auto* placing = dynamic_cast<juraic::ai::PlacementAgent*>(other.get())) placing->thinking = juraic::ai::Thinking::Free;
@@ -369,6 +379,37 @@ bool liveRound(int frames, std::ostream& report) {
            << " 最長 " << worst << " マイクロ秒\n";
     return !missing && !agent.replaced() && r.player[1].moves > 0 && points > 0;
 }
+
+// 評価器がずっと失敗する局：答えの無い組が3組続いたら控えの Lv39Ex に替わって打ち続け、次のラウンドは Lv50 で始まる。
+struct Broken final : net::Evaluator {
+    void eval(const net::Feat*, int, net::Eval*) override { throw std::runtime_error("評価器の例外試験"); }
+    const char* name() const override { return "broken"; }
+};
+bool brokenRound(const Prepared& p, std::ostream& report) {
+    auto config = p.config;
+    config.room.evaluator = std::make_shared<Broken>();
+    MatchAgent agent(std::move(config), std::make_shared<Chance>());
+    auto spare = juraic::ai::makeAgent("lv39ex");
+    if (auto* placing = dynamic_cast<juraic::ai::PlacementAgent*>(spare.get())) placing->thinking = juraic::ai::Thinking::Thread; // （答えを待つ。時計によらない）
+    agent.adopt(spare);
+    juraic::Round r = roundOf(9);
+    agent.startRound(1, 11);
+    juraic::ai::Observation seen;
+    int from = -1;
+    while (r.state == juraic::RoundState::Playing && r.player[1].moves < 12 && r.frame < 6000) {
+        juraic::ai::observe(r, 1, seen);
+        const uint8_t buttons[2] = {0, agent.frame(seen)}; // （相手は何も押さない。ゆっくり落ちる）
+        if (from < 0 && agent.replaced()) from = r.player[1].moves;
+        juraic::PlayerEvents events[2];
+        r.step(buttons, events);
+    }
+    const int moves = r.player[1].moves;
+    agent.startRound(1, 12);
+    const bool back = !agent.replaced();
+    agent.stop();
+    report << "失敗し続ける局 組 " << moves << " 控えに替わった組 " << from << " 次のラウンドで戻った " << back << std::endl;
+    return from >= 3 && from <= 4 && moves >= 12 && back;
+}
 } // namespace
 
 int checkMatch(const fs::path& directory, const fs::path& file, int seconds) {
@@ -382,6 +423,7 @@ int checkMatch(const fs::path& directory, const fs::path& file, int seconds) {
         for (int i = 1; i <= 3; ++i) good = sameRound(*prepared(), i, played) && good;
         report << played.str() << std::flush;
         good = sameByOthers(*prepared(), directory / "lv50" / "net.lbin", played.str(), report) && good, report.flush();
+        good = brokenRound(*prepared(), report) && good;
         if (seconds > 0) good = liveRound(seconds * 60, report) && good;
     } catch (const std::exception& e) {
         report << "失敗 " << e.what() << '\n', good = false;

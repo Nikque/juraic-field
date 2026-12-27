@@ -342,11 +342,13 @@ std::string netSeatSettings14() {
 
 namespace {
 // 例外を評価器から一度だけ出し、部屋の合図から控えへの交代までを通す。
-struct FailOnce final : net::Evaluator {
+static_assert(SEAT_LEAVE14 == seat::FALL_LEAVE);
+struct Failing final : net::Evaluator {
     std::shared_ptr<net::Evaluator> inner;
+    bool always = false; // ずっと出す（答えが来ない組が続き、控えに替わる）。1回だけなら、席は次の根で立て直って打ち続ける
     std::atomic<bool> thrown{false};
     void eval(const net::Feat* in, int n, net::Eval* out) override {
-        if (!thrown.exchange(true)) throw std::runtime_error("評価器の例外試験");
+        if (!thrown.exchange(true) || always) throw std::runtime_error("評価器の例外試験");
         inner->eval(in, n, out);
     }
     const char* name() const override { return inner->name(); }
@@ -407,7 +409,8 @@ bool checkRound(const Prepared& input, int index, std::ostream& report) {
     const bool answering = index == 5;          // 相手の長い連鎖に返す局
     const bool parallel = index == 4 || answering; // 実時間で、木を分けて読む局
     const bool offline = index == 2;
-    const bool fault = index == 3;
+    const bool dead = index == 6;               // 評価器がずっと失敗する局
+    const bool fault = index == 3 || dead;
     auto config = input.config;
     config.room.priority = net::room::Priority::Normal;
     config.room.threads = parallel ? 1 : 0;
@@ -429,7 +432,8 @@ bool checkRound(const Prepared& input, int index, std::ostream& report) {
             gate->grant(room, 16 + (p.phase == Phase::Next && p.wait == 1 ? 32 : 0));
         };
     }
-    auto failure = std::make_shared<FailOnce>();
+    auto failure = std::make_shared<Failing>();
+    failure->always = dead;
     if (fault) {
         failure->inner = config.room.evaluator;
         config.room.evaluator = failure;
@@ -486,6 +490,8 @@ bool checkRound(const Prepared& input, int index, std::ostream& report) {
     auto next = std::chrono::steady_clock::now();
     const int limit = answering ? 10 : parallel ? 6 : 40;
     int fired = 0; // 相手の連鎖の数
+    bool misread[3]{};
+    struct Listed { const bool before = primaryListedPairs14.load(); ~Listed() { primaryListedPairs14 = before; } } listed;
     auto& mine = game.r.player[me];
     int target = -1;
     // 組を下げられるのに何も押さない（自由落下）・下を押さないフレーム。何も押さないのは、席が打つ間は1つも許さない。
@@ -495,7 +501,22 @@ bool checkRound(const Prepared& input, int index, std::ostream& report) {
             next += std::chrono::microseconds(16667);
             std::this_thread::sleep_until(next);
         }
-        const auto sent = frame(game.sample());
+        auto seen = game.sample();
+        if (fault && !dead && seen.seat[0]) { // 相手の席の、1標本だけの読み違い：終わりの印、窓の組の色
+            auto& other = *seen.seat[0];
+            if (!misread[0] && mine.moves >= 5 && mine.phase != Phase::Control && mine.phase != Phase::Next) other.pose.fieldState = 8, misread[0] = true;
+            else if (!misread[1] && mine.moves >= 10 && other.windowKnown && other.window[2].axis != other.window[1].axis) other.window[2].axis = other.window[1].axis, misread[1] = true;
+            // 先の組の読み取りを、途中で入れてすぐ切る（知っている列が短くなる。食い違いではない）。
+            const bool ahead = mine.moves >= 15 && mine.moves < 18;
+            misread[2] |= ahead;
+            primaryListedPairs14 = ahead;
+            for (int i = 0; ahead && i < 2; ++i)
+                if (auto& one = *seen.seat[size_t(i)]; one.pairsKnown) {
+                    one.listedKnown = true;
+                    for (size_t k = 0; k < LISTED14; ++k) one.listed[k] = game.r.tsumo.pair(game.r.player[i].nextPair - 1 + 3 + int(k));
+                }
+        }
+        const auto sent = frame(seen);
         if (const auto* placing = dynamic_cast<const ai::PlacementAgent*>(active.get())) {
             if (placing->targetPlacement() >= 0) target = placing->targetPlacement();
         }
@@ -535,7 +556,9 @@ bool checkRound(const Prepared& input, int index, std::ostream& report) {
     std::lock_guard lock(stats->lock);
     // 実時間の局（4・5局目）は芯を取り合うので、答えが間に合わないだけなら「確かめられなかった」にする。
     const auto unanswered = stats->noneNoAnswer + (stats->rootless - stats->rootlessHeld);
-    const auto missing = stats->illegal + (parallel ? 0 : unanswered);
+    // 例外の局は、失敗した根の組だけ答えが無い（1回の例外なら多くて1組、ずっとなら替わる線の組数まで）。
+    const auto excused = std::min<int64_t>(unanswered, dead ? seat::Config{}.deadLimit + 1 : fault ? 1 : 0);
+    const auto missing = stats->illegal + (parallel ? 0 : unanswered - excused);
     report << index << " 組 " << mine.moves << " 試行 " << counts.trials
            << " 欠答 " << missing + (parallel ? unanswered : 0) << " 例外 " << failure->thrown.load() << " 交代 " << switched
            << " 無押し " << idle << " 下無し " << noDown << " 控の無操作 " << spareIdle << '\n';
@@ -554,8 +577,8 @@ bool checkRound(const Prepared& input, int index, std::ostream& report) {
         if (attack.waves < 6 || fired < 4) throw std::runtime_error("返しの局の相手が長い連鎖を撃っていません");
     }
     report.flush();
-    if (!report || idle || (counted && counted->shared != 8) || missing || !mine.moves || !counts.trials || fault != switched ||
-        fault != failure->thrown.load() || (fault && !seats.returning()))
+    if (!report || idle || (counted && counted->shared != 8) || missing || !mine.moves || (!counts.trials && !dead) || dead != switched ||
+        fault != failure->thrown.load() || (dead && !seats.returning()) || (fault && !dead && !(misread[0] && misread[1] && misread[2])))
         throw std::runtime_error("確認条件に届きません");
     if (parallel && (unanswered || (answering && !hit))) {
         report << index << " 確かめられなかった";
@@ -664,7 +687,7 @@ int checkNetSeat(const fs::path& file) {
         const auto unanswered = stats->noneNoAnswer + (stats->rootless - stats->rootlessHeld) + stats->illegal;
         const auto errors = stats->exceptions + stats->roomErrors;
         const uint32_t broken = stats->reasons &
-            (seat::FALL_EXCEPTION | seat::FALL_RULES | seat::FALL_WORLD | seat::FALL_ROOM);
+            (seat::FALL_EXCEPTION | seat::FALL_WORLD | seat::FALL_LEAVE);
         report << "席 組 " << mine.moves << " 試行 " << counts.trials << " 欠答 " << unanswered << " 例外 " << errors
                << " 合図 " << stats->reasons << " 交代 " << switched << " 知らせ " << counted->shared.load()
                << " 葉を読んだ糸 " << counted->threads.size() << " 置いた糸 " << counts.placed << " 置けない " << counts.placeFailed
@@ -722,7 +745,7 @@ int checkNetRounds(const fs::path& settings, const fs::path& file) {
         if (input->config.room.params.threads != 1 || input->config.room.threads != 1 || input->config.mix.answer <= 0)
             throw std::runtime_error("threads=1 と返しのビームが必要です");
         bool verified = true;
-        for (int i = 1; i <= 5; ++i) verified &= checkRound(*input, i, report);
+        for (int i = 1; i <= 6; ++i) verified &= checkRound(*input, i, report);
         return verified ? 0 : 3;
     } catch (const std::exception& e) {
         report << "失敗 " << e.what() << '\n';

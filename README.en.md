@@ -2,7 +2,7 @@
 
 [日本語 README](README.md)
 
-[Changes from v0.9.7 to v1.0 (Japanese)](docs/changes-since-0.9.7.md)
+[Changes from v0.9.7 to v1.01 (Japanese)](docs/changes-since-0.9.7.md)
 
 Juraic Field is a falling-block puzzle program for versus and solo play. It has solo chain building ("toko"), two players on one PC, matches against the versus AI "Juraic", AI-versus-AI matches to watch, network matches between two people, saving and playing back replays, and a generator of chain boards. It runs on Windows 10 / 11 (64-bit), Linux (x86-64), macOS (Apple silicon) and Android (arm64). The screens are in Japanese.
 
@@ -174,7 +174,7 @@ During a match, the number won is shown between the two fields: up to five as a 
 
 - An AI that plays with a neural network and a tree search. The weights of the network were learned from matches against itself and from records of other matches.
 - In the matches of this program it uses only what the screen shows: both fields and the visible pairs.
-- It plays matches with cancels on, four colours, groups of four and the normal game speed. With another number of colours, group size or game speed Lv39Ex plays instead, and the screen says so. With キャンセル (cancels) off the level becomes Lv39.
+- It plays matches with cancels on, four colours, groups of four and the normal game speed. With another number of colours, group size or game speed Lv39Ex plays instead, and the screen says so. Lv39Ex also plays the rest of a round when the thinking of Lv50 stops, or gives no answer for three pairs in a row. With キャンセル (cancels) off the level becomes Lv39.
 - During a match, the win chance as Lv50 reads it is shown between the two fields.
   - The number is the win chance from the side of Lv50 when it last chose a placement. Below it is the number of searches made for that move.
   - The graph is the win chance through the round. Above the middle line Lv50 is ahead; below it the opponent is ahead.

@@ -1433,6 +1433,11 @@ struct App {
         beat(v.game.round.timing.firstSpawn - int(v.game.round.frame));
         v.game.step(buttons, e);
         for (int i = 0; i < 2; ++i) sounds(e[i], v.game.round.player[i]);
+        for (int i = 0; i < 2; ++i) {
+            const bool away = lv50::replaced(v.agent[i].get());
+            if (away && !v.lv50Away[i]) say(L"Lv50 が答えを出せないため、このラウンドの残りは Lv39Ex が打ちます");
+            v.lv50Away[i] = away;
+        }
         if (v.game.round.state != RoundState::Playing) {
             v.roundOver();
             v.timer = 150;
@@ -3382,7 +3387,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     RegisterClassW(&wc);
     RECT rc{0, 0, 1280, 720};
     AdjustWindowRect(&rc, WS_OVERLAPPEDWINDOW, FALSE);
-    a.window = CreateWindowExW(WS_EX_ACCEPTFILES, wc.lpszClassName, L"Juraic Field 1.0", WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT,
+    a.window = CreateWindowExW(WS_EX_ACCEPTFILES, wc.lpszClassName, L"Juraic Field 1.01", WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT,
                                rc.right - rc.left, rc.bottom - rc.top, nullptr, nullptr, instance, nullptr);
     if (!a.window || !a.createTarget()) return 1;
     a.audio.init();

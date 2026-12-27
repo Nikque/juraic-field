@@ -216,6 +216,7 @@ struct Versus {
     std::function<void(int seat, ai::Params&)> adjust;
     // The win chance as Lv50 on a seat reads it, for the screen (none: another AI, or a person).
     std::shared_ptr<lv50::Chance> chance[2];
+    bool lv50Away[2]{}; // (Lv39Ex plays the rest of the round there: lv50::replaced)
     int lv50Seats[2]{}; // (how many seats of Lv50 its threads were shared out for)
     // Lv50 on a seat: asked for, but not playing (the words for the screen; empty: it plays, or was not asked for).
     std::string lv50Missing[2];
@@ -311,7 +312,7 @@ struct Versus {
         else if (!lv50::fits(s.rules)) lv50Missing[i] = "4色・4個で消えるルール・通常の速さの時だけ打ちます";
         else {
             auto shown = std::make_shared<lv50::Chance>();
-            if (auto made = lv50::makeMatchAgent(shown, seats, lv50Missing[i])) {
+            if (auto made = lv50::makeMatchAgent(shown, seats, lv50Missing[i], agent[i])) { // （いまの席の Lv39Ex は、Lv50 が打てなくなった時の控えになる）
                 agent[i] = std::move(made), chance[i] = std::move(shown), lv50Seats[i] = seats;
                 agentName[i] = L"Lv50";
                 seatLog[i] = AiLog{};

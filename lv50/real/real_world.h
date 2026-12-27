@@ -209,6 +209,7 @@ public:
         if (fresh(s)) clear();
         watch(s);
         if (!inRound(s)) return step.playing = ready(), step;
+        if (live_ && over_) over_ = false, lost_ = true; // （終わりの印が、局の途中で外れて読めただけだった。今の姿から作り直す）
         clash_ = same_ = listBad_ = false;
         for (int i = 0; i < 2; ++i)
             if (s.seat[size_t(i)]) take(i, *s.seat[size_t(i)], step);

@@ -25,9 +25,10 @@ class PrimaryNetSeat14 {
     RealSeat14* seat_ = nullptr;
     PrimaryPlayer14* player_ = nullptr;
     std::unique_ptr<Agent>* active_ = nullptr;
-    int me_ = 0, slow_ = 0, falls_ = 0;
+    int me_ = 0, slow_ = 0;
     bool returning_ = false, newRound_ = false;
-    uint32_t pending_ = 0;
+    uint32_t pending_ = 0; // 控えに替わる合図（SEAT_LEAVE14 の中）
+    uint32_t noted_ = 0;   // 記録に残すだけの合図（標本の例外 1、操作の遅れ 4）
     std::optional<uint32_t> deferredPair_;
     std::optional<uint32_t> lastTick_, lastLocked_;
     // 停止を挟んでも、同じ局の途中からなら控えを続ける。
@@ -120,12 +121,13 @@ class PrimaryNetSeat14 {
             // 記録の失敗で交代を止めない。
         }
         deferredPair_.reset();
-        pending_ = 0;
+        pending_ = noted_ = 0;
         slow_ = 0;
     }
 
+    // 新しい局の頭では、何度替わっていても必ず Lv50 に戻す。
     void restore(bool starting) {
-        if (!seat_ || !returning_ || falls_ >= 2) return;
+        if (!seat_ || !returning_) return;
         exchange(starting);
         seat_->clearSignals();
     }
@@ -138,13 +140,13 @@ class PrimaryNetSeat14 {
             lastTick_.reset();
             lastLocked_.reset();
             restore(true);
-            pending_ = 0;
+            pending_ = noted_ = 0;
             seat_->clearSignals(); // 交代しないまま終えた局の訳を、次の局の行に残さない
             deferredPair_.reset();
             slow_ = 0;
         }
         if (!seat_ || returning_) return;
-        if (!starting) pending_ |= seat_->fallback();
+        if (!starting) pending_ |= seat_->fallback() & SEAT_LEAVE14;
         if (const auto& mine = player_->observedSelf();
             pending_ && !pose.operating && (mine.phase == juraic::Phase::Next || (deferredPair_ && pose.lockedPairs > *deferredPair_))) {
             // wait は最初に動かせるフレームまで。手に出るのはその一つ前。
@@ -153,7 +155,6 @@ class PrimaryNetSeat14 {
             if (!deferredPair_ || pose.lockedPairs > *deferredPair_) {
                 seat_->signals |= pending_;
                 seat_->suspend();
-                    ++falls_;
                 exchange(starting);
                 return;
             }
@@ -186,10 +187,9 @@ public:
         active_ = &active;
         me_ = me;
         const bool resume = interrupted && interrupted->me == me;
-        falls_ = 0;
         if (!spare) return;
         seat_ = dynamic_cast<RealSeat14*>(active.get());
-        if (!seat_ || falls_ >= 2) {
+        if (!seat_) {
             if (status) status("Lv50 を使えません");
             seat_ = nullptr;
             active = std::move(spare);
@@ -229,7 +229,7 @@ public:
             try {
                 if (seat_) seat_->feed(sample);
             } catch (...) {
-                pending_ |= 1;
+                noted_ |= 1;
             }
             if (&sample != &fresh.back() && player.endedSample(sample)) {
                 newRound_ = true;
@@ -253,11 +253,12 @@ public:
             seat_->fastestOff = player.fastestOff;
             seat_->feedUs += std::chrono::duration_cast<std::chrono::microseconds>(fed - start).count();
             seat_->frameUs += std::chrono::duration_cast<std::chrono::microseconds>(end - fed).count();
-            if (!stoppedClock && end - start > std::chrono::milliseconds(12) && ++slow_ >= 2) pending_ |= 4;
+            if (!stoppedClock && end - start > std::chrono::milliseconds(12) && ++slow_ >= 2) noted_ |= 4;
             // 局の外の標本では、席の合図は前の局の物のまま（次の startRound まで残る）。
             if (player.playingRound()) {
-                pending_ |= seat_->fallback();
-                seat_->signals |= pending_;
+                const uint32_t signals = seat_->fallback();
+                pending_ |= signals & SEAT_LEAVE14;
+                seat_->signals |= signals | noted_ | pending_;
             }
         } else if (returning_ && player.foreseenWhole()) {
             const auto& o = player.foreseen();
@@ -327,7 +328,7 @@ public:
             retire(std::move(spare_));
             // 控えへ交代したままレベルを替えた時に、無くなった席を指す道を残さない
             returning_ = newRound_ = false;
-            pending_ = 0, slow_ = 0, spareTick_ = -1;
+            pending_ = noted_ = 0, slow_ = 0, spareTick_ = -1;
             deferredPair_.reset(), sparePair_.reset();
         }
         retire(std::move(old));
@@ -348,7 +349,7 @@ public:
         active_ = nullptr;
         player_ = nullptr;
         returning_ = newRound_ = false;
-        pending_ = 0;
+        pending_ = noted_ = 0;
         slow_ = 0;
         sessionRound_ = 0;
         deferredPair_.reset();

@@ -13,6 +13,9 @@ struct PrimarySample14;
 
 inline lv50::Chance seatChance14; // 実機モードの席の勝率
 
+// 控え（Lv39Ex）に替わる合図：規則が合わない（8）、考える糸が止まった（64）、答えが来ない組が続いた（128）。ほかは記録に残すだけで、Lv50 が打ち続ける。
+inline constexpr uint32_t SEAT_LEAVE14 = 8 | 64 | 128;
+
 struct RealSeat14 {
     // 記録の行を作る側が、各組の差分を取るための累計。
     uint64_t fastestOff = 0, fixed = 0, feedUs = 0, frameUs = 0;
