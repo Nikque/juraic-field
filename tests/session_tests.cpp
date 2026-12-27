@@ -113,10 +113,43 @@ static void testSettingsFile() {
     check(saveSettings(file, settings), "could not replace an existing configuration");
     loadSettings(file, read);
     check(read.volume == 75, "successful replacement lost the new settings");
+    // What a save cut short left goes at the next start, ten minutes later; everything else stays.
+    std::filesystem::remove_all(folder / "left");
+    const auto kept = folder / "left" / "config.ini";
+    std::filesystem::create_directories(folder / "left");
+    const auto put = [](const std::filesystem::path& at) {
+        std::filesystem::create_directories(at.parent_path());
+        std::ofstream(at, std::ios::binary) << "volume=1\n";
+    };
+    put(kept);
+    for (const char* name : {"config.ini.tmp.0", "config.ini.tmp.12", "config.ini.tmp.x", "config.ini.tmp.", "other.ini.tmp.0"})
+        put(folder / "left" / name / "settings");
+    put(folder / "left/config.ini.tmp.3/settings");
+    put(folder / "left/config.ini.tmp.3/mine");
+    put(folder / "left/config.ini.tmp.4");
+    std::filesystem::create_directories(folder / "left/config.ini.tmp.5");
+    const auto now = std::filesystem::file_time_type::clock::now();
+    check(removeCutShortSaves(kept, now) == 0, "a save being written now was taken for one cut short");
+    check(removeCutShortSaves(kept, now + std::chrono::minutes(11)) == 3, "what a save cut short left was not removed");
+    for (const char* name : {"config.ini", "config.ini.tmp.x/settings", "config.ini.tmp./settings", "other.ini.tmp.0/settings", "config.ini.tmp.3/mine", "config.ini.tmp.4"})
+        check(std::filesystem::is_regular_file(folder / "left" / name), "a file that is no leftover was removed");
+    for (const char* name : {"config.ini.tmp.0", "config.ini.tmp.12", "config.ini.tmp.5"})
+        check(!std::filesystem::exists(folder / "left" / name), "a leftover stayed");
     std::ofstream(file, std::ios::binary) << "volume=2x\naiLead=1\n";
     read = Settings{};
     loadSettings(file, read);
     check(read.volume == Settings{}.volume && read.aiLead == 1, "malformed number in old INI");
+}
+
+// A replay that cannot be written is told so, and what stands at its place stays.
+static void testReplayNotWritten() {
+    const std::filesystem::path folder = "session-tests/not-written.jfreplay";
+    std::filesystem::create_directories(folder);
+    Replay replay;
+    check(!saveReplay(folder, replay), "a replay over a folder was reported as saved");
+    check(std::filesystem::is_directory(folder), "a replay not written took away what stood at its place");
+    const auto file = folder / "whole.jfreplay";
+    check(saveReplay(file, replay) && std::filesystem::file_size(file) > 0, "a replay was not saved");
 }
 
 // A replay played without a window (checkReplay, --check-replay-expected): a <file>.result that cannot be written is
@@ -204,6 +237,7 @@ int main() {
         testSeatGivenSettings();
         testSeat39();
         testSettingsFile();
+        testReplayNotWritten();
         testResultWritten();
         std::cout << "session tests passed\n";
         return 0;

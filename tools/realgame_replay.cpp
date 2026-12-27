@@ -2,7 +2,8 @@
 // played again through Follower and Driver, for checking the reading and the following of a build against the records:
 // the readings go into Follower in their order, and at each pad record the AI drove Driver::tick is called with the
 // frame of the clock the record has. The AI is a script: each pair is brought to the placement the record noted for it
-// first ("2P pair N: brought to ..." in events.txt). The driver's engine takes the buttons the record says went to the pad
+// first ("2P pair N: brought to ..." in events.txt). With memory-first play, only picture drives are replayed.
+// The driver's engine takes the buttons the record says went to the pad
 // (Driver::gate), so that it plays what the game took, and tells Follower where it locked each pair as the driver of the
 // record did. The driver is called as the frame of the game that read the buttons, counted as the pictures count
 // (PlayPace::frameSet, from the time the record has for the pad set: the frame of the last reading, one on for each time
@@ -19,6 +20,7 @@
 // the pad (frames from shown to came in, to read, to the pad driven and set; pictures not followed; why the pad was
 // driven) and how many placements the replay told Follower otherwise than the record's driver.
 #include "../ai/agents.h"
+#include "realgame_replay_drive.h"
 #include "../play/realgame_drive.h"
 #include "../play/realgame_log.h"
 #include "../play/realgame_pace.h"
@@ -29,6 +31,7 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <optional>
 #include <regex>
 #include <string>
 
@@ -68,13 +71,16 @@ void replay(const std::filesystem::path& folder) {
     std::string line;
     int startLag = 6, round = 0;
     bool swapped = false;
+    RecordDriveSpans driven;
     std::map<std::pair<int, int>, int> plan;
     const std::regex rLag(R"(^lag (\d+) to begin with)"), rAim(R"(^(\d+) 2P pair (\d+): brought to column (\d), child (\w+))");
     std::smatch m;
     while (std::getline(ev, line)) {
         if (!line.empty() && line.back() == '\r') line.pop_back();
+        driven.line(line);
         if (line.find("a round begins") != std::string::npos) ++round;
-        if (line.find("the AI plays 2P:") != std::string::npos && line.find("swapped") != std::string::npos) swapped = true;
+        if ((line.find(" the AI plays 2P:") != std::string::npos || line.find(" the AI plays 2P by the memory first:") != std::string::npos) &&
+            line.find("the two turns sent swapped") != std::string::npos) swapped = true;
         if (std::regex_search(line, m, rLag)) startLag = std::stoi(m[1]);
         else if (std::regex_search(line, m, rAim)) plan.emplace(std::make_pair(round, std::stoi(m[2])), placementOf(std::stoi(m[3]), m[4]));
     }
@@ -100,6 +106,7 @@ void replay(const std::filesystem::path& folder) {
     int64_t frame = 0;
     int width = 0, height = 0;
     PadRecord p;
+    long notDriven = 0;
     long readings = 0, ticks = 0, spawns = 0, holes = 0, unknownOwn = 0, knownOn = 0, notFollowed = 0, timed = 0, drives = 0, tells = 0, toldOtherwise = 0;
     long why[5] = {};
     double came = 0, read = 0, set = 0;
@@ -113,8 +120,7 @@ void replay(const std::filesystem::path& folder) {
     const double readsAfter = readBy ? std::atof(readBy) : 0.1; // (PlayPace::READ_BY, a tenth of a frame)
     const bool setFrames = !std::getenv("PICTUREFRAMES");
     int64_t shownRead = 0; // the time the picture of the last reading was shown
-    bool waiting = false;  // a pad record whose drive waits for the time the pad was set (SETFRAMES)
-    uint8_t waitingButtons = 0;
+    std::optional<PadRecord> waiting; // an AI pad record waiting for its send timing, if present
     // (TRACE=<from>,<to>: for each drive in those frames a line - the frame driven as, the buttons the record has, the
     //  engine's pair after the frame of the game before engineFrame, the placement it is brought to, the pair as the last
     //  reading showed it)
@@ -145,8 +151,24 @@ void replay(const std::filesystem::path& folder) {
         if (follow.tracker.rounds != toldRound) toldRound = follow.tracker.rounds, ours.clear();
         if (d.toldPair() >= 0) ours[d.toldPair()] = juraic::placementId(d.toldPlacement());
     };
+    const auto drivePad = [&](const SentRecord* sent) {
+        const PadRecord pad = *waiting;
+        waiting.reset();
+        // A set time identifies the picture driver even when both drivers used the same picture frame.
+        const int64_t pictureFrame = lastRead >= 0 ? lastRead : pad.frame;
+        if (sent ? sent->set == 0 : !driven.drove(pictureFrame)) {
+            ++notDriven;
+            return;
+        }
+        int64_t at = clockFrames || lastRead < 0 ? pad.frame : lastRead + fills;
+        if (sent && setFrames && !clockFrames && lastRead >= 0) {
+            const double after = frames(shownRead, sent->set) - readsAfter;
+            at = lastRead + std::max<int64_t>(0, int64_t(std::ceil(after)));
+        }
+        driveAs(at, pad.buttons);
+    };
     while (const uint8_t kind = in.next(r, frame, width, height, p)) {
-        if (waiting && kind != RECORD_SENT) waiting = false, driveAs(lastRead + fills, waitingButtons);
+        if (waiting && kind != RECORD_SENT) drivePad(nullptr);
         if (kind == RECORD_TIME) {
             ++timed, came += frames(in.time.shown, in.time.came), read += frames(in.time.came, in.time.read), lastShown = in.time.shown;
             notFollowed += !in.time.followed;
@@ -169,25 +191,24 @@ void replay(const std::filesystem::path& folder) {
         } else if (kind == RECORD_PAD && p.by == 1) {
             if (!readSince) ++fills;
             readSince = false;
-            if (setFrames && !clockFrames && lastRead >= 0) waiting = true, waitingButtons = p.buttons;
-            else driveAs(clockFrames || lastRead < 0 ? p.frame : lastRead + fills, p.buttons);
+            waiting = p;
         } else if (kind == RECORD_SENT) {
-            ++drives, ++why[std::min<int>(4, in.sent.why)];
-            set += frames(lastShown, in.sent.set);
-            if (waiting) {
-                waiting = false;
-                const double after = frames(shownRead, in.sent.set) - readsAfter;
-                driveAs(lastRead + std::max<int64_t>(0, int64_t(std::ceil(after))), waitingButtons);
+            if (in.sent.set != 0) {
+                ++drives, ++why[std::min<int>(4, in.sent.why)];
+                set += frames(lastShown, in.sent.set);
             }
+            if (waiting) drivePad(&in.sent);
         } else if (kind == RECORD_TELL) {
             ++tells;
             const auto it = ours.find(in.tell.pair);
             toldOtherwise += it != ours.end() && it->second != in.tell.placement;
         }
     }
+    if (waiting) drivePad(nullptr);
     std::printf("%s: readings %ld rounds %d pairs of 2P seen %ld (with a pair to come no window showed, before one known: %ld; the pair itself not known: %ld; known from it on: %.2f) | Follower found %d placements, checked %d (otherwise %d), held %d | doubts %d | driver ticks %ld put right %d explained %d lag %d (measured %d) turns %s",
                 folder.filename().string().c_str(), readings, follow.tracker.rounds, spawns, holes, unknownOwn, spawns ? double(knownOn) / double(spawns) : 0.0, follow.placements, follow.checks, follow.misses, follow.held, follow.tracker.doubts, ticks, d.corrected,
                 d.explained, d.lag, d.measuredLag(), d.turnsSwapped ? "swapped" : "as sent");
+    if (notDriven) std::printf(" | AI pad records without a picture drive %ld", notDriven);
     if (timed)
         std::printf(" | pictures timed %ld: came %.2f read %.2f frames after shown, not followed %ld | pad driven %ld (pictures %ld, none in the frame %ld, none for long %ld, menu %ld), set %.2f frames after the picture shown | told %ld, otherwise %ld",
                     timed, came / double(timed), read / double(timed), notFollowed, drives, why[1], why[2], why[3], why[4], drives ? set / double(drives) : 0.0, tells, toldOtherwise);

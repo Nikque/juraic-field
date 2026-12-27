@@ -93,6 +93,22 @@ int main() {
               !std::filesystem::exists(gameFilesDirectory(newCache) / "bgm/a.flac") &&
               contents(old / "bgm/a.flac") == "A1" && contents(old / "bgm/removed.flac") == "unused" &&
               contents(user / "user.flac") == "U1", "publishing the first new set changed existing legacy or user files");
+        // The assets of the old APK go once the new set is there: those of its list, and nothing else.
+        check(write(old / "files.txt", "a list that is not one\n"), "the legacy manifest could not be written");
+        removeLegacyGameFiles(old);
+        check(contents(old / "bgm/a.flac") == "A1", "a list that is not one removed a file");
+        check(write(old / "files.txt", "version 0\nbgm/a.flac 2\n../user/user.flac 2\n"), "the legacy manifest could not be written");
+        removeLegacyGameFiles(old);
+        check(contents(old / "bgm/a.flac") == "A1" && contents(user / "user.flac") == "U1", "a list naming a file outside removed one");
+        check(write(old / "files.txt", "version 0\nbgm/a.flac 2\nfonts/f.ttf 2\nfonts/gone.ttf 2\npackaged/current/files.txt 2\n"),
+              "the legacy manifest could not be written");
+        removeLegacyGameFiles(old);
+        check(!std::filesystem::exists(old / "bgm/a.flac") && !std::filesystem::exists(old / "fonts") &&
+              !std::filesystem::exists(old / "files.txt"), "listed legacy files stayed");
+        check(contents(old / "bgm/removed.flac") == "unused" && contents(user / "user.flac") == "U1" &&
+              contents(gameFilesDirectory(newCache) / "background/b.png") == "B1", "a file that is not of the old list went");
+        removeLegacyGameFiles(old); // (nothing left to do)
+        check(contents(gameFilesDirectory(newCache) / "files.txt") == listB, "the installed generation changed");
         std::cout << "game files tests passed\n";
         return 0;
     } catch (const std::exception& e) {

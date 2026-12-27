@@ -41,8 +41,11 @@
 #include <functional>
 #include <memory>
 
-namespace play::realgame {
+#if JURAIC_NET_SEAT
+#include "../lv50_seat.h"
+#endif
 
+namespace play::realgame {
 class PrimaryObserver14 {
 public:
     juraic::Rules rules = juraic::realGameRules(); // those of the real game
@@ -63,7 +66,7 @@ public:
         begun_ = timed_ = false, generation_ = 0, start_ = firstTick + 1 - timing.firstSpawn, tick_ = -1;
         put_ = {}, operated_ = {}, shown_ = {}, busyLast_ = {}, hand_ = {}, handRead_ = {}, slid_ = {};
         lay_ = {-1, -1}, busy_ = {-1, -1}, due_ = {-1, -1}, seen_ = {-1, -1}, placed_ = {true, true};
-        pairs_.clear(), learned_.clear();
+        pairs_.clear(), learned_.clear(), windowed_.clear(), listedSome_ = false;
         hidden_ = {}, fallColumns_ = {}, chainBase_ = {-1, -1}, made_ = {-1, -1};
         running_ = {}, beforeKnown_ = {}, phaseWas_ = {};
         allClear_ = {}, beforePieces_ = {-1, -1}, bonus_ = {}, rest_ = {}, bonusRead_ = {};
@@ -318,6 +321,7 @@ public:
             reset();
             kept_ = {}, begun_ = true, generation_ = s.generation, fresh_ = true, overNetwork = s.overNetwork;
         }
+        if (listedSome_ && !primaryListedPairs14.load(std::memory_order_relaxed)) forgetListed();
         const int64_t tickWas = tick_; // (the own counter of the sample before)
         tick_ = tick;
         // The seats: one not read in this sample (it changed between its two reads) is taken as it was last read, for
@@ -389,7 +393,7 @@ public:
                 if (seat.placed) learn(index, {juraic::Cell(p.currentColors[0]), juraic::Cell(p.currentColors[1])});
                 if (seat.pairsKnown) learn(index + 1, seat.pairs[1]), learn(index + 2, seat.pairs[2]);
                 // (the pairs beyond the window, when they are read: PrimarySeat14::listed)
-                for (size_t k = 0; seat.pairsKnown && seat.listedKnown && k < LISTED14; ++k) learn(index + 3 + int(k), seat.listed[k]);
+                for (size_t k = 0; seat.pairsKnown && seat.listedKnown && k < LISTED14; ++k) learn(index + 3 + int(k), seat.listed[k], false);
                 // (the board while the pair is in the hands: what the pair is put on - chainOf)
                 if (!stale[i]) {
                     // (with the garbage that has fallen and is not in the board yet: the board has it when the pair is put)
@@ -1011,10 +1015,12 @@ private:
     int fallFrames(const PrimarySeat14& seat, int taken) const {
         if (!seat.counted || !seat.columnsKnown) return 0;
         int heights[juraic::W], placed[juraic::W], all = 0;
+        seat.field.heights(heights);
         for (int x = 0; x < juraic::W; ++x) {
-            int inColumn = seat.field.row14[size_t(x)] != juraic::EMPTY ? 1 : 0;
-            for (int y = 0; y < 13; ++y) inColumn += seat.field.f.get(x, y) != juraic::EMPTY;
-            heights[x] = inColumn, placed[x] = std::max(0, int(seat.columnPieces[size_t(x)]) - inColumn), all += placed[x];
+            int onField = seat.field.row14[size_t(x)] != juraic::EMPTY ? 1 : 0;
+            for (int y = 0; y < 13; ++y) onField += seat.field.f.get(x, y) != juraic::EMPTY;
+            placed[x] = std::max(0, int(seat.columnPieces[size_t(x)]) - onField);
+            all += placed[x];
         }
         return all ? timing.garbageFrames(heights, placed, std::max(taken, all)) : 0;
     }
@@ -1073,6 +1079,21 @@ private:
     std::array<int64_t, 2> floatDue_{-1, -1};
     std::vector<juraic::Pair> pairs_;    // the pairs shown so far, by their number (both seats draw the same)
     std::vector<bool> learned_;          // ... which of them a window has shown (the others stand for pairs never seen)
+    std::vector<bool> windowed_;         // 窓か手の中で見た組（learned_ のうち、これが偽なら、先の列の読み取りだけで知った組）
+    std::array<std::vector<bool>, 2> seatWindowed_;
+    bool listedSome_ = false;            // 先の列だけで知った組を持っているかもしれない
+    // 先の列の読み取りを切った：それだけで知った組と、その色を忘れる。読めなかった標本や、組を持たないフレームでは忘れない（設定そのものを見る）
+    void forgetListed() {
+        listedSome_ = false;
+        for (size_t k = 0; k < learned_.size(); ++k)
+            if (learned_[k] && !windowed_[k]) learned_[k] = false, pairs_[k] = juraic::Pair{juraic::Cell(1), juraic::Cell(1)};
+        while (!learned_.empty() && !learned_.back()) learned_.pop_back(), windowed_.pop_back(), pairs_.pop_back();
+        colours_ = {};
+        for (size_t k = 0; k < learned_.size(); ++k)
+            if (learned_[k])
+                for (const juraic::Cell c : {pairs_[k].axis, pairs_[k].child})
+                    if (int(c) >= 1 && int(c) <= juraic::MAX_COLORS) colours_[size_t(c)] = true;
+    }
     std::array<bool, juraic::MAX_COLORS + 1> colours_{}; // the colours the round has shown so far, by their cell code (coloursInPlay)
     bool known(int index) const { return index >= 0 && size_t(index) < learned_.size() && learned_[size_t(index)]; }
 
@@ -1083,10 +1104,13 @@ private:
     }
     // (a pair before the first one seen - a round joined on its way - is not known: it has been put long ago, and
     //  stands as a pair of the first colour, as the pictures' reader has it)
-    void learn(int index, juraic::Pair pair) {
+    // windowed：窓か手の中で見た組（先の列の読み取りだけで知った組は偽。設定を切った時に、そちらだけを忘れる）
+    void learn(int index, juraic::Pair pair, bool windowed = true) {
         if (index < 0) return;
-        if (int(pairs_.size()) <= index) pairs_.resize(size_t(index) + 1, juraic::Pair{juraic::Cell(1), juraic::Cell(1)}), learned_.resize(size_t(index) + 1, false);
+        listedSome_ |= !windowed;
+        if (int(pairs_.size()) <= index) pairs_.resize(size_t(index) + 1, juraic::Pair{juraic::Cell(1), juraic::Cell(1)}), learned_.resize(size_t(index) + 1, false), windowed_.resize(size_t(index) + 1, false);
         pairs_[size_t(index)] = pair, learned_[size_t(index)] = true;
+        if (windowed) windowed_[size_t(index)] = true;
         for (const juraic::Cell c : {pair.axis, pair.child})
             if (int(c) >= 1 && int(c) <= juraic::MAX_COLORS) colours_[size_t(c)] = true;
     }
@@ -1132,6 +1156,9 @@ constexpr uint64_t PRIMARY_SEAT_FRESH_US14 = 100000;
 inline bool primarySeatFresh14(uint64_t seatReadUs, uint64_t nowUs) {
     return seatReadUs != 0 && (nowUs <= seatReadUs || nowUs - seatReadUs <= PRIMARY_SEAT_FRESH_US14);
 }
+#if JURAIC_NET_SEAT
+inline void preparePrimaryAgent14(juraic::ai::Agent* agent, bool cancel);
+#endif
 
 // The AI of one seat played on the samples: a call for every sample, buttons for the frame of the game's counter that
 // the sample is of. The same buttons again for a sample of the same frame.
@@ -1139,10 +1166,35 @@ class PrimaryPlayer14 {
 public:
     PrimaryObserver14 observer;
     // inputDelay: the frames a button takes to reach the game (0: the game takes it in its next frame).
+#if JURAIC_NET_SEAT
+    PrimaryPlayer14(juraic::ai::Agent& agent, int me, int inputDelay) : agent_(&agent), input_(agent, inputDelay), me_(me) {
+#else
     PrimaryPlayer14(juraic::ai::Agent& agent, int me, int inputDelay) : agent_(agent), input_(agent, inputDelay), me_(me) {
+#endif
         input_.pairOnly = input_.downInHand = true;
         if (const auto* placing = dynamic_cast<const juraic::ai::PlacementAgent*>(&agent)) fastest_ = placing->fastestWays;
     }
+#if JURAIC_NET_SEAT
+    // 観測と送信済みの入力を保ち、同じ局の種で打ち手だけを替える。
+    bool playingRound() const { return playing_; }
+    void takeAgent(juraic::ai::Agent& agent, bool cancel, bool starting = false) {
+        agent_ = &agent;
+        input_.takeAgent(agent);
+        preparePrimaryAgent14(&agent, cancel);
+        if (const auto* placing = dynamic_cast<const juraic::ai::PlacementAgent*>(&agent))
+            fastest_ = placing->fastestWays;
+        aimless_ = 0;
+        recoveredPair_ = -1;
+        if (!starting && rounds) agent.startRound(me_, seed - 1);
+    }
+    // 打ち手のボタンを、送る前に直す口（PredictiveInput::refine）。
+    void refineButtons(std::function<uint8_t(const juraic::ai::Observation&, uint8_t)> refine) { input_.refine = std::move(refine); }
+    std::function<void(const PrimarySample14&, bool)> beforeStep;
+    std::function<void()> onEnded;
+    const juraic::Player& observedSelf() const { return seen_.self(); }
+    bool endedSample(const PrimarySample14& s) { return roundEnded(s); }
+    uint64_t fastestOff = 0;
+#endif
     // The frames a button took to reach the game, as the pair showed it: a tap of a direction or a turn sent on the
     // sample of the counter t moves the pair in the sample t + 1 with no delay (measured: 0), in t + 1 + d with d frames
     // of delay (a match over a network). -1: none measured yet. measuredRun: taps in a row that gave that number.
@@ -1195,7 +1247,13 @@ public:
             playing_ = false;
         }
         const auto& own = s.seat[size_t(me_)];
+#if JURAIC_NET_SEAT
+        const bool ended = roundEnded(s);
+        if (ended && onEnded) onEnded();
+        if (ended || (own && own->pose.cpuControlled)) {
+#else
         if (roundEnded(s) || (own && own->pose.cpuControlled)) {
+#endif
             if (playing_) {
                 observer.reset();
                 input_.reset();
@@ -1232,18 +1290,32 @@ public:
             return held_ = 0;
         }
         // A new round (PrimaryObserver14::round): the agent is told, and what was planned is forgotten.
+#if JURAIC_NET_SEAT
+        if (beforeStep) beforeStep(s, observer.round() != round_);
+#endif
         if (observer.round() != round_) {
             round_ = observer.round();
             input_.reset(), pose_.reset(), playing_ = false, aimless_ = 0, recoveredPair_ = -1;
             resetMeasure();
+#if JURAIC_NET_SEAT
+            agent_->startRound(me_, seed++), ++rounds;
+#else
             agent_.startRound(me_, seed++), ++rounds;
+#endif
             if (onRound) onRound();
         }
         // The ways over soonest slide the pair along the ground it comes down on: only on a field that is known. With
         // garbage on it whose columns are not all known the pair is taken the straight way (moved in the air, then down).
         {
             const bool unsure = observer.hidden(me_).pieces > 0 && !observer.hidden(me_).sure;
+#if JURAIC_NET_SEAT
+            if (auto* placing = dynamic_cast<juraic::ai::PlacementAgent*>(agent_)) {
+                placing->fastestWays = fastest_ && !unsure;
+                if (unsure && fastest_ && dynamic_cast<RealSeat14*>(agent_)) ++fastestOff;
+            }
+#else
             if (auto* placing = dynamic_cast<juraic::ai::PlacementAgent*>(&agent_)) placing->fastestWays = fastest_ && !unsure;
+#endif
         }
         const int64_t gap = playing_ && tick > last_ ? tick - last_ - 1 : 0;
         if (gap > 0) {
@@ -1266,7 +1338,11 @@ public:
     }
 
 private:
+#if JURAIC_NET_SEAT
+    juraic::ai::Agent* agent_;
+#else
     juraic::ai::Agent& agent_;
+#endif
     PredictiveInput input_;
     PoseInputModel pose_;
     juraic::ai::Observation seen_, shown_;
@@ -1367,7 +1443,11 @@ private:
         const uint8_t buttons = stayed ? input_.stay(shown_) : input_.tick(shown_);
         // A pair in the air that the AI has no placement for (it never saw the frame before the pair appeared: a round
         // joined on its way, the first pair of a round with buttons that reach the game late): taken up where it is.
+#if JURAIC_NET_SEAT
+        auto* placing = dynamic_cast<juraic::ai::PlacementAgent*>(agent_);
+#else
         auto* placing = dynamic_cast<juraic::ai::PlacementAgent*>(&agent_);
+#endif
         const juraic::Player& mine = input_.predicted.self();
         if (placing && input_.predictionComplete && mine.phase == juraic::Phase::Control && placing->targetPlacement() < 0) {
             if (++aimless_ >= 2 && recoveredPair_ != mine.nextPair && placing->recoveryReady()) {
@@ -1409,6 +1489,14 @@ private:
 
 // An agent as the play by the memory has it play the real game: buttons as the real game takes them, a second choice
 // waited for in the air, and with `cancel` the ways over soonest.
+inline void updatePrimaryFresh14(juraic::ai::Agent* agent) {
+#if JURAIC_NET_SEAT
+    if (dynamic_cast<RealSeat14*>(agent)) return;
+#endif
+    if (auto* placing = dynamic_cast<juraic::ai::PlacementAgent*>(agent))
+        placing->againFresh = primaryListedPairs14.load(std::memory_order_relaxed);
+}
+
 inline void preparePrimaryAgent14(juraic::ai::Agent* agent, bool cancel) {
     if (auto* placing = dynamic_cast<juraic::ai::PlacementAgent*>(agent)) {
         placing->tapHold = 1, placing->holdSecond = true, placing->holdLevel = true, placing->waitQuickLock = true, placing->askInAir = true, placing->fastestWays = cancel || placing->ordinaryFastest;
@@ -1430,6 +1518,9 @@ inline void preparePrimaryAgent14(juraic::ai::Agent* agent, bool cancel) {
         placing->cutStale = true, placing->retryInAir = true, placing->searchWhileSecond = cancel;
         placing->againFresh = primaryListedPairs14.load();
     }
+#if JURAIC_NET_SEAT
+    if (auto* seat = dynamic_cast<RealSeat14*>(agent)) seat->settle();
+#endif
 }
 // The player of a seat as the play by the memory makes it: its agent prepared for the real game (preparePrimaryAgent14),
 // the rules and the frame counts of the real game - with the cancel where the seat takes the ways over soonest, so that

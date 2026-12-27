@@ -36,6 +36,14 @@ cd build/Release
 - `route_table_tests`（CTest の `ai_route_tables`）が、鍵・引き方・合わない表を断ることを確かめます。
 - PGO の学習（`tools/native_training.py`）は、exe の隣に表を置いて流すと、表を引く所も学習します。学習の後の確かめ（`--recheck`）で、表を引いた数を `route tables in all rounds: … hits, … misses` と書きます。Windows では、実機の画面認識の道も `--check-picture-rounds` で流します。
 
+### Lv50 の重みと操作の表（`lv50/`）
+
+`lv50/net.lbin`（ネットワークの重み、約 5.7 MB）と `lv50/ways.bin`（組を置く操作の表、約 1 MB）は git に入っていて、ビルドするとゲームの隣の `lv50` フォルダーにコピーされます（macOS はアプリの中、Android は APK の中）。
+
+- ネットワークの計算（`lv50/net/lnet.h`・`lnet_body.h`）は、x64 と arm64 で動きます。x64 では、SSE4.1・AVX2・AVX-VNNI・AVX-512 から、その CPU で使える一番速い命令を起動の時に選びます（Clang の x64 では SSE4.1 だけ）。Lv50 を入れずにビルドするには `-DJURAIC_NET_SEAT=OFF` を指定します。
+- `ways.bin` は、`route-tables` の `fastest-recorded.jrt` と `straight-recorded.jrt` から、同じ並びをまとめて作った物です。`lv50_ways_gen <表のフォルダー> <書き出すファイル>` で作り直せます。作った後に、すべての盤と置き方で元の表と同じ答えになることを確かめます。
+- `--check-lv50-match <報告ファイル>` は、ウィンドウを開かずに Lv50 を確かめます。どの PC でも同じ手になる 3 局と、対戦と同じ速さの 20 秒を打ちます。3 局は、その CPU で使えるほかの命令でも打ち、同じ手になることを確かめます。PGO の学習もこれを流すので、どの命令の計算も学習します。
+
 Windows では、SDL 3 があると、PlayStation のパッドと Switch の Pro コントローラー・Joy-Con を SDL 3 で読みます。これらのパッドは、ほかのソフトに頼まれると独自の形で送るようになります（Pro コントローラーは USB では必ず）。すると Windows の汎用の読み方では、押していない方向やボタンが押されているように読めてしまうためです。
 
 SDL 3 が無くてもビルドはでき、その時はこれらのパッドも汎用の読み方で読みます。SDL 3 は静的ライブラリーとしてビルドし、`CMAKE_PREFIX_PATH` で指定します。
@@ -76,6 +84,7 @@ Linux では、ビルドするとフォント（`media/fonts`）も `fonts` に�
 | `game_linked_rounds` | ネット対戦の「遅れて効くおじゃま」: 2 つの席をどの順で進めても、帳簿 1 本の参照実装と毎フレーム同じになること。おじゃまが両方に残らないこと |
 | `net_match_over_a_line` | 遅延・欠落・追い越しを起こす回線（プログラムの中の偽の回線）で、2 つの端が同じ対戦になること。版違いの拒否、退出、切断、再戦。決まりどおりでないデータ（部屋に入れない相手の後の次の相手、先のフレームの送りすぎ、範囲の外の遅延、時刻として成り立たない値）の扱い |
 | `net_udp_on_this_machine` | 本物の UDP ソケットを、この PC の中だけ（`::1`）で使う: 長すぎるデータグラムを読み飛ばすこと、部屋に入れない相手や関係のないデータの後でも次の相手が入れること、対戦中にほかの送り主のデータグラムが効かないこと、1 フレームに読むデータグラムの数に上限があること |
+| `lv50_level` | Lv50 を打たせるルールと、設定に書くレベルの番号 |
 | `replay_files` | リプレイのファイルの読み込み: ゲームが書いたものがそのまま読めること。ネット対戦のリプレイで遅延が無い・範囲の外のもの、途中で切れたファイルを断ること |
 | `ai`・`ai_match_same_result`・`ai_toko_same_result`・`ai_tune_same_result` | 対戦 AI（探索、読み、判断、時計、レベル、設定のスイッチ）と、AI のツールの自己テスト |
 | `all_chain_lengths` | 1〜19連鎖 × 3/4/5色 × 余剰（0個・1個・上限・0〜上限）の228設定で生成し、全盤面を独立検証 |
@@ -113,9 +122,10 @@ python tests/verify_output.py generator.log --allow-extra
 | `generator/` | 逆向きビーム探索、最後の1組の判定、全条件検査、設定、並列実行。10列×18段の盤面の型と探索（`grid_field.h`・`grid_generator.h`・`grid_runner.cpp`） |
 | `app/` | CLIの入口とコンソール出力 |
 | `gui/` | 盤面ジェネレーターの Windows GUI、エディター、URL出力、結果ファイル |
+| `lv50/` | Lv50: ネットワークの計算、木の探索、対戦の席、重み（`net.lbin`）、操作の表（`ways.bin`） |
 | `media/` | 同梱の絵と曲、その作り方の記録、Linux 版のフォント（`fonts/`） |
 | `third_party/` | Linux 版が使う 1 ファイルのライブラリー（stb・dr_libs）、Windows 版が仮想のパッドに使う ViGEmClient と、そのライセンス |
 | `tests/` | テスト。`tests/reference/v030_engine.h` は照合用に残した v0.3.0 のエンジン |
-| `tools/` | AI どうしの対戦（`ai_match`）、1 人での探索の測定と調整（`ai_toko`・`ai_tune`）、ベンチマーク、到達規則の比較、AI の置き方の表の生成（`route_table_gen`）、配布版の作成 |
+| `tools/` | AI どうしの対戦（`ai_match`）、1 人での探索の測定と調整（`ai_toko`・`ai_tune`）、ベンチマーク、到達規則の比較、AI の置き方の表の生成（`route_table_gen`）、Lv50 の操作の表の生成（`lv50_ways_gen`）、配布版の作成 |
 | `examples/`・`benchmarks/` | 盤面ジェネレーターの例と、その速度の測定の記録 |
 | `licenses/` | 対戦 AI で使っているコードのライセンスと著作権表示。Linux 版に入るもの（SDL 3・stb・dr_libs・BIZ UDPゴシック。SDL 3 は Windows 版にも）と、Windows 版に入る ViGEmClient のライセンス |

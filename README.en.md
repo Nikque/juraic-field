@@ -2,7 +2,7 @@
 
 [日本語 README](README.md)
 
-[Changes from v0.9.7 to v0.9.9.3 (Japanese)](docs/changes-since-0.9.7.md)
+[Changes from v0.9.7 to v1.0 (Japanese)](docs/changes-since-0.9.7.md)
 
 Juraic Field is a falling-block puzzle program for versus and solo play. It has solo chain building ("toko"), two players on one PC, matches against the versus AI "Juraic", AI-versus-AI matches to watch, network matches between two people, saving and playing back replays, and a generator of chain boards. It runs on Windows 10 / 11 (64-bit), Linux (x86-64), macOS (Apple silicon) and Android (arm64). The screens are in Japanese.
 
@@ -50,9 +50,6 @@ To remove it, delete the unpacked folder. Nothing is written to the registry. Se
 
 ### Android
 
-`juraic-field-…-android-readme.txt`, next to the APK on the release page, explains how to install, connect and play (in
-Japanese, with a short part in English).
-
 1. Open the APK from the release page on the device and install it. The first time, Android asks you to allow apps from that source. It is for arm64 devices with Android 8 or later.
 2. Play with a controller (connected by USB-C or Bluetooth) or a keyboard. There is no touch control. The on-screen keyboard appears only for typing the name and the address of a network match. The device's back button works as Esc.
 
@@ -93,7 +90,7 @@ Japanese, with a short part in English).
 | pause | P | T |
 
 - Controllers (Xbox ones and others) work too. You can change the bindings under 操作の割り当て in the menu.
-- This Windows package reads controllers through Windows input APIs. Builds with SDL 3 enabled use it for PlayStation pads, Switch Pro Controllers and Joy-Con, with buttons mapped by position.
+- The Windows version reads PlayStation pads, Switch Pro Controllers and Joy-Con through SDL 3, with buttons mapped by position, and other controllers through Windows input APIs.
 - With the setting クイックドロップ (quick drop) on, up drops the pair at once. Up is ↑ on keyboard 1, W on keyboard 2 and up on a controller.
 - With クイックドロップ off, ↑ also rotates right in solo play.
 
@@ -121,7 +118,7 @@ The settings have four parts.
 | Part | Items |
 | --- | --- |
 | ルール (rules) | colours (3 to 5), pieces that clear, correction of the first pairs, game speed, drop bonus, garbage rate, margin time, chain requirement, all-clear bonus, garbage that falls at once, rounds to win a set, sets to win a match, delay of a network match |
-| 操作 (controls) | pre-input, diagonal input, quick drop |
+| 操作 (controls) | pre-input, diagonal input, quick drop, cancels |
 | AI | search (automatic / by hand) with its width, depth, number of made-up sequences and threads, when a choice begins, its time, whether a building move may fire the main chain, the route tables, larger caches of the reading, the kind of AI and its level (the 2P side, and the 1P side when two AIs are watched) |
 | 表示と音 (display and sound) | volume, chain preview, landing position, pictures (1P field, 2P field, the rest) and how dark, music (match, solo, menu) and its volume |
 
@@ -150,6 +147,7 @@ During a match, the number won is shown between the two fields: up to five as a 
 ## The versus AI "Juraic"
 
 - It reads the opponent's field and the pieces it can see. It builds chains, answers attacks, and fires first when it reads a win.
+- The strongest is Lv50 (AI向け, "for AIs"). It is built differently from Lv 1 to 39; see [Lv50](#lv50).
 - There are two kinds, with different play styles:
   - **Juraic 催促（小）**: once its field fills up, it attacks with small chains while keeping its main chain (the default).
   - **Juraic 催促（極小）**: it hardly attacks on its own, and grows its main chain before firing it.
@@ -161,7 +159,7 @@ During a match, the number won is shown between the two fields: up to five as a 
   - Lv 31 to 35: advanced to expert
   - Levels 36 through 39 are for experts
 - The lower the level, the slower it places pairs, the later it sees the opponent's field, and the less it reads ahead.
-- Settings and the arrows after a local match use the same level list. After Lv35 the choices are Lv36催促小, Lv36催促極小, Lv36Ex, Lv37, Lv37Ex, Lv38, Lv38Ex, Lv39 and Lv39Ex before the list wraps to Lv1. Choosing Ex enables cancels for the next match.
+- Settings and the arrows after a local match use the same level list. After Lv35 the choices are Lv36催促小, Lv36催促極小, Lv36Ex, Lv37, Lv37Ex, Lv38, Lv38Ex, Lv39, Lv39Ex and Lv50 before the list wraps to Lv1. Choosing Ex or Lv50 enables cancels for the next match.
 - In matches against the AI and in AI-versus-AI matches, you can change the AI level using a single selector on the screen shown after the match. The change applies from the next match. Holding the button down on a level keeps changing it.
 - It uses up to 24 CPU threads: two fewer than the logical cores of the PC, or one fewer on PCs with fewer than eight logical cores.
 - Each decision is kept within 180 ms and is finished before the frame in which the next pair appears; on a slow PC the search is made narrower. After a round in which the AI was short of time, the top of the screen shows 処理落ち: AI が弱くなった可能性 ("slowdown: the AI may have played weaker").
@@ -171,6 +169,17 @@ During a match, the number won is shown between the two fields: up to five as a 
   - `fastest-recorded.jrt`: the soonest way to place a pair, with cancels (the reading of the Ex levels)
   - `picture-recorded.jrt`: whether the Ex of the real game's screen capture can skip its search for a shorter way
 - The tables are read at start. When a table is missing, broken or of another version, no table is used and the ways are searched (the same moves, decided more slowly). The setting AI の置き方の表 can also turn them off (from the next start).
+
+### Lv50
+
+- An AI that plays with a neural network and a tree search. The weights of the network were learned from matches against itself and from records of other matches.
+- In the matches of this program it uses only what the screen shows: both fields and the visible pairs.
+- It plays matches with cancels on, four colours, groups of four and the normal game speed. With another number of colours, group size or game speed Lv39Ex plays instead, and the screen says so. With キャンセル (cancels) off the level becomes Lv39.
+- During a match, the win chance as Lv50 reads it is shown between the two fields.
+  - The number is the win chance from the side of Lv50 when it last chose a placement. Below it is the number of searches made for that move.
+  - The graph is the win chance through the round. Above the middle line Lv50 is ahead; below it the opponent is ahead.
+- It thinks all the time during a match. It uses one CPU thread fewer than the number of physical cores, up to about 12 (on Android, up to half the number of cores). With more cores it reads deeper. It uses about 0.7 to 1.3 GB of memory, more with more threads, until the game is closed.
+- On Windows and Linux it needs the folder `lv50` next to the executable. Without it Lv39Ex plays instead. On macOS and Android it is inside the application.
 
 ## Juraic playing 2P of the real game (Windows, a trial)
 
@@ -183,7 +192,9 @@ During a match, the number won is shown between the two fields: up to five as a 
 - 盤面の取得方法 defaults to メモリ読み取り（キャンセルなし）. Choosing Ex in the default memory mode switches to メモリ読み取り（キャンセルあり）. Screen capture also supports Ex. Screen capture holds each tap for two frames and accepts a faster route only if a one-frame input delay still lands the pair at the same position and orientation.
 - 入力方式 defaults to キー（スキャンコード）. Assign a keyboard to the 2P side in the real game.
 - The kind and the level of the AI can be changed on that screen. Each time it opens, they start from those of the 2P side in the settings.
-- Install the [ViGEmBus driver](#installing-the-virtual-pad-driver-vigembus) if you select 仮想パッド（非推奨）.
+- You can choose Lv50 as well. It plays with メモリ読み取り（キャンセルあり）, and the screen shows the win chance as [Lv50](#lv50) reads it. When you change to Lv50 after the play has begun, Lv50 plays from the next time you begin.
+- 先の組の読み取り, 乱数の種の読み取り and 相手の入力の読み取り are オフ (off) by default. When they are on, the AI also uses what the real game does not show on its screen.
+- Install the [ViGEmBus driver](#installing-the-virtual-pad-driver-vigembus) if you select 仮想パッド (virtual pad). In Steam, set Steam Input to disabled for the real game (Properties → Controller): more of the inputs then reach its next frame.
 - The following parts for investigating bugs are built only with `JURAIC_REALGAME_DEBUG=ON` in CMake. The released packages do not have them.
   - The record of each reading, written to `realgame\<date and time>` next to the executable. It can exceed 2 GB in one session.
   - Saving a picture of the real game's screen with the S key
@@ -192,7 +203,7 @@ During a match, the number won is shown between the two fields: up to five as a 
 
 ### Installing the virtual pad driver (ViGEmBus)
 
-This driver is for 仮想パッド（非推奨）. It was made by Nefarius Software Solutions.
+This driver is for 仮想パッド (virtual pad). It was made by Nefarius Software Solutions.
 
 1. Open the official release page: <https://github.com/nefarius/ViGEmBus/releases/tag/v1.22.0>
 2. Under "Assets" at the bottom of the page, download `ViGEmBus_1.22.0_x64_x86_arm64.exe`.
@@ -210,7 +221,7 @@ This driver is for 仮想パッド（非推奨）. It was made by Nefarius Softw
 - Two PCs are connected directly. One player chooses 部屋を立てる (open a room); the other enters that PC's address and chooses 部屋に入る (join the room).
 - There is no lobby or other way to find opponents. Contact each other and exchange the address yourselves.
 - The player who opens the room is 1P, and the one who joins is 2P. Both need the same version of Juraic Field.
-- The rules of the player who opens the room are used: the items of ルール in the settings, and 先行入力 (pre-input) and クイックドロップ (quick drop) of 操作.
+- The rules of the player who opens the room are used: the items of ルール in the settings, and 先行入力 (pre-input), クイックドロップ (quick drop) and キャンセル (cancels) of 操作.
 - To type the name or the address, press Enter on its row; finish with Enter or Esc. Ctrl+V pastes an address.
 - The address is hidden as ● marks, so that it does not appear on a stream. F1 switches between showing and hiding it.
 - A network match cannot be paused. Pressing Esc on the keyboard twice leaves the match.

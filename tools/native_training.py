@@ -119,6 +119,25 @@ def main():
                     lookups[0] += int(hits.split()[0])
                     lookups[1] += int(misses.split()[0])
         print('pictures', result, flush=True)
+    # Lv50: rounds that are the same on every machine (tests/fixtures/lv50-match.txt, made on Windows), and 20 seconds at
+    # the speed of a match, which the instrumented game may be too slow for.
+    receipt = target / ('lv50-optimized.txt' if args.recheck else 'lv50-instrumented.txt')
+    # (the check of the optimized game: up to three times, as a busy machine may miss an answer in the 20 seconds)
+    for left in (2, 1, 0) if args.recheck else (0,):
+        try:
+            run(game, '--check-lv50-match', receipt)
+            break
+        except subprocess.CalledProcessError:
+            if args.recheck:
+                print(receipt.read_text(encoding='utf-8') if receipt.exists() else 'no report of Lv50', flush=True)
+                if not left:
+                    raise
+    result = receipt.read_text(encoding='utf-8')
+    fixed = [l for l in result.splitlines() if l.startswith('決まった局 ')]
+    wanted = Path(__file__).resolve().parent.parent / 'tests/fixtures/lv50-match.txt'
+    if not fixed or fixed != wanted.read_text(encoding='utf-8').splitlines():
+        raise ValueError('the fixed rounds of Lv50 differ from ' + str(wanted) + ':\n' + result)
+    print('Lv50', result.splitlines()[-2], result.splitlines()[-1], flush=True)
     if args.recheck:
         print(f'route tables in all rounds: {lookups[0]} hits, {lookups[1]} misses', flush=True)
 

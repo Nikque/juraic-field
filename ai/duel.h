@@ -164,6 +164,10 @@ private:
         Timing timing{};
         int speed = 0, limit = 0;
         std::array<FastestWay, PLACEMENTS> ways{};
+#if defined(__GNUC__) && !defined(__clang__)
+        // (GCC writes a table of slots without a constructor of their own out slot by slot: minutes and gigabytes)
+        Slot() {}
+#endif
     };
     struct Bucket {
         std::array<Slot, 4> slots;

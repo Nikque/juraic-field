@@ -1,0 +1,83 @@
+#pragma once
+// Lv50：ニューラルネットワークと木の探索で打つ AI（中身は lv50/）。画面と対戦が使う口。
+#include "../game/rules.h"
+#include <array>
+#include <atomic>
+#include <cstdint>
+#include <cstdio>
+#include <filesystem>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace juraic::ai { struct Agent; }
+
+namespace play::lv50 {
+#if JURAIC_NET_SEAT
+inline constexpr bool BUILT = true;
+#else
+inline constexpr bool BUILT = false; // この組み立てには Lv50 が無い（選べない）
+#endif
+
+// 画面に出す、Lv50 の勝率。席は手を決めるたびに書くだけで、読まない（手の選び方には使わない）。画面は読むだけ。
+// 書く側・読む側とも待たない。読んでいる間に局が替わった時は、そのフレームは「無し」になる。
+struct Chance {
+    static constexpr uint32_t MOST = 1024; // 1局に残す手の数（あふれた分は捨てる）
+    struct Point { int64_t frame; float value; };
+    void begin() { count_.store(0, std::memory_order_release), round_.fetch_add(1, std::memory_order_release); }
+    void add(int64_t frame, float value, int64_t reads) {
+        const uint32_t n = count_.load(std::memory_order_relaxed);
+        if (n >= MOST || !(value >= 0) || frame < 0) return;
+        const uint32_t v = uint32_t((value > 1 ? 1.0f : value) * 1000000.0f + 0.5f);
+        point_[n].store(uint64_t(frame) << 32 | v, std::memory_order_relaxed);
+        reads_.store(reads, std::memory_order_relaxed);
+        count_.store(n + 1, std::memory_order_release);
+    }
+    // いまの局の手の列。reads：最後の手で読んだ回数。
+    std::vector<Point> read(int64_t& reads) const {
+        const uint32_t round = round_.load(std::memory_order_acquire), n = count_.load(std::memory_order_acquire);
+        std::vector<Point> out(n);
+        for (uint32_t i = 0; i < n; ++i) {
+            const uint64_t p = point_[i].load(std::memory_order_relaxed);
+            out[i] = {int64_t(p >> 32), float(uint32_t(p)) / 1000000.0f};
+        }
+        reads = reads_.load(std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (round_.load(std::memory_order_relaxed) != round) out.clear();
+        return out;
+    }
+
+private:
+    std::atomic<uint32_t> round_{0}, count_{0};
+    std::atomic<int64_t> reads_{0};
+    std::array<std::atomic<uint64_t>, MOST> point_{};
+};
+// 勝率の文字：1% 未満と 99% より上は、0% と 100% に見えないように小数1桁まで出す（それでも 0・1・99・100 に丸まる物は、小数を付けない）。
+inline std::string chanceText(float v) {
+    char text[16];
+    const double p = double(v) * 100;
+    if ((p >= 0.05 && p < 0.95) || (p >= 99.05 && p < 99.95)) std::snprintf(text, sizeof text, "%.1f%%", p);
+    else std::snprintf(text, sizeof text, "%d%%", int(p + 0.5));
+    return text;
+}
+
+
+#if JURAIC_NET_SEAT
+// 重み（lv50/net.lbin）と道の表（lv50/ways.bin）を directory から読む。数秒かかるので、裏のスレッドから呼ぶ。空：使える。ほか：使えない訳。
+std::string prepare(const std::filesystem::path& directory);
+bool ready();
+// この規則で打てるか（キャンセルあり・4色・4個で消える・通常の速さ）。
+bool fits(const juraic::Rules& rules);
+// アプリの中の対戦の席。seats：Lv50 の席の数（考えるスレッドを分ける）。考える所で失敗した時は、その局の残りを Lv39Ex が打つ。
+std::unique_ptr<juraic::ai::Agent> makeMatchAgent(std::shared_ptr<Chance> chance, int seats, std::string& reason);
+// 終わったラウンドで、Lv50 の答えが間に合わない事が多かったか（ラウンドの後に1回呼ぶ。Lv50 の席でなければ偽）。
+bool shortOfTime(juraic::ai::Agent* agent);
+// 窓を出さない確かめ（--check-lv50-match）：どの PC でも同じ手になる決まった局と、実時間の seconds 秒。0：合格。
+int checkMatch(const std::filesystem::path& directory, const std::filesystem::path& report, int seconds);
+#else
+inline std::string prepare(const std::filesystem::path&) { return "この版では Lv50 を使えません"; }
+inline bool ready() { return false; }
+inline bool fits(const juraic::Rules&) { return false; }
+inline bool shortOfTime(juraic::ai::Agent*) { return false; }
+#endif
+} // namespace play::lv50

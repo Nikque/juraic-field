@@ -45,6 +45,9 @@ public:
         // What became of each board the last scan found when the seats were to be bound (PrimaryBindNote14::text);
         // "over_limit": the last scan was not made, the regions to scan being more than it may read (FieldScan14::tooLarge).
         std::string bindNote = "-";
+        // When a round of the offline versus was last seen being played (clockUs; 0: not, or not since the seats were let
+        // go): both seats followed, or - while they are not - the players the last scan found (primaryOfflineRound14).
+        uint64_t offlineUs = 0;
     };
     static constexpr size_t KEPT = 64; // samples kept for `since`: about a second of play
     // When the seats are bound anew: PrimaryRebind14 (a seat's objects or board not where they were bound for 150 ms -
@@ -290,7 +293,7 @@ private:
             }
         } timer;
         status.fineTimer = timer.h != nullptr;
-        const auto unbind = [&] { binding = {}, follow.reset(), lookedUs = 0, rebind.reset(), status.bound = {}, status.operate = {}; };
+        const auto unbind = [&] { binding = {}, follow.reset(), lookedUs = 0, rebind.reset(), status.bound = {}, status.operate = {}, status.offlineUs = 0; };
         for (;;) {
             raise(binding.both());
             LARGE_INTEGER due{};
@@ -355,6 +358,15 @@ private:
                 fast.patient(false);
                 status.bindNote = scan.tooLarge() ? std::string("over_limit") : note.text();
                 if (!binding.both()) {
+                    fast.patient(true);
+                    const auto before = primaryPresent14(current, scan.marks(), quick);
+                    if (before.size() >= 2) {
+                        std::unique_lock<std::mutex> hold(lock_);
+                        wake_.wait_for(hold, std::chrono::milliseconds(60), [&] { return stop_; });
+                        if (stop_) return;
+                    }
+                    if (before.size() >= 2 && primaryOfflineRound14(before, primaryPresent14(current, scan.marks(), quick))) status.offlineUs = clockUs();
+                    fast.patient(false);
                     binding = {}, scanAt = clockMs() + (clockMs() < quickUntil ? 250 : 750), status.state = "unbound";
                     publish({}, false);
                     continue;
@@ -411,6 +423,7 @@ private:
                 publish({}, false);
                 continue;
             }
+            if (look.fresh && follow.last()->seat[0] && follow.last()->seat[1]) status.offlineUs = doneUs;
             if (look.fresh) ++status.samples, ++(look.step == 1 ? status.steps1 : look.step ? status.stepsMore : status.same);
             if (look.fresh && rawWanted()) {
                 for (int seat = 0; seat < 2; ++seat) {

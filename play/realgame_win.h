@@ -126,6 +126,28 @@ struct RealGameMode {
     // mark takes the straight ways there. The row of the level steps through both.
     bool ex = false;
     int shownLevel() const { return styleLevel(level, style); }
+    // Lv50 を選んでいる。控えは Lv39Ex なので、level と ex は Lv39Ex のまま持つ。
+    bool lv50 = false;
+    static constexpr bool lv50Offered() {
+#if JURAIC_NET_SEAT && JURAIC_REALGAME_MEMORY
+        return true;
+#else
+        return false;
+#endif
+    }
+    int playedLevel() const { return lv50 && lv50Offered() && level == juraic::ai::LAST_LEVEL && cancels() ? AI_LEVEL : shownLevel(); }
+    std::string levelRecord() const { return std::to_string(playedLevel()) + (playedLevel() == AI_LEVEL ? "" : cancels() ? "Ex" : ""); }
+    void stepLevel(int d) {
+        const bool was = lv50, top = !style && level == juraic::ai::LAST_LEVEL && cancels();
+        lv50 = false;
+        if (was && d < 0) return; // Lv39Ex へ
+        if (!was && d > 0 && top && lv50Offered()) { lv50 = true; return; }
+        const AiLevelPick to = stepAiLevelPick(level, style != 0, cancels(), d);
+        level = to.level;
+        style = to.quiet;
+        useSettingsEx(to.ex);
+        lv50 = !was && d < 0 && to.ex && level == juraic::ai::LAST_LEVEL && lv50Offered(); // Lv1 の前
+    }
     // Settings laid over those of the AI that plays 2P (realgame::overlayParams: name=value,...); "": the AI's as a match
     // against it has them.
     std::string aiSettings;
@@ -168,6 +190,7 @@ struct RealGameMode {
         lateTrial = false, primary.lateTrial = false;
 #endif
         stopPlaying(), stopPress();
+        lv50 = false;
         style = settingsStyle ? 1 : 0;
         level = settingsLevel < 1 ? 1 : settingsLevel > juraic::ai::LAST_LEVEL ? juraic::ai::LAST_LEVEL : settingsLevel;
         stopReading("the mode is opened");
@@ -182,15 +205,25 @@ struct RealGameMode {
         (void)i;
         return true;
     }
+#if JURAIC_REALGAME_MEMORY && JURAIC_NET_SEAT
+    mutable std::mutex netStatusLock;
+    std::string netReason = "操作開始前";
+    void setNetReason(const std::string& reason) {
+        std::lock_guard lock(netStatusLock);
+        netReason = reason;
+    }
+    std::string seatReason() const {
+        std::lock_guard lock(netStatusLock);
+        // 画面認識の間かどうかは席の訳と別（primaryFallback）。表示の時だけ重ねる。
+        return realgame::seatReasonShown14(primaryFallback.load(), netReason);
+    }
+#endif
     // The value of the row under the cursor changed by `by` steps; past either end it comes in again at the other
     // (as on the settings screen: Lv 36 → Lv 1). False: the row has no value.
     bool change(int by) {
         const Hold hold(state);
         if (row == ROW_LEVEL) {
-            const AiLevelPick to = stepAiLevelPick(level, style != 0, cancels(), by);
-            level = to.level;
-            style = to.quiet;
-            useSettingsEx(to.ex);
+            for (int k = by < 0 ? -by : by; k > 0; --k) stepLevel(by < 0 ? -1 : 1);
         }
 #if JURAIC_REALGAME_MEMORY
         else if(row==ROW_SOURCE){
@@ -297,6 +330,20 @@ struct RealGameMode {
     realgame::MenuPresser presser;
     std::wstring padError; // (the pad could not be plugged in as reading began)
 
+    // The AI presses the buttons of the real game's offline versus only: the driver of the pictures holds nothing until the
+    // game's own memory shows such a round being played, and again once it has not for OFFLINE_KEPT_US. (The play by the
+    // memory follows the seats of such a round only: bindPrimary14.)
+    static constexpr uint64_t OFFLINE_KEPT_US = 3000000;
+#if JURAIC_REALGAME_MEMORY
+    realgame::PrimaryRuntime14 offlineReader; // (while the AI plays by the pictures from the start)
+    bool offlineRound() const {
+        const uint64_t at = primaryPlaying ? primary.status().reader.offlineUs : offlineReader.status().offlineUs;
+        const uint64_t now = realgame::PrimaryRuntime14::clockUs();
+        return at && (now < at || now - at < OFFLINE_KEPT_US);
+    }
+#else
+    bool offlineRound() const { return false; }
+#endif
     // The driver of the pictures takes `agent` and is made ready to play (the caller holds `state`).
     void beginDriver(std::unique_ptr<juraic::ai::Agent> agent) {
         driver = realgame::Driver{};
@@ -335,7 +382,8 @@ struct RealGameMode {
     // The AI `agent` begins to play 2P. False, with the reason in `error`, when it cannot. `spare`: with the play by the
     // memory first, an agent like it for the driver of the pictures, which takes over while the memory cannot be read
     // (watchPrimary); none: nothing takes over.
-    bool startPlaying(std::unique_ptr<juraic::ai::Agent> agent, std::wstring& error, std::unique_ptr<juraic::ai::Agent> spare = nullptr) {
+    bool startPlaying(std::unique_ptr<juraic::ai::Agent> agent, std::wstring& error, std::unique_ptr<juraic::ai::Agent> spare = nullptr,
+                      std::unique_ptr<juraic::ai::Agent> netSeat = {}) {
         const Hold hold(state);
         if (reading != Reading::On) return error = L"先に「読み取り開始」で実機のウィンドウを選択してください", false;
         if (!pad.running() && !pad.start(error)) return false;
@@ -349,6 +397,9 @@ struct RealGameMode {
             setup.cancel = cancels(), setup.turnsSwapped = turnsSwapped, setup.listedPairs = listedPairs;
             setup.garbageRandom = garbageRandom;
             setup.opponentInput = opponentInput;
+#if JURAIC_NET_SEAT
+            setup.level = playedLevel();
+#endif
             // (with the record: also the bytes of the field and player objects for the first minutes, for finding where the
             //  score and the waiting garbage are kept - PrimaryDrive14::Setup::rawBytes)
             // (a folder of its own for each time the AI begins - the row of the screen that chooses how the field is read begins it
@@ -370,6 +421,12 @@ struct RealGameMode {
             primary.notice = [this] { return std::array<int, 2>{noticeShown[0].load(), noticeShown[1].load()}; };
             driver = realgame::Driver{};
             driver.me = seat; // (the seat the pictures are watched for: watchPrimary)
+#if JURAIC_NET_SEAT
+            primary.netStatus([this](const std::string& reason) { setNetReason(reason); });
+            primary.netEvent([this](int64_t frame, const std::string& line) { record.event(frame, line); });
+            if (netSeat) primary.start(setup, std::move(netSeat), std::move(agent));
+            else
+#endif
             primary.start(setup, std::move(agent));
             playing = primaryPlaying = true;
             record.event(tracker.frame, std::string("the AI plays ") + seatName() + " by the memory first: " + (setup.cancel ? "the ways over soonest (cancels)" : "the straight ways") + ", delay " +
@@ -378,6 +435,13 @@ struct RealGameMode {
                                             (listedPairs ? ", the pairs beyond the window read" : ""));
             return true;
         }
+#endif
+#if JURAIC_NET_SEAT
+        if (netSeat) setNetReason("実機の実行ファイルを特定できません");
+        if (netSeat) record.event(tracker.frame, "網の席を使わない理由　実機の実行ファイルを特定できません");
+#endif
+#if JURAIC_REALGAME_MEMORY
+        offlineReader.start(windowProgram(capture.window()));
 #endif
         beginDriver(std::move(agent));
         playing = true;
@@ -393,9 +457,18 @@ struct RealGameMode {
 #endif
     }
     // The AI changed on the screen while it plays (its kind, its level): `agent` plays 2P from the next pair on.
+#if JURAIC_NET_SEAT
+    void replaceAgent(std::unique_ptr<juraic::ai::Agent> agent, std::unique_ptr<juraic::ai::Agent> spare = nullptr,
+                      std::unique_ptr<juraic::ai::Agent> netSeat = {}) {
+#else
     void replaceAgent(std::unique_ptr<juraic::ai::Agent> agent, std::unique_ptr<juraic::ai::Agent> spare = nullptr) {
+#endif
         const Hold hold(state);
         if (!playing) return;
+#if JURAIC_NET_SEAT
+        setNetReason("対局中のレベル変更");
+        if (netSeat) record.event(tracker.frame, "網の席を使わない理由　対局中のレベル変更です");
+#endif
 #if JURAIC_REALGAME_MEMORY
         if (primaryPlaying) {
             primary.replaceAgent(std::move(agent), cancels());
@@ -405,7 +478,7 @@ struct RealGameMode {
         } else
 #endif
         driver.replaceAgent(std::move(agent));
-        record.event(tracker.frame, std::string("the AI from the next pair on: ") + (style ? "x3q" : "x3") + ", level " + std::to_string(shownLevel()) + (cancels() ? "Ex (the ways over soonest)" : ""));
+        record.event(tracker.frame, std::string("the AI from the next pair on: ") + (style ? "x3q" : "x3") + ", level " + levelRecord() + (cancels() ? " (the ways over soonest)" : ""));
     }
     void stopPlaying() {
         const Hold hold(state);
@@ -422,6 +495,7 @@ struct RealGameMode {
 #if JURAIC_REALGAME_MEMORY
         // (its thread sets the pad without holding `state`: it can be waited for here)
         if (primaryPlaying) primary.stop(), primaryPlaying = false;
+        offlineReader.stop();
         primaryFallback = false, primaryLost = 0;
         letGo(spareAgent);
 #endif
@@ -512,7 +586,7 @@ struct RealGameMode {
             if (primaryPlaying && primaryBack()) return drive(now, why); // (the memory is read again: its play goes on)
 #endif
             const int corrected = driver.corrected;
-            holdNothing = why == 3 || why == 4;
+            holdNothing = why == 3 || why == 4 || !offlineRound();
             const auto diagnosticDriverBegin=juraic::inputdiag::clock();
             held.buttons = driver.tick(follow, now);
             diagnosticDriverTime=juraic::inputdiag::clock()-diagnosticDriverBegin;
@@ -641,7 +715,7 @@ struct RealGameMode {
         // (bound, and the seat read in a sample of late: a reader stays bound for seconds while it reads nothing)
         if (s.cpuSeat || (s.reader.state == "bound" && realgame::primarySeatFresh14(s.seatReadUs, now))) primaryLost = 0;
         else if (tracker.side[driver.me].inHand) ++primaryLost;
-        if (primaryLost < PRIMARY_LOST || !spareAgent) return;
+        if (primaryLost < PRIMARY_LOST || !spareAgent || !offlineRound()) return;
         // (what the reading had as the driver of the pictures takes over, for the record)
         const std::string detail = "seat read " + (s.seatReadUs && now >= s.seatReadUs ? std::to_string(now - s.seatReadUs) : std::string("-1")) +
                                    " us ago, " + std::to_string(primaryLost) + " checks without the seat";
@@ -700,6 +774,7 @@ struct RealGameMode {
                 primaryLost>=PRIMARY_LOST?L"メモリ読み取り: 対戦中ですが、メモリから両プレイヤーのデータを読み取れません（AI は操作していません）":L"メモリ読み取り: 両プレイヤーのデータを検索中";
             return base+(DEBUG_PARTS?L"　組数 "+std::to_wstring(s.pairs)+L"　欠落 "+std::to_wstring(s.skipped)+L"　補正 "+std::to_wstring(s.repaired)+L"　画面認識への切り替え "+std::to_wstring(primaryFallbacks)+L" 回":L"");
         }
+        if(playing && !offlineRound())return L"実機のオフラインの対戦を確認できるまで、AI は操作しません";
         if(!memoryEnabled)return L"盤面: 画面認識";
         if(memoryMotionBound)return memoryMotionRunning?(follow.memoryNextAvailable(driver.me)?L"メモリ: 操作中の組と NEXT を照合して操作中":L"メモリ: 操作中の組を追跡して操作中（NEXT は画面認識）"):L"メモリ: 操作待機中";
         if(memoryUsed)return L"盤面: メモリから両プレイヤーの 14 段を取得。操作対象を照合中（NEXT は画面認識）";

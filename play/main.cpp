@@ -60,6 +60,13 @@
 #endif
 #endif
 #include <chrono>
+#include <cstdio>
+#if JURAIC_NET_SEAT
+#include <future>
+#if defined(_WIN32) && JURAIC_REALGAME_MEMORY
+#include "lv50_seat.h"
+#endif
+#endif
 #include <map>
 #include <memory>
 #include <set>
@@ -110,6 +117,11 @@ const wchar_t* menuText(MenuItem item) {
 #ifdef _WIN32
 LRESULT CALLBACK windowProc(HWND w, UINT m, WPARAM wp, LPARAM lp); // (below; a self test sends it the messages of the mouse)
 #endif
+
+// The wait until the next frame of the game, in whole milliseconds (1 to 16).
+inline int untilFrame(std::chrono::nanoseconds left) {
+    return int(std::clamp<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(left).count(), 1, 16));
+}
 
 struct App {
 #ifdef _WIN32
@@ -174,6 +186,29 @@ struct App {
     Toko toko;
     Versus versus;
     Viewer viewer;
+    // Lv50 is read (its weights and the tables of the ways) on a thread of its own, once, when it is first chosen.
+    std::shared_future<std::string> lv50Reading;
+    void readLv50() {
+        if (!lv50::BUILT || lv50Reading.valid()) return;
+        lv50Reading = std::async(std::launch::async, [folder = dataDirectory] { return lv50::prepare(folder); }).share();
+    }
+    void readLv50IfChosen() {
+        if (seatPicksLv50(settings, 0) || seatPicksLv50(settings, 1)) readLv50();
+    }
+    // Before Lv50 is seated: its reading is waited for.
+    void awaitLv50() {
+        readLv50IfChosen();
+        if (lv50Reading.valid()) lv50Reading.wait();
+    }
+    void tellLv50Missing() {
+        for (int i = 0; i < 2; ++i) {
+            if (versus.lv50Missing[i].empty()) continue;
+            std::string why = lv50Reading.valid() ? lv50Reading.get() : std::string();
+            if (why.empty()) why = versus.lv50Missing[i];
+            say(L"Lv50 の代わりに Lv39Ex が打ちます（" + fromUtf8(why) + L"）");
+            return;
+        }
+    }
 #ifdef _WIN32
     RealGameMode realGame;
 #endif
@@ -350,6 +385,7 @@ struct App {
     void loadAll() {
         scanMedia();
         const std::filesystem::path file = iniPath();
+        removeCutShortSaves(file);
         loadSettings(file, settings, [&](const std::string& line, size_t eq) {
             const std::string key = line.substr(0, eq);
             if (key == "netName" && eq + 1 < line.size()) netName = fromUtf8(line.substr(eq + 1)).substr(0, 12);
@@ -376,6 +412,7 @@ struct App {
     void startSpeed() {
         ai::route::setBigCaches(settings.aiReadCaches != 0);
         if (settings.aiRouteTables) loadRouteTables(exeDirectory);
+        readLv50IfChosen();
     }
     // The tables of the folder "route-tables" in `folder` (none there or not right: none taken, the ways searched).
     static void loadRouteTables(const std::filesystem::path& folder) {
@@ -700,8 +737,11 @@ struct App {
         case MENU_WATCH: // two AIs to watch
             // (the AI of a seat: its level - the AI settings aiLevel and aiLevel1, ai/level.h - and, at the top level,
             //  Juraic as it is or the one that does not poke, aiStyle and aiStyle1)
+            if (item != MENU_TWO) awaitLv50();
+            for (auto& before : versus.chance) before.reset(); // (of the match before: not another seat of Lv50 now)
             versus.seat(0, item == MENU_WATCH ? aiOfLevel(settings.aiLevel1, settings.aiStyle1) : "", settings);
             versus.seat(1, item == MENU_TWO ? "" : aiOfLevel(settings.aiLevel, settings.aiStyle), settings);
+            tellLv50Missing();
             chooseDevices(input, pads, item == MENU_TWO ? 2 : 1, versus.device);
             versus.startMatch(settings, newSeed());
             beginGame();
@@ -710,6 +750,8 @@ struct App {
         case MENU_REAL_GAME:
 #ifdef _WIN32
             realGame.open(settings.aiStyle, settings.aiLevel), realGame.useSettingsEx(levelEx(settings.aiLevel, settings.aiEx != 0, settings.rules.cancel));
+            realGame.lv50 = RealGameMode::lv50Offered() && seatPicksLv50(settings, 1) && realGame.cancels();
+            if (RealGameMode::lv50Offered()) readLv50();
 #if JURAIC_REALGAME_MEMORY
             loadRealGameWay();
 #endif
@@ -976,6 +1018,24 @@ struct App {
     // The AI begins to play 2P of the real game: as in a match against it, its search and its thinking as the settings
     // say (ai/level.h). (It waits for the pairs of 2P: in the menus nothing is pressed but what they need.) Playing
     // already, the AI of the level and style now chosen takes over from the next pair on.
+#if JURAIC_NET_SEAT
+    std::unique_ptr<ai::Agent> newNetSeat() {
+        auto& m = realGame;
+        if (m.playedLevel() != AI_LEVEL) return {};
+        const bool ready = lv50Reading.valid() && lv50Reading.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
+        std::string reason = ready ? lv50Reading.get() : "Lv50 の準備中です";
+        if (reason.empty() && !m.sourceFirst()) reason = "メモリ読み取りの時だけ使えます";
+        if (reason.empty()) {
+            if (auto seat = realgame::makeNetSeat14(reason)) {
+                m.record.event(m.tracker.frame, "席　Lv50　設定 " + realgame::netSeatSettings14());
+                return seat;
+            }
+        }
+        m.setNetReason(reason);
+        m.record.event(m.tracker.frame, "Lv50 の席を使わない理由　" + reason);
+        return {};
+    }
+#endif
     void startRealGameAI() {
         RealGameMode& m = realGame;
         Versus made;
@@ -1013,9 +1073,16 @@ struct App {
             seatRealAgent(spare);
         }
 #endif
+#if JURAIC_NET_SEAT
+        // 対局中の変更では、次の組から選んだレベルの担当に戻す。
+        auto netSeat = m.playing ? nullptr : newNetSeat();
+        if (m.playing) return m.replaceAgent(std::move(made.agent[m.seat]), std::move(spare.agent[m.seat]),
+                                             std::move(netSeat));
+#else
         if (m.playing) return m.replaceAgent(std::move(made.agent[m.seat]), std::move(spare.agent[m.seat]));
+#endif
         std::wstring error;
-        if (!m.startPlaying(std::move(made.agent[m.seat]), error, std::move(spare.agent[m.seat]))) say(error);
+        if (!m.startPlaying(std::move(made.agent[m.seat]), error, std::move(spare.agent[m.seat]), std::move(netSeat))) say(error);
     }
 #if JURAIC_REALGAME_MEMORY
     // The way the buttons go to the real game (RealGameMode::ROW_WAY) is kept from one start of the program to the
@@ -1095,7 +1162,7 @@ struct App {
         GetClientRect(w, &inside);
         std::wstring error;
         // (the head of the record: this build, the AI, the window read)
-        std::string about = std::string("Juraic Field, built ") + __DATE__ + " " + __TIME__ + "\nAI " + (m.style ? "x3q" : "x3") + ", level " + std::to_string(m.shownLevel()) + (m.cancels() ? "Ex" : "") +
+        std::string about = std::string("Juraic Field, built ") + __DATE__ + " " + __TIME__ + "\nAI " + (m.style ? "x3q" : "x3") + ", level " + m.levelRecord() +
                             "\nthe window read: " + std::to_string(inside.right) + " x " + std::to_string(inside.bottom) + " inside";
         if (m.startReading(w, userDirectory, about, error)) {
             m.confirmed = false, m.readSince = RealGameMode::clockFrame();
@@ -1163,6 +1230,7 @@ struct App {
             if (v > item.high) v = item.low;
             else if (v < item.low) v = item.high;
             table.apply(settings);
+            readLv50IfChosen();
             audio.setVolume(settings.volume);
             mediaChanged();
             if (heard) audio.play(SND_ROTATE);
@@ -1339,16 +1407,19 @@ struct App {
             if (pick >= 0) {
                 const int seat = pick / 2;
                 stepAiLevel(settings, seat, pick % 2 ? 1 : -1);
+                readLv50IfChosen();
                 v.picked[seat] = true;
                 if (heard) audio.play(SND_ROTATE);
             }
             const bool again = nav(NAV_OK) | start;
             if ((again || back) && (v.picked[0] || v.picked[1])) {
                 saveAll();
+                if (again) awaitLv50();
                 for (int i = 0; i < 2; ++i) {
                     if (v.picked[i] && again) v.seat(i, aiOfLevel(i ? settings.aiLevel : settings.aiLevel1, i ? settings.aiStyle : settings.aiStyle1), settings);
                     v.picked[i] = false;
                 }
+                if (again) tellLv50Missing();
             }
             if (again) v.startMatch(settings, newSeed()), beginGame();
             if (back) screen = Screen::Menu;
@@ -1378,6 +1449,7 @@ struct App {
         Versus& v = versus;
         v.weak = false;
         for (int i = 0; i < 2; ++i) {
+            if (lv50::shortOfTime(v.agent[i].get())) v.weak = true;
             const ai::X3Agent* x3 = dynamic_cast<const ai::X3Agent*>(v.agent[i].get());
             if (!x3 || !x3->thinkCount || x3->budgetMs() <= 0) continue; // (not in a self-test, which plays without the clock)
             // this round: what was added since the round before
@@ -1633,6 +1705,14 @@ struct App {
         if (!(screen == Screen::Versus && versus.state == Versus::MatchEnd)) pickHeld = 0; // (the mouse holds a level only at the end of a match)
         if (messageTimer) --messageTimer;
         updateMedia();
+#ifdef _WIN32
+        // (The keys are read wherever the window stands (keyboard.h), so they are taken only while it is in front. The
+        //  messages of the focus alone do not tell: a window first shown behind the others gets none, and one can come from
+        //  another program.)
+        if (!selfTest && focused && GetForegroundWindow() != window) focused = false, mouseDown = false;
+        // (back in front with no message of it: after the lock screen or a question of the system)
+        else if (!selfTest && !focused && GetForegroundWindow() == window && GetFocus() == window) focused = true;
+#endif
         readPads();
         switch (screen) {
         case Screen::Menu: updateMenu(); break;
@@ -1804,6 +1884,37 @@ struct App {
         gfx.text(title, 340, size == 2 ? 480.f : 490.f, 600, 60, size, rgb(255, 236, 120), 0);
         gfx.text(note, 340, 550, 600, 30, 0, rgb(200, 206, 226), 0);
     }
+    // The win chance as Lv50 reads it: the value now, and its run through the round (above the line: Lv50 is ahead).
+    void drawChance(const lv50::Chance& chance, const RectF& box, const std::wstring& title) {
+        int64_t reads = 0;
+        const auto points = chance.read(reads);
+        if (points.empty()) return;
+        const float words = box.right - box.left < 480 ? 116.f : 140.f, tall = box.bottom - box.top;
+        const float gx = box.left + words + 8, gy = box.top + 14, gw = box.right - 62 - gx, gh = tall - 28, mid = gy + gh / 2;
+        gfx.round(box, 8, rgb(16, 20, 34, 0.82f));
+        gfx.fitText(title, box.left + 6, box.top + 8, words - 8, 22, 0, rgb(200, 206, 226), 0);
+        const float last = points.back().value;
+        gfx.fitText(fromUtf8(lv50::chanceText(last)), box.left + 6, box.top + tall * 0.27f, words - 8, 42, 2, last >= 0.5f ? rgb(255, 150, 172) : rgb(150, 196, 255), 0);
+        std::wstring count = std::to_wstring(reads);
+        for (int i = int(count.size()) - 3; i > 0; i -= 3) count.insert(size_t(i), L",");
+        gfx.fitText(L"探索 " + count + L" 回", box.left + 6, box.bottom - 32, words - 8, 22, 0, rgb(180, 188, 212), 0);
+        const int64_t span = std::max<int64_t>(60 * FPS, points.back().frame + 5 * FPS); // (a minute wide; a longer round is drawn narrower)
+        const auto yOf = [&](float v) { return gy + (1 - v) * gh; };
+        size_t at = 0;
+        for (float dx = 0; dx < gw; dx += 2) {
+            const int64_t frame = int64_t(double(dx) / gw * double(span));
+            if (frame < points.front().frame) continue;
+            if (frame > points.back().frame + FPS / 2) break;
+            const float was = points[at].value;
+            while (at + 1 < points.size() && points[at + 1].frame <= frame) ++at;
+            const float v = points[at].value, y = yOf(v), from = yOf(was);
+            gfx.fill(rectF(gx + dx, std::min(y, mid), gx + dx + 2, std::max(y, mid)), v >= 0.5f ? rgb(232, 69, 107, 0.45f) : rgb(59, 139, 234, 0.45f));
+            gfx.fill(rectF(gx + dx, std::min(y, from) - 1.25f, gx + dx + 2, std::max(y, from) + 1.25f), rgb(255, 255, 255));
+        }
+        gfx.fill(rectF(gx, mid - 0.5f, gx + gw, mid + 0.5f), rgb(255, 255, 255, 0.35f));
+        gfx.fitText(L"Juraic", gx + gw + 4, gy - 4, 54, 20, 0, rgb(255, 150, 172));
+        gfx.fitText(L"相手", gx + gw + 4, gy + gh - 18, 54, 20, 0, rgb(150, 196, 255));
+    }
     void drawVersus() {
         const Versus& v = versus;
         // (a person in seat i uses device[i], except against the AI: the only person uses device[0])
@@ -1815,6 +1926,15 @@ struct App {
         if (v.weak) {
             gfx.round(rectF(446, 46, 834, 86), 10, rgb(20, 24, 44, 0.9f));
             gfx.text(L"処理落ち: AI が弱くなった可能性", 446, 50, 388, 30, 1, rgb(255, 170, 110), 0);
+        }
+        // (the win chance of Lv50, between the fields below the stars; two of them: one above the other)
+        if (v.state == Versus::Play || v.state == Versus::RoundEnd) {
+            const bool both = v.chance[0] && v.chance[1];
+            for (int i = 0; i < 2; ++i) {
+                if (!v.chance[i]) continue;
+                const float top = both ? 474.f + 106.f * float(i) : 480.f;
+                drawChance(*v.chance[i], rectF(446, top, 834, top + (both ? 100.f : 120.f)), both ? (i ? L"2P の勝率予測" : L"1P の勝率予測") : L"勝率予測");
+            }
         }
         const int picks = v.state == Versus::MatchEnd ? (v.agent[0] ? 1 : 0) + (v.agent[1] ? 1 : 0) : 0;
         const RoundState s = v.game.round.state;
@@ -1830,11 +1950,8 @@ struct App {
             // (the AI of each AI seat and its level, changed with the mouse for the next match: updateVersus)
             for (int seat = 0; seat < 2; ++seat) {
                 if (!v.agent[seat]) continue;
-                const int style = seat ? settings.aiStyle : settings.aiStyle1;
-                const int level = styleLevel(seat ? settings.aiLevel : settings.aiLevel1, style);
-                const unsigned tint = levelColor(level);
-                const bool ex = !style && levelEx(level, (seat ? settings.aiEx : settings.aiEx1) != 0, settings.rules.cancel);
-                const std::wstring words[3] = {L"◀", levelText(level, ex, style != 0), L"▶"};
+                const unsigned tint = seatLevelColor(settings, seat);
+                const std::wstring words[3] = {L"◀", seatLevelText(settings, seat), L"▶"};
                 gfx.text(seat ? L"2P" : L"1P", 352, pickBox(seat, 0).top, 40, 28, 0, rgb(200, 206, 226));
                 for (int k = 0; k < 3; ++k) {
                     const RectF r = pickBox(seat, k);
@@ -1847,14 +1964,19 @@ struct App {
         }
     }
 #ifdef _WIN32
+#if JURAIC_NET_SEAT
+    // JURAIC_SELFTEST_CHANCE = a file of "frame value reads" lines: the picture of the screen is taken with this curve.
+    bool selfTestChance = false;
+#endif
     void drawRealGame() {
         const RealGameMode& m = realGame;
         const RealGameMode::Hold hold(m.state); // (the thread of the play changes what is shown)
         const std::wstring who = L"2P"; // (the seat the AI plays)
         gfx.fitText(L"実機の 2P を Juraic が操作", 0, 30, CANVAS_W, 60, 2, rgb(255, 255, 255), 0);
-        const unsigned tint = levelColor(m.shownLevel());
+        const bool ai = m.playedLevel() == AI_LEVEL;
+        const unsigned tint = ai ? AI_LEVEL_COLOR : levelColor(m.shownLevel());
         std::wstring rows[RealGameMode::ROWS], values[RealGameMode::ROWS];
-        rows[RealGameMode::ROW_LEVEL] = L"レベル", values[RealGameMode::ROW_LEVEL] = levelText(m.shownLevel(), m.cancels(), m.style != 0);
+        rows[RealGameMode::ROW_LEVEL] = L"レベル", values[RealGameMode::ROW_LEVEL] = ai ? AI_LEVEL_TEXT : levelText(m.shownLevel(), m.cancels(), m.style != 0);
 #if JURAIC_REALGAME_MEMORY
         rows[RealGameMode::ROW_SOURCE] = L"盤面の取得方法";
         values[RealGameMode::ROW_SOURCE] = m.source==RealGameMode::SOURCE_FIRST_CANCEL?L"メモリ読み取り（キャンセルあり）":m.source==RealGameMode::SOURCE_FIRST?L"メモリ読み取り（キャンセルなし）":
@@ -1870,7 +1992,7 @@ struct App {
                                                        : L"5 秒後に " + std::wstring(RealGameMode::PRESS_BUTTON_NAMES[m.pressButton]) + L" を 1 回押す";
 #if JURAIC_REALGAME_MEMORY
         static constexpr const wchar_t* inputNames[RealPad::WAYS] = {
-            L"仮想パッド（非推奨）", L"キー（スキャンコード）",
+            L"仮想パッド", L"キー（スキャンコード）",
             L"キー（仮想キー）", L"キー（メッセージ）",
         };
         rows[RealGameMode::ROW_WAY] = L"入力方式", values[RealGameMode::ROW_WAY] = inputNames[m.pad.way()];
@@ -1904,6 +2026,14 @@ struct App {
             gfx.fitText(m.memoryText(), 44, y, 590, 20, 0, m.memoryUsed ? rgb(120, 230, 180) : rgb(240, 196, 110));
             y += 20;
 #endif
+#if JURAIC_NET_SEAT
+            if (ai) {
+                const auto reason = m.playing ? m.seatReason() : "操作開始前";
+                const auto line = reason.empty() ? L"席：Lv50" : L"席：Lv39Ex（" + fromUtf8(reason) + L"）";
+                gfx.fitText(line, 44, y, 590, 20, 0, rgb(255, 255, 255));
+                y += 20;
+            }
+#endif
             // What is known of the reading (its counters only with the parts for finding faults).
             std::vector<std::wstring> lines;
             if (!m.padError.empty()) lines.push_back(L"入力方式を開始できません");
@@ -1915,7 +2045,7 @@ struct App {
             if (m.reading == RealGameMode::Reading::Off) {
                 lines.push_back(L"読み取っていません。「読み取り開始」で、実機のウィンドウを再検索します。");
 #if JURAIC_REALGAME_MEMORY
-                lines.push_back(L"実機への入力には、「入力方式」で選んだ方法を使います（キーボード入力を推奨。仮想パッドは遅延があるため非推奨）。");
+                lines.push_back(L"実機への入力には、「入力方式」で選んだ方法を使います。");
 #else
                 lines.push_back(L"実機への入力には、キーボード入力（スキャンコード）を使います。");
 #endif
@@ -2014,6 +2144,9 @@ struct App {
             gfx.fitText(!t.clear ? L"エフェクト等で読み取り不可" : m.tracker.still(s) ? L"静止中" : L"動作中", x0, bottom + 34, W * cell + 50, 24, 0, rgb(180, 188, 212), -1);
             gfx.fitText(L"組 " + std::to_wstring(t.pairs), x0, bottom + 60, W * cell + 50, 24, 0, rgb(180, 188, 212), -1);
         }
+#if JURAIC_NET_SEAT
+        if (selfTestChance || (ai && m.playing && m.seatReason().empty())) drawChance(realgame::seatChance14, rectF(700, 506, 1232, 640), L"勝率予測");
+#endif
         gfx.fitText(debug ? L"↑↓: 選択　←→: 変更　Enter: 決定　S: 実機の画面を保存　Esc: 戻る" : L"↑↓ で選ぶ　←→ で変える　Enter で決定　Esc で戻る", 0, 650, CANVAS_W, 26, 0, rgb(150, 158, 186), 0);
     }
 #endif
@@ -2281,6 +2414,7 @@ struct App {
     }
     void present() {
 #ifdef _WIN32
+        if (!target && !createTarget()) return; // (not made again the last time: tried in each frame)
         RECT rc;
         GetClientRect(window, &rc);
         draw(float(rc.right), float(rc.bottom));
@@ -2430,13 +2564,14 @@ struct App {
             bool good = realGame.style == style && realGame.level == level && realGame.row == RealGameMode::ROW_LEVEL;
             const auto frame = [&](unsigned held) { selfNav = held, updateRealGame(), selfNavWas = selfNav; };
             const unsigned right = 1u << NAV_RIGHT, left = 1u << NAV_LEFT, below = 1u << NAV_DOWN, above = 1u << NAV_UP;
-            bool quiet = false, seenEx[ai::LAST_LEVEL - LEVEL_EX_FROM + 1]{};
-            for (int k = 0; k < levelPicks(true) + 1; ++k) {
+            bool quiet = false, lv50 = false, seenEx[ai::LAST_LEVEL - LEVEL_EX_FROM + 1]{};
+            for (int k = 0; k < levelPicks(true) + 1 + int(realGame.lv50Offered()); ++k) {
                 frame(right), frame(0);
+                lv50 |= realGame.playedLevel() == AI_LEVEL;
                 quiet |= realGame.style && realGame.shownLevel() == 36;
                 if (realGame.cancels()) seenEx[realGame.level - 36] = true;
             }
-            good = good && quiet && std::all_of(std::begin(seenEx), std::end(seenEx), [](bool seen) { return seen; }) && realGame.style == style && realGame.level == level;
+            good = good && quiet && lv50 == realGame.lv50Offered() && std::all_of(std::begin(seenEx), std::end(seenEx), [](bool seen) { return seen; }) && realGame.style == style && realGame.level == level;
             frame(left), frame(0), frame(right), frame(0), frame(left | right), frame(0);
             good = good && realGame.level == level && screen == Screen::RealGame && realGame.seat == 1;
             frame(below), frame(0);
@@ -2470,6 +2605,15 @@ struct App {
             if (frames == -15) {
                 frame(right), frame(0);
                 good = good && realGame.cancels() && realGame.shownLevel() == ai::LAST_LEVEL;
+#if JURAIC_NET_SEAT
+                if (const std::wstring curve = selfTestSetting(L"JURAIC_SELFTEST_CHANCE"); !curve.empty()) {
+                    std::ifstream in{std::filesystem::path(curve)};
+                    realgame::seatChance14.begin();
+                    int64_t at = 0, reads = 0;
+                    for (float v = 0; in >> at >> v >> reads;) realgame::seatChance14.add(at, v, reads);
+                    selfTestChance = true;
+                }
+#endif
             } else {
                 realGame.row = RealGameMode::ROW_SOURCE;
                 realGame.change(-2);
@@ -2551,8 +2695,16 @@ struct App {
                 at(2, true), mouseDown = false, updateVersus();
                 good = good && settings.aiLevel == ai::LAST_LEVEL && settings.aiEx == 1;
                 at(2, true), mouseDown = false, updateVersus();
+                if (lv50::BUILT) { // (Lv50 stands between the last level and Lv 1)
+                    good = good && seatPicksLv50(settings, 1) && settings.rules.cancel;
+                    at(2, true), mouseDown = false, updateVersus();
+                }
                 good = good && settings.aiLevel == 1 && settings.aiEx == 0;
                 at(0, true), mouseDown = false, updateVersus();
+                if (lv50::BUILT) {
+                    good = good && seatPicksLv50(settings, 1);
+                    at(0, true), mouseDown = false, updateVersus();
+                }
                 good = good && settings.aiLevel == ai::LAST_LEVEL && settings.aiEx == 1;
                 const auto soonest = [&](const char* name, int mark, bool with) {
                     Versus t;
@@ -2667,6 +2819,7 @@ struct App {
             //  of the settings, as when two AIs are watched: X3 and X3 unless the settings file names other levels.)
             // (JURAIC_SELFTEST_PERSON set: the 1P seat is left to the script, as a person against the AI - for the picture of
             //  such a match on a machine where the AI is short of time)
+            if (mode == 6 || mode == 7) awaitLv50();
             if (mode == 6 || mode == 7) v.seat(0, person ? "" : aiOfLevel(settings.aiLevel1, settings.aiStyle1), settings), v.seat(1, aiOfLevel(settings.aiLevel, settings.aiStyle), settings);
             v.startMatch(settings, 4242);
             ScriptBot bots[2];
@@ -3033,6 +3186,10 @@ int main(int argc, char** argv) {
         App::loadRouteTables(programFolder()); // (as the game by default: the same buttons, found sooner)
         return play::checkAiRound(fromUtf8(argv[2]), fromUtf8(argv[3]));
     }
+#if JURAIC_NET_SEAT
+    // Lv50 without a window: rounds that are the same on every machine, and 20 seconds as in a match (play/lv50.h).
+    if (argc == 3 && std::string_view(argv[1]) == "--check-lv50-match") return lv50::checkMatch(programFolder(), fromUtf8(argv[2]), 20);
+#endif
     static App a; // large (move history): not on the stack
     app = &a;
     a.exeDirectory = programFolder();
@@ -3089,6 +3246,10 @@ int main(int argc, char** argv) {
             next += frameTime;
         }
         a.present();
+        // (a window that is not seen is drawn with no wait for the display: without one here this loop would keep a core
+        //  busy, which the AI could think with)
+        if (SDL_GetWindowFlags(a.window.window) & (SDL_WINDOW_MINIMIZED | SDL_WINDOW_HIDDEN | SDL_WINDOW_OCCLUDED))
+            SDL_Delay(Uint32(untilFrame(next - Clock::now())));
     }
 }
 #else
@@ -3123,7 +3284,56 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
         LocalFree(caseArgs);
         return status;
     }
+#if JURAIC_NET_SEAT
+    // Lv50 の対戦の確かめ（窓を出さない。どの PC でも同じ手になる3局と、実時間の20秒）：--check-lv50-match <報告>
+    if (caseArgs && caseArgc == 3 && std::wstring_view(caseArgs[1]) == L"--check-lv50-match") {
+        wchar_t self[MAX_PATH];
+        GetModuleFileNameW(nullptr, self, MAX_PATH);
+        const int status = lv50::checkMatch(std::filesystem::path(self).parent_path(), caseArgs[2], 20);
+        LocalFree(caseArgs);
+        return status;
+    }
+#endif
+#if JURAIC_NET_SEAT && JURAIC_REALGAME_MEMORY
+    // Lv50 の決まった5局（時計を止めた局は、どの PC でも同じ手）：--check-lv50-rounds <設定の3行> <報告>
+    if (caseArgs && caseArgc >= 2 && std::wstring_view(caseArgs[1]) == L"--check-lv50-rounds") {
+        const int status = caseArgc == 4 ? realgame::checkNetRounds(caseArgs[2], caseArgs[3]) : 2;
+        LocalFree(caseArgs);
+        return status;
+    }
+#endif
+#if JURAIC_NET_SEAT && JURAIC_REALGAME_MEMORY
+    // Lv50 の確かめ（窓を出さず、実時間で1局。配った形のまま、実行ファイルの隣の物を読む）：--check-lv50 <報告>
+    if (caseArgs && caseArgc >= 2 && std::wstring_view(caseArgs[1]) == L"--check-lv50") {
+        int status = 2;
+        if (caseArgc == 3) {
+            wchar_t self[MAX_PATH];
+            GetModuleFileNameW(nullptr, self, MAX_PATH);
+            const std::filesystem::path folder = std::filesystem::path(self).parent_path();
+            App::loadRouteTables(folder);
+            const std::string why = lv50::prepare(folder);
+            if (why.empty()) status = realgame::checkNetSeat(caseArgs[2]);
+            else std::ofstream(std::filesystem::path(caseArgs[2]), std::ios::binary) << "Lv50 を使えません " << why << '\n', status = 1;
+        }
+        LocalFree(caseArgs);
+        return status;
+    }
+#endif
     if (caseArgs) LocalFree(caseArgs);
+#ifdef PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION
+    {
+        // The waits stay a millisecond long (timeBeginPeriod) while the window is minimized or covered: Windows 11 may
+        // take that back from a program none of whose windows is seen, and the buttons sent to the real game (playLoop)
+        // would then be up to a frame late.
+        PROCESS_POWER_THROTTLING_STATE power{};
+        power.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+        power.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
+        if (!SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &power, sizeof power)) {
+            power.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED; // (Windows 10: the other is not known)
+            SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &power, sizeof power);
+        }
+    }
+#endif
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     static App a; // large (move history): not on the stack
     app = &a;
@@ -3172,7 +3382,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     RegisterClassW(&wc);
     RECT rc{0, 0, 1280, 720};
     AdjustWindowRect(&rc, WS_OVERLAPPEDWINDOW, FALSE);
-    a.window = CreateWindowExW(WS_EX_ACCEPTFILES, wc.lpszClassName, L"Juraic Field 0.9.9.3", WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT,
+    a.window = CreateWindowExW(WS_EX_ACCEPTFILES, wc.lpszClassName, L"Juraic Field 1.0", WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT,
                                rc.right - rc.left, rc.bottom - rc.top, nullptr, nullptr, instance, nullptr);
     if (!a.window || !a.createTarget()) return 1;
     a.audio.init();
@@ -3216,6 +3426,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
             next += frameTime;
         }
         a.present();
+        // (a window that is not seen - minimized, the monitor off - is drawn with no wait for the display: without one here
+        //  this loop would keep a core busy, which the AI could think with)
+        if (IsIconic(a.window) || !a.target || (a.target->CheckWindowState() & D2D1_WINDOW_STATE_OCCLUDED))
+            MsgWaitForMultipleObjects(0, nullptr, FALSE, DWORD(untilFrame(next - Clock::now())), QS_ALLINPUT);
     }
 }
 #endif

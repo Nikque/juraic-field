@@ -3,7 +3,9 @@
 // (JuraicField.ini next to the executable; plain "name=value" lines).
 #include "../ai/level.h"
 #include "level_ex.h"
+#include "lv50.h"
 #include "../game/rules.h"
+#include <chrono>
 #include <algorithm>
 #include <charconv>
 #include <fcntl.h>
@@ -74,6 +76,7 @@ struct Settings {
     // PlacementAgent::fastestWays: a pair moved on the ground before it locks, turns that push the pair aside) -,
     // 0 = the level as it is, the straight way. No part without the cancel or below that level. aiEx: the 2P side,
     // aiEx1: the 1P side when two AIs are watched. The screens change it together with the level (Lv 36 → Lv 36Ex).
+    // 2 with the last level (AI_LEVEL_MARK): Lv50; where it cannot play, the seat plays the Ex of the last level.
     int aiEx = 0, aiEx1 = 0;
     // How the buttons of a person reach the game (play/input.h). Not rules: a replay holds the
     // buttons as these have made them.
@@ -104,6 +107,24 @@ inline void stepAiLevel(Settings& s, int seat, int by) {
     int& style = seat ? s.aiStyle : s.aiStyle1;
     int& level = seat ? s.aiLevel : s.aiLevel1;
     int& mark = seat ? s.aiEx : s.aiEx1;
+    if constexpr (lv50::BUILT) {
+        // Lv50 stands after the Ex of the last level and before Lv 1.
+        if (by > 1 || by < -1) {
+            for (int k = by < 0 ? -by : by; k > 0; --k) stepAiLevel(s, seat, by < 0 ? -1 : 1);
+            return;
+        }
+        const bool lv50 = picksLv50(level, style, mark, s.rules.cancel);
+        const bool top = !style && levelEx(level, mark != 0, s.rules.cancel) && level == juraic::ai::LAST_LEVEL;
+        if (lv50 && by < 0) {
+            mark = 1;
+            return;
+        }
+        if ((top && !lv50 && by > 0) || (!style && level == 1 && by < 0)) {
+            if (!s.rules.cancel) (seat ? s.aiEx1 : s.aiEx) = 0, s.rules.cancel = true;
+            level = juraic::ai::LAST_LEVEL, mark = AI_LEVEL_MARK;
+            return;
+        }
+    }
     const AiLevelPick next = stepAiLevelPick(level, style != 0, levelEx(level, mark != 0, s.rules.cancel), by);
     if (next.ex && !s.rules.cancel) {
         // A dormant mark in an older settings file must not change the other player's AI.
@@ -122,6 +143,18 @@ inline constexpr unsigned LEVEL_GROUP_COLORS[juraic::ai::LEVEL_GROUPS] = {0x8FD6
 // (ex: the level plays as its Ex - levelEx of play/level_ex.h says when)
 inline std::wstring levelText(int level, bool ex = false, bool quiet = false) { return aiLevelName(level, quiet, ex) + L"　" + LEVEL_GROUP_NAMES[juraic::ai::levelGroup(level)]; }
 inline unsigned levelColor(int level) { return LEVEL_GROUP_COLORS[juraic::ai::levelGroup(level)]; }
+// The level of a seat as the settings have it.
+inline bool seatPicksLv50(const Settings& s, int seat) {
+    return lv50::BUILT && picksLv50(seat ? s.aiLevel : s.aiLevel1, seat ? s.aiStyle : s.aiStyle1, seat ? s.aiEx : s.aiEx1, s.rules.cancel);
+}
+inline std::wstring seatLevelText(const Settings& s, int seat) {
+    if (seatPicksLv50(s, seat)) return AI_LEVEL_TEXT;
+    const int style = seat ? s.aiStyle : s.aiStyle1, level = styleLevel(seat ? s.aiLevel : s.aiLevel1, style);
+    return levelText(level, !style && levelEx(level, (seat ? s.aiEx : s.aiEx1) != 0, s.rules.cancel), style != 0);
+}
+inline unsigned seatLevelColor(const Settings& s, int seat) {
+    return seatPicksLv50(s, seat) ? AI_LEVEL_COLOR : levelColor(styleLevel(seat ? s.aiLevel : s.aiLevel1, seat ? s.aiStyle : s.aiStyle1));
+}
 
 // The parts of the settings screen.
 enum SettingSection { SEC_RULES, SEC_CONTROLS, SEC_AI, SEC_VIEW, SETTING_SECTIONS };
@@ -223,13 +256,13 @@ struct SettingsTable {
             // (with the cancel the levels from LEVEL_EX_FROM up come twice, the second time as "Ex": the row steps through
             //  both and keeps the mark in aiEx, which has no row of its own - play/level_ex.h)
             {L"AI のレベル（2P 側）", "aiLevel", 1, juraic::ai::LAST_LEVEL, 1, [](Settings& x) -> int& { return x.aiLevel; },
-             [this, &s](int v) { return levelText(styleLevel(v, s.aiStyle), !s.aiStyle && levelEx(v, s.aiEx != 0, cancel != 0), s.aiStyle != 0); }},
-            {L"AI の Ex（2P 側）", "aiEx", 0, 1, 1, [](Settings& x) -> int& { return x.aiEx; }, onOff},
+             [this, &s](int v) { return lv50::BUILT && picksLv50(v, s.aiStyle, s.aiEx, cancel != 0) ? std::wstring(AI_LEVEL_TEXT) : levelText(styleLevel(v, s.aiStyle), !s.aiStyle && levelEx(v, s.aiEx != 0, cancel != 0), s.aiStyle != 0); }},
+            {L"AI の Ex（2P 側）", "aiEx", 0, AI_LEVEL_MARK, 1, [](Settings& x) -> int& { return x.aiEx; }, onOff},
             {L"AI（観戦の 1P 側）", "aiStyle1", 0, 1, 1, [](Settings& x) -> int& { return x.aiStyle1; },
              [](int v) { return std::wstring(v ? L"Juraic 催促（極小）" : L"Juraic 催促（小）"); }},
             {L"AI のレベル（観戦の 1P 側）", "aiLevel1", 1, juraic::ai::LAST_LEVEL, 1, [](Settings& x) -> int& { return x.aiLevel1; },
-             [this, &s](int v) { return levelText(styleLevel(v, s.aiStyle1), !s.aiStyle1 && levelEx(v, s.aiEx1 != 0, cancel != 0), s.aiStyle1 != 0); }},
-            {L"AI の Ex（観戦の 1P 側）", "aiEx1", 0, 1, 1, [](Settings& x) -> int& { return x.aiEx1; }, onOff},
+             [this, &s](int v) { return lv50::BUILT && picksLv50(v, s.aiStyle1, s.aiEx1, cancel != 0) ? std::wstring(AI_LEVEL_TEXT) : levelText(styleLevel(v, s.aiStyle1), !s.aiStyle1 && levelEx(v, s.aiEx1 != 0, cancel != 0), s.aiStyle1 != 0); }},
+            {L"AI の Ex（観戦の 1P 側）", "aiEx1", 0, AI_LEVEL_MARK, 1, [](Settings& x) -> int& { return x.aiEx1; }, onOff},
             // (the pictures: one for each field and one for the rest of the screen; toko's field is the first player's)
             {L"背景（1P 側のフィールド）", PICTURE_KEYS[PICTURE_FIELD1], 0, int(s.backgroundFiles[PICTURE_FIELD1].size()), 1, [](Settings& x) -> int& { return x.background[PICTURE_FIELD1]; }, picture(PICTURE_FIELD1)},
             {L"背景（2P 側のフィールド）", PICTURE_KEYS[PICTURE_FIELD2], 0, int(s.backgroundFiles[PICTURE_FIELD2].size()), 1, [](Settings& x) -> int& { return x.background[PICTURE_FIELD2]; }, picture(PICTURE_FIELD2)},
@@ -251,7 +284,10 @@ struct SettingsTable {
         in(SEC_AI, {"aiAuto", "aiLead", "aiBudget", "aiThreads", "aiWidth", "aiDepth", "aiQueues", "aiBuildHold", "aiRouteTables", "aiReadCaches", "aiLevel", "aiLevel1"});
         in(SETTING_SECTIONS, {"aiStyle", "aiStyle1", "aiEx", "aiEx1"}); // (on no part of the screen: kept in the settings file, changed by the rows of the levels)
         for (SettingItem& item : items) {
-            if (item.key == "aiLevel" || item.key == "aiLevel1") item.color = levelColor;
+            if (item.key == "aiLevel" || item.key == "aiLevel1")
+                item.color = [this, &s, seat = int(item.key == "aiLevel")](int v) {
+                    return lv50::BUILT && picksLv50(v, seat ? s.aiStyle : s.aiStyle1, seat ? s.aiEx : s.aiEx1, cancel != 0) ? AI_LEVEL_COLOR : levelColor(v);
+                };
             if (item.key == "aiLevel")
                 item.change = [this](Settings& x, int by) {
                     stepAiLevel(x, 1, by);
@@ -364,6 +400,34 @@ inline std::wstring fromUtf8(const std::string& u) {
 // a millisecond at least - never 0 or less, which would be a search without a clock.
 inline int liveThinkBudget(int lead, int budget) {
     return lead > 0 ? std::max(1, std::min(budget, lead * 1000 / 60 - 20)) : budget;
+}
+
+// A save cut short (the program killed, the power gone) leaves the directory it wrote in beside the settings
+// (saveSettings: <settings>.tmp.<n>/settings). Taken away at the start once it is ten minutes old: one that another
+// process is writing in now stays. Only a directory of that name, and in it only that file. Returns how many went.
+inline int removeCutShortSaves(const std::filesystem::path& path,
+                               std::filesystem::file_time_type now = std::filesystem::file_time_type::clock::now()) {
+    int removed = 0;
+    std::error_code error;
+    const auto folder = path.parent_path().empty() ? std::filesystem::path(".") : path.parent_path();
+    const auto head = path.filename().u8string() + u8".tmp.";
+    std::vector<std::filesystem::path> found;
+    for (std::filesystem::directory_iterator it(folder, error), end; !error && it != end; it.increment(error)) {
+        const auto name = it->path().filename().u8string();
+        if (name.size() <= head.size() || !name.starts_with(head)) continue;
+        if (!std::all_of(name.begin() + std::ptrdiff_t(head.size()), name.end(), [](char8_t d) { return d >= u8'0' && d <= u8'9'; })) continue;
+        found.push_back(it->path());
+    }
+    for (const auto& directory : found) {
+        if (!std::filesystem::is_directory(std::filesystem::symlink_status(directory, error))) continue;
+        const auto file = directory / "settings";
+        const bool written = std::filesystem::is_regular_file(std::filesystem::symlink_status(file, error));
+        const auto time = std::filesystem::last_write_time(written ? file : directory, error);
+        if (error || now - time < std::chrono::minutes(10)) continue;
+        if (written) std::filesystem::remove(file, error);
+        if (std::filesystem::remove(directory, error) && !error) ++removed; // (not when anything else is in it)
+    }
+    return removed;
 }
 
 inline void loadSettings(const std::filesystem::path& path, Settings& s,

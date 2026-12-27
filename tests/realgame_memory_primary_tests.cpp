@@ -210,6 +210,52 @@ int main() {
         }
     }
     {
+        // The players of a round told from their objects alone: an offline round is one in which the counters of both seats
+        // go on and nobody but a person here or the CPU operates a seat.
+        const std::vector<uint64_t> both{Fixture::player(0), Fixture::player(1)};
+        const auto played = [&](Fixture& f, const std::vector<uint64_t>& players, bool on0, bool on1) {
+            const auto before = primaryPresent14(f.process, players, f.read);
+            if (on0) f.put(Fixture::field(0) + 0x108, uint32_t(900));
+            if (on1) f.put(Fixture::field(1) + 0x108, uint32_t(901));
+            return primaryOfflineRound14(before, primaryPresent14(f.process, players, f.read));
+        };
+        {
+            Fixture f;
+            check(played(f, both, true, true), "two people at this PC: an offline round");
+        }
+        for (int cpu : {0, 1}) {
+            Fixture f;
+            f.put(Fixture::operate(cpu), f.process.imageBase + PRIMARY_CPU_OPERATE14), f.put(Fixture::player(cpu) + 64, uint64_t(0));
+            check(played(f, both, true, true), "a person and the CPU: an offline round");
+        }
+        for (const uint64_t mark : {uint64_t(0x2acd20), uint64_t(0x2acb50)})
+            for (int which : {1, 2, 3}) {
+                Fixture f;
+                for (int s : {0, 1})
+                    if (which >> s & 1) f.put(Fixture::operate(s), f.process.imageBase + mark);
+                check(!played(f, both, true, true), "a seat operated by anyone else, or both: no offline round");
+            }
+        {
+            Fixture f;
+            check(!played(f, both, false, false), "objects left from a round before, their counters standing: no round");
+            check(!played(f, both, true, false), "one counter standing: no round");
+            Fixture g;
+            check(!played(g, {Fixture::player(1)}, true, true), "one player only: no round");
+            check(!played(g, {}, true, true), "no player: no round");
+        }
+        {
+            Fixture f;
+            f.put(Fixture::player(1) + 0x5e, uint8_t(0));
+            check(!played(f, both, true, true), "two players of one seat: no round");
+            Fixture g;
+            g.put(Fixture::operate(1) + 40, Fixture::player(0));
+            check(!played(g, both, true, true), "a controller that names another player: not taken for one of this PC");
+            Fixture h;
+            h.gone.insert(Fixture::operate(1) / 4096 * 4096);
+            check(!played(h, both, true, true), "a controller that cannot be read: not taken for one of this PC");
+        }
+    }
+    {
         // A seat whose board has no owner beside it (the game did not make its objects side by side): not bound by the
         // boards alone; bound from its player object, by the board its links name.
         const uint64_t away = 0x180000;

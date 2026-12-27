@@ -14,7 +14,7 @@ namespace play {
 class RealPad {
 public:
     enum Way { WAY_PAD, WAY_KEYS, WAY_KEYS_VIRTUAL, WAY_KEYS_WINDOW, WAYS };
-    static constexpr const wchar_t* WAY_NAMES[WAYS] = {L"仮想パッド（ViGEmBus・非推奨）", L"キーボード入力（スキャンコード）", L"キーボード入力（仮想キーコード）", L"キーボード入力（ウィンドウメッセージ）"};
+    static constexpr const wchar_t* WAY_NAMES[WAYS] = {L"仮想パッド（ViGEmBus）", L"キーボード入力（スキャンコード）", L"キーボード入力（仮想キーコード）", L"キーボード入力（ウィンドウメッセージ）"};
     static constexpr const char* WAY_RECORD_NAMES[WAYS] = {"the virtual pad", "keys by scan code", "keys by virtual key code", "keys as messages of the window"};
 
     VirtualPad pad;

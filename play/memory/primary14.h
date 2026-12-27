@@ -267,6 +267,50 @@ inline PrimaryBinding14 bindPrimary14(const FieldProcess& process, const std::ve
     return out;
 }
 
+// The players of the round, by the game's own objects: every player object among `players` (the places the scan found
+// the mark of their class at) whose field names it back, with its seat, whether a person at this PC or the game's own
+// CPU operates it, and the counter of its field. That counter goes on while the round is played; an object the game
+// has let go may be left in the heap as it was, and its counter stands.
+struct PrimaryPresent14 {
+    uint64_t player = 0;
+    int seat = -1;
+    bool local = false;
+    uint32_t tick = 0;
+};
+inline std::vector<PrimaryPresent14> primaryPresent14(const FieldProcess& process, const std::vector<uint64_t>& players, const FieldRead14& read) {
+    std::vector<PrimaryPresent14> out;
+    const uint64_t image = process.imageBase;
+    const auto word = [](const auto& bytes, size_t at) { uint64_t value = 0; std::memcpy(&value, bytes.data() + at, 8); return value; };
+    for (const uint64_t player : players) {
+        std::array<uint8_t, 160> p{};
+        std::array<uint8_t, 88> f{};
+        std::array<uint8_t, 56> o{};
+        PrimaryPresent14 one{player};
+        if (!primaryHeap14(process, player, p.size()) || !read(player, p.data(), p.size()) || word(p, 0) != image + 0x2ac500 || p[0x5e] > 1) continue;
+        const uint64_t field = word(p, 128), operate = word(p, 152);
+        if (!primaryHeap14(process, field, 0x10c) || !read(field, f.data(), f.size()) || word(f, 0) != image + 0x2b1470 || word(f, 80) != player ||
+            !read(field + 0x108, &one.tick, 4))
+            continue;
+        one.seat = p[0x5e];
+        one.local = primaryHeap14(process, operate, o.size()) && read(operate, o.data(), o.size()) && primaryLocalOperate14(word(o, 0), image) &&
+                    word(o, 40) == player && word(o, 48) == field;
+        out.push_back(one);
+    }
+    return out;
+}
+// A round of the offline versus is being played: `before` and `after`, a few frames apart, have a player of each seat
+// whose counter has gone on, and every such player is operated by a person at this PC or by the game's own CPU.
+inline bool primaryOfflineRound14(const std::vector<PrimaryPresent14>& before, const std::vector<PrimaryPresent14>& after) {
+    std::array<bool, 2> there{};
+    for (const PrimaryPresent14& a : after)
+        for (const PrimaryPresent14& b : before) {
+            if (a.player != b.player || a.tick == b.tick) continue;
+            if (!a.local || !b.local || a.seat != b.seat) return false;
+            there[size_t(a.seat)] = true;
+        }
+    return there[0] && there[1];
+}
+
 // The pair in play and the two shown as next, as the player's object of the next pairs holds them: three records of
 // (kind, axis, child), read twice with the object's own marks before and after. Exactly the reads of
 // published_next14.h (nothing of the pairs beyond the window, nor of where they come from).

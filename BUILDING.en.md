@@ -49,6 +49,21 @@ finds the same moves by its search (and takes longer to decide).
   `route tables in all rounds: … hits, … misses`. On Windows it also plays the way of the real game's screen capture
   (`--check-picture-rounds`).
 
+### The weights and the input table of Lv50 (`lv50/`)
+
+`lv50/net.lbin` (the weights of the network, about 5.7 MB) and `lv50/ways.bin` (the inputs that place a pair,
+about 1 MB) are in git. A build copies them into the folder `lv50` next to the game (macOS: inside the application;
+Android: inside the APK).
+
+- The network (`lv50/net/lnet.h`, `lnet_body.h`) runs on x64 and arm64. On x64 it picks the fastest of SSE4.1, AVX2,
+  AVX-VNNI and AVX-512 that the processor has, as the game starts (SSE4.1 only when built with Clang). Build without Lv50
+  with `-DJURAIC_NET_SEAT=OFF`.
+- `ways.bin` is made from `fastest-recorded.jrt` and `straight-recorded.jrt` of `route-tables`; rows that are the same are stored once:
+  `lv50_ways_gen <folder of the tables> <file to write>`. It then compares every placement of every field with the two.
+- `--check-lv50-match <report>` checks Lv50 without a window: three rounds that are the same on every machine, and 20
+  seconds at the speed of a match. The three rounds are also played with each of the other instruction sets the processor
+  has, and must be the same. The PGO training runs this check too, so that all of them are trained.
+
 On Windows, when SDL 3 is found, PlayStation pads and the Switch Pro Controller and Joy-Con are read through it.
 Once another program has asked these pads to send reports of their own kind (the Pro Controller on USB always
 does), the generic reading of Windows sees directions and buttons held that nobody holds.
@@ -97,6 +112,7 @@ On Linux the build also copies the font (`media/fonts`) to `fonts`.
 | `game_linked_rounds` | the late garbage of network matches: in whatever order the two seats advance, every frame equals a reference with a single ledger, and garbage never remains on both sides |
 | `net_match_over_a_line` | over a fake line inside the program that delays, loses and reorders, the two ends play the same match; refusing another version, leaving, disconnecting, a rematch; handling data that breaks the rules (the next opponent after one that cannot join, too many frames sent ahead, a delay out of range, values impossible as times) |
 | `net_udp_on_this_machine` | real UDP sockets used only inside this PC (`::1`): datagrams that are too long are skipped, the next opponent can join after one that cannot join or after unrelated data, datagrams from other senders have no effect during a match, the number of datagrams read per frame is limited |
+| `lv50_level` | the rules Lv50 plays, and the number of the level in the settings |
 | `replay_files` | reading replay files: what the game wrote reads back as it is; network replays with no delay or a delay out of range, and cut-off files, are refused |
 | `ai`, `ai_match_same_result`, `ai_toko_same_result`, `ai_tune_same_result` | the versus AI (search, reading, decisions, clock, levels, setting switches) and self-tests of the AI tools |
 | `all_chain_lengths` | generates the 228 settings of 1-19 chains × 3/4/5 colours × extra pieces (none, one, the largest number, a range up to it) and verifies every board independently |
@@ -134,9 +150,10 @@ python tests/verify_output.py generator.log --allow-extra
 | `generator/` | backward beam search, last pair check, full condition check, settings, parallel runs; the field type and search for 10 × 18 (`grid_field.h`, `grid_generator.h`, `grid_runner.cpp`) |
 | `app/` | the CLI entry point and console output |
 | `gui/` | the Windows GUI of the board generator, the editor, URL output, result files |
+| `lv50/` | Lv50: the network, the tree search, its seat in a match, the weights (`net.lbin`) and the input table (`ways.bin`) |
 | `media/` | the pictures and the music that come with the game, how they were made, and the font of the Linux version (`fonts/`) |
 | `third_party/` | the single-file libraries the Linux version uses (stb, dr_libs), ViGEmClient the Windows version uses for its virtual pad, and their licences |
 | `tests/` | the tests; `tests/reference/v030_engine.h` is the v0.3.0 engine kept for comparison |
-| `tools/` | matches between AIs (`ai_match`), measuring and tuning solo search (`ai_toko`, `ai_tune`), benchmarks, the reach rule comparison, making the AI's route tables (`route_table_gen`), making the release packages |
+| `tools/` | matches between AIs (`ai_match`), measuring and tuning solo search (`ai_toko`, `ai_tune`), benchmarks, the reach rule comparison, making the AI's route tables (`route_table_gen`), making the input table of Lv50 (`lv50_ways_gen`), making the release packages |
 | `examples/`, `benchmarks/` | examples of the generator and the record of its speed measurements |
 | `licenses/` | licences and notices for code used by the versus AI; the licences of what the Linux version contains (SDL 3, stb, dr_libs, BIZ UDPGothic; SDL 3 also in the Windows version) and of ViGEmClient in the Windows version |

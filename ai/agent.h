@@ -560,9 +560,17 @@ private:
     bool wayTo(const Observation& o, const PairControl& from, int id, InputPath& way) {
         return planner.plan(o.self().field, from, placement(id), o.timing, o.rules.speedPercent, way);
     }
+#if JURAIC_NET_SEAT
+protected:
+    virtual bool sureWayTo(const Observation& o, const PairControl& from, int id, InputPath& way) {
+#else
     bool sureWayTo(const Observation& o, const PairControl& from, int id, InputPath& way) {
+#endif
         return planner.planSure(o.self().field, from, placement(id), o.timing, o.rules.speedPercent, way);
     }
+#if JURAIC_NET_SEAT
+private:
+#endif
     static Pair currentColors(const Observation& o) {
         const Player& p = o.self();
         const bool inAir = p.phase == Phase::Control;
@@ -1032,7 +1040,11 @@ private:
     // The placement `pair` can still reach whose two pieces come down nearest to the columns of placement `id`; of equal
     // ones the one with the smaller number, and its way (`way`, left as it was when none) as a chosen placement has it
     // (planSure: the cells not sure of, the way over soonest). -1: none.
+#if JURAIC_NET_SEAT
+    virtual int nearest(const Observation& o, const PairControl& pair, int id, InputPath& way) {
+#else
     int nearest(const Observation& o, const PairControl& pair, int id, InputPath& way) {
+#endif
         const Player& p = o.self();
         const unsigned legal = legalPlacements(p.field);
         const Placement want = placement(id);

@@ -214,6 +214,11 @@ struct Versus {
     int64_t logged[2][5]{}; // what the AI of each seat had counted of its thinking when a round was judged last (App::judgeThinking)
     // When set: given the settings of the AI of a seat as they are made (seat), before the AI is made with them.
     std::function<void(int seat, ai::Params&)> adjust;
+    // The win chance as Lv50 on a seat reads it, for the screen (none: another AI, or a person).
+    std::shared_ptr<lv50::Chance> chance[2];
+    int lv50Seats[2]{}; // (how many seats of Lv50 its threads were shared out for)
+    // Lv50 on a seat: asked for, but not playing (the words for the screen; empty: it plays, or was not asked for).
+    std::string lv50Missing[2];
     // The settings adjust gives by name (as loadParams reads them): they keep their values over those of the AI's name
     // and level.
     ai::ParamGiven adjusted;
@@ -291,6 +296,29 @@ struct Versus {
         const bool juraic = name == "x3" || name == "x3q" || namedLevel;
         agentName[i] = juraic ? aiLevelName(level, quiet, ex)
                               : L"AI（" + std::wstring(name.begin(), name.end()) + L"）";
+        chance[i].reset(), lv50Missing[i].clear();
+        // (Lv50: the match on the screen only - the Ex of the last level, made above, plays where Lv50 cannot)
+        if (live && !realGameEx && !name.empty() && seatPicksLv50(s, i)) {
+            const bool both = chance[1 - i] != nullptr;
+            seatLv50(i, s, both ? 2 : 1);
+            if (both && chance[i] && lv50Seats[1 - i] != 2) seatLv50(1 - i, s, 2); // (two of them: the threads are shared out)
+        }
+        if (live && !chance[i] && chance[1 - i] && lv50Seats[1 - i] == 2) seatLv50(1 - i, s, 1); // (one left: all of them again)
+    }
+    void seatLv50([[maybe_unused]] int i, [[maybe_unused]] const Settings& s, [[maybe_unused]] int seats) {
+#if JURAIC_NET_SEAT
+        if (!lv50::ready()) lv50Missing[i] = "準備ができていません";
+        else if (!lv50::fits(s.rules)) lv50Missing[i] = "4色・4個で消えるルール・通常の速さの時だけ打ちます";
+        else {
+            auto shown = std::make_shared<lv50::Chance>();
+            if (auto made = lv50::makeMatchAgent(shown, seats, lv50Missing[i])) {
+                agent[i] = std::move(made), chance[i] = std::move(shown), lv50Seats[i] = seats;
+                agentName[i] = L"Lv50";
+                seatLog[i] = AiLog{};
+                seatLog[i].name = "lv50";
+            }
+        }
+#endif
     }
     void startMatch(const Settings& s, uint64_t seed) {
         seeds = Rng(seed);

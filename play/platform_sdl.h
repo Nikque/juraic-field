@@ -72,7 +72,7 @@ inline void programFolders(std::filesystem::path& data, std::filesystem::path& u
         const std::string wanted(static_cast<const char*>(list), listSize);
         SDL_free(list);
         // Keep using the last complete generation if this installation cannot complete.
-        copyGameFiles(wanted, cache, [](const std::string& name, std::string& bytes) {
+        const bool installed = copyGameFiles(wanted, cache, [](const std::string& name, std::string& bytes) {
             size_t size = 0;
             void* got = SDL_LoadFile(("game/" + name).c_str(), &size);
             if (!got) return false;
@@ -80,6 +80,7 @@ inline void programFolders(std::filesystem::path& data, std::filesystem::path& u
             SDL_free(got);
             return true;
         });
+        if (installed) removeLegacyGameFiles(original);
     }
     data = gameFilesDirectory(cache);
     if (data.empty()) {

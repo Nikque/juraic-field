@@ -89,6 +89,43 @@ inline std::optional<LegacyGameFiles> legacyGameFiles(const std::filesystem::pat
     return files;
 }
 
+// Once a complete generation is installed, the assets the old APK put straight under game/ are read no longer. Those of
+// its own list are removed, reached through no link; the list goes last, so that a removal cut short is finished on the
+// next start. What the list does not name stays.
+inline void removeLegacyGameFiles(const std::filesystem::path& directory) {
+    std::error_code error;
+    const auto list = directory / "files.txt";
+    if (!std::filesystem::is_directory(std::filesystem::symlink_status(directory, error)) ||
+        !std::filesystem::is_regular_file(std::filesystem::symlink_status(list, error))) return;
+    std::string manifest;
+    {
+        std::ifstream input(list, std::ios::binary);
+        if (!input) return;
+        manifest.assign((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+    }
+    // (the whole list is read before anything goes: a list that is not one names nothing to remove)
+    std::set<std::filesystem::path> files, folders;
+    if (!game_files_detail::visitManifest(manifest, true, [&](const std::string&, const std::filesystem::path& relative, size_t) {
+            if (*relative.begin() != "packaged") files.insert(relative);
+            return true;
+        })) return;
+    bool all = true;
+    for (const auto& relative : files) {
+        auto file = directory;
+        bool linked = false;
+        for (const auto& part : relative) {
+            file /= part;
+            linked = linked || std::filesystem::is_symlink(std::filesystem::symlink_status(file, error));
+        }
+        if (linked || !std::filesystem::is_regular_file(std::filesystem::symlink_status(file, error))) continue;
+        if (!std::filesystem::remove(file, error) || error) all = false;
+        for (auto folder = relative.parent_path(); !folder.empty(); folder = folder.parent_path()) folders.insert(folder);
+    }
+    for (auto folder = folders.rbegin(); folder != folders.rend(); ++folder)
+        std::filesystem::remove(directory / *folder, error); // (only an empty one goes)
+    if (all) std::filesystem::remove(list, error);
+}
+
 // Only a directory with a completed manifest can be used. The previous generation is kept
 // across the two renames that publish an update, so a restart between them still has a full set.
 inline std::filesystem::path gameFilesDirectory(const std::filesystem::path& cache) {

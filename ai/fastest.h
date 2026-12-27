@@ -41,6 +41,9 @@
 #include "../game/control.h"
 #include <algorithm>
 #include <atomic>
+#if JURAIC_NET_SEAT
+#include <chrono>
+#endif
 #include <functional>
 #include <vector>
 #ifdef JURAIC_DECISION_METRICS
@@ -72,6 +75,12 @@ private:
 
 class FastestSearch {
 public:
+#if JURAIC_NET_SEAT
+    bool downOnPath = false;
+    // この時刻を過ぎたら止め、それまでに着いた道のうち一番早い物を返す（無ければ偽）。初めの値は切。
+    std::chrono::steady_clock::time_point until{};
+    bool timedOut = false; // 前の探索は until で止めた
+#endif
     int maxStates = 50000; // states taken from the queue before the search gives up
     int states = 0;  // states the last search took from the queue
     bool gaveUp = false; // the last search stopped at maxStates (it found no way, and there may be one)
@@ -122,6 +131,9 @@ public:
 #endif
         states = 0;
         gaveUp = false;
+#if JURAIC_NET_SEAT
+        timedOut = false;
+#endif
         if (from.locked || limit <= 0) return false;
         haveLevelLoss = false;
         setUp(field, target, timing, speedPercent);
@@ -183,6 +195,18 @@ public:
             if (node.stale) continue;
             if (++states > maxStates) return gaveUp = true, false;
             if (stop && (states & 127) == 0 && stop->load(std::memory_order_relaxed)) return gaveUp = true, false;
+#if JURAIC_NET_SEAT
+            if (until.time_since_epoch().count() && (states & 31) == 0 && std::chrono::steady_clock::now() >= until) {
+                gaveUp = timedOut = true;
+                int soonest = 0;
+                for (size_t k = 0; !picture && k < nodes.size(); ++k) {
+                    if (!nodes[k].goal) continue;
+                    const int total = nodes[k].frames + after(nodes[k].p, timing);
+                    if (found < 0 || total < soonest) found = int(k), soonest = total;
+                }
+                break;
+            }
+#endif
             for (const uint8_t side : SIDES) {
                 // (a direction held is let go first; during a move none is taken)
                 constexpr uint8_t moves = BTN_LEFT | BTN_RIGHT, turns = BTN_CW | BTN_CCW;
@@ -203,6 +227,9 @@ public:
                         if constexpr (picture) {
                             if (down && downAtTarget && (node.p.x != target.x || node.p.dir != target.dir)) continue;
                         } else if (!down && !node.p.grounded && !hover) continue;
+#if JURAIC_NET_SEAT
+                        if (!down && downOnPath) continue;
+#endif
                         const uint8_t b = uint8_t(side | turn | down);
                         PairControl q = node.p;
                         const ControlEvents e = stepPair(q, cells, b, timing, speedPercent);

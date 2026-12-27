@@ -84,6 +84,14 @@ inline std::wstring aiLevelName(int level, bool quiet, bool ex) {
     return L"Lv" + levelNumber(level, ex);
 }
 
+// Lv50（play/lv50.h）。レベルの表（ai/level.h）には無く、Lv39Ex の次に選ぶ。設定には、一番上のレベルの Ex の印の 2 として残す。
+inline constexpr int AI_LEVEL = 50, AI_LEVEL_MARK = 2;
+inline const wchar_t* const AI_LEVEL_TEXT = L"Lv50　AI向け";
+inline constexpr unsigned AI_LEVEL_COLOR = 0x7CF5FF;
+constexpr bool picksLv50(int level, int style, int mark, bool cancel) {
+    return !style && mark == AI_LEVEL_MARK && level == juraic::ai::LAST_LEVEL && cancel;
+}
+
 static_assert(stepAiLevelPick(36, false, false, 1).quiet);
 static_assert(stepAiLevelPick(36, true, false, 1).ex);
 static_assert(stepAiLevelPick(37, false, false, -1).ex);

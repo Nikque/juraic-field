@@ -137,6 +137,7 @@ inline bool saveReplay(const std::filesystem::path& path, Replay& r) {
     std::error_code ignored;
     std::filesystem::create_directories(path.parent_path(), ignored);
     std::ofstream out(path, std::ios::binary);
+    if (!out) return false; // (nothing of ours is there to take away)
     out << "JURAIC_FIELD_REPLAY " << (r.linkDelay ? 2 : 1) << ' ' << TIMING_VERSION << "\nplayers " << r.players << '\n';
     if (r.linkDelay) out << "link " << r.linkDelay << '\n';
     SettingsTable table(r.settings);
@@ -170,8 +171,10 @@ inline bool saveReplay(const std::filesystem::path& path, Replay& r) {
             out << "\nAIEND\n";
         }
     }
-    out.flush();
-    return bool(out);
+    out.close();
+    if (out) return true;
+    std::filesystem::remove(path, ignored); // (cut short - a full disk: it could not be read)
+    return false;
 }
 
 inline bool loadReplay(const std::filesystem::path& path, Replay& r) {

@@ -97,6 +97,44 @@ static PrimarySeat14 seatOf(int seat, uint32_t tick, uint32_t put, bool operatin
     return s;
 }
 
+// The board still has a piece in the 14th row above the column where a piece of garbage lands.
+static void checkRow14Fall(const auto& check) {
+    const Timing timing = primaryTiming14(true);
+    PrimaryObserver14 seen(Rules{}, timing);
+    ai::Observation o;
+    const std::array<Pair, 3> pairs{{{Cell(1), Cell(2)}, {Cell(3), Cell(4)}, {Cell(2), Cell(3)}}};
+    uint32_t tick = 500;
+    const int me = 1;
+    const auto feed = [&](bool operating, uint32_t phase, bool fallen) {
+        PrimarySample14 sample;
+        sample.generation = 1;
+        sample.seat[0] = seatOf(0, tick, 4, true, pairs);
+        auto own = seatOf(me, tick, operating ? 4 : 5, operating, pairs);
+        own.pose.fieldActive = !operating, own.pose.phase = phase;
+        for (int y = 0; y < 7; ++y) own.field.f.set(1, y, Cell(1 + y % 2));
+        own.field.row14[1] = Cell(3);
+        own.counted = own.columnsKnown = own.trayKnown = true;
+        own.pieces = 8 + int(fallen), own.garbagePieces = int(fallen);
+        own.columnPieces[1] = uint8_t(own.pieces);
+        own.trayConfirmed = fallen ? 0 : 1;
+        sample.seat[me] = own;
+        ++tick;
+        return seen.observe(sample, me, {0, 0}, o);
+    };
+    bool ok = feed(true, 0, false);
+    ok = feed(true, 0, false) && ok;
+    for (int k = 0; k < 20; ++k) ok = feed(false, 0, false) && ok;
+    ok = feed(false, 8, false) && ok;
+    ok = feed(false, 10, true) && ok;
+
+    const int heights[W]{0, 7, 0, 0, 0, 0};
+    const int placed[W]{0, 1, 0, 0, 0, 0};
+    const int want = timing.garbageFrames(heights, placed, 1) + seen.quietFrames;
+    std::printf("row14 garbage wait: got %d, expected %d\n", o.self().wait, want);
+    check(ok && o.self().phase == Phase::Next && o.self().wait == want,
+          "row14 does not shorten the garbage fall");
+}
+
 // The counter of the frame in which the AI's reading of `o` (a sample of the counter `tick`, the same for both seats)
 // has the garbage waiting above seat `r` sure: none of it pending any more (-1: not within `most` frames).
 static int64_t sureAt(const ai::Observation& o, int r, int64_t tick, int most = 400) {
@@ -871,6 +909,8 @@ int main(int argc, char** argv) {
         ++checks;
         if (!b) ++failed, std::printf("FAIL %s\n", s);
     };
+    checkRow14Fall(check);
+    if (argc == 2 && std::string(argv[1]) == "--fall-frames-row14") return failed ? 1 : 0;
     check(testQuickTurnDelay(), "クイックターンを入力遅延と誤認しない。回戦間の測定を引き継がない");
     {
         const int64_t begun = rateEdgeShown(false), joined = rateEdgeShown(true);
@@ -2314,11 +2354,14 @@ int main(int argc, char** argv) {
         check(ok && o.player[0].scoring.allClear, "... and waits with the next pair in the hands");
         waits = false, put = 5, ok = feed(false);
         check(ok && !o.player[0].scoring.allClear && o.player[1].incoming.total() == 30, "the mark gone as a pair is put: the bonus is taken, its garbage waits above the other seat");
+        primaryListedPairs14 = true;
         listed = true, ok = feed(false);
         check(ok && o.tsumo.count() >= 3 + 3 + int(LISTED14) && o.tsumo.known(6) && o.tsumo.pair(6).axis == Cell(2) && o.tsumo.pair(7).axis == Cell(3) && o.tsumo.pair(13).child == Cell(3),
               "the pairs beyond the window: read, the AI is shown them after the window's three");
         listed = false, ok = feed(false);
-        check(ok && o.tsumo.count() >= 3 + 3 + int(LISTED14) && o.tsumo.pair(13).child == Cell(3), "the pairs beyond the window no longer read: those read before are still shown");
+        check(ok && o.tsumo.count() >= 3 + 3 + int(LISTED14) && o.tsumo.pair(13).child == Cell(3), "the pairs beyond the window not read for a while: those read before are still shown");
+        primaryListedPairs14 = false, ok = feed(false);
+        check(ok && o.tsumo.known(6) && !o.tsumo.known(7) && !o.tsumo.known(13), "the reading of the pairs beyond the window switched off: those only it had shown are forgotten");
     }
     {
         // Garbage on its way down: counted by the game in the field and above it no more, not in the board yet - shown

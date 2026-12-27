@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(juraic_field VERSION 0.9.9.3 LANGUAGES CXX)
+project(juraic_field VERSION 1.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED YES)
@@ -17,6 +17,10 @@ if(MSVC)
 elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|amd64")
     # core/field_bits.h uses SSE4.1; PEXT/PDEP is selected at run time.
     add_compile_options(-msse4.1 -mpopcnt)
+endif()
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 12)
+    # GCC 11 makes a loop of ai/fastest.h (setUp) that runs past its end.
+    add_compile_options(-fno-aggressive-loop-optimizations)
 endif()
 
 # The engine: bitboard core (header only) and the generator.
@@ -139,6 +143,36 @@ else()
     endif()
 endif()
 
+# Lv50 (lv50/): the AI of a neural network and a tree search, in the matches of the game on every system, and in the mode
+# of the real game on Windows. x64 (the fastest instructions the processor has, chosen as it starts) or arm64.
+option(JURAIC_NET_SEAT "Build Lv50 into the game" ON)
+if(JURAIC_NET_SEAT AND TARGET juraic_field_game)
+    target_sources(juraic_field_game PRIVATE play/lv50.h play/lv50_engine.h play/lv50_engine.cpp play/lv50_gate.h)
+    target_compile_definitions(juraic_field_game PRIVATE JURAIC_NET_SEAT=1 LV50_INT8=1)
+    target_include_directories(juraic_field_game PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/lv50")
+    if(WIN32 AND JURAIC_REALGAME_MEMORY)
+        target_sources(juraic_field_game PRIVATE play/lv50_seat.h play/lv50_seat.cpp play/lv50_check_game.h play/memory/primary_net_seat14.h)
+    endif()
+    if(MSVC)
+        target_link_options(juraic_field_game PRIVATE /STACK:8388608)
+    else()
+        # (the same numbers on every machine: a product and a sum are not made into one operation. GCC: at -O3 this file
+        # takes many minutes and gigabytes; its heavy loops are written with the instructions themselves)
+        set_source_files_properties(play/lv50_engine.cpp PROPERTIES COMPILE_OPTIONS
+            "-ffp-contract=off;$<$<AND:$<CXX_COMPILER_ID:GNU>,$<NOT:$<CONFIG:Debug>>>:-O2>")
+    endif()
+    # Its weights and its table of the ways, next to the game (Android: assets of the APK, android/app/build.gradle).
+    if(NOT ANDROID)
+        if(NOT DEFINED game_files)
+            set(game_files "$<TARGET_FILE_DIR:juraic_field_game>")
+        endif()
+        add_custom_command(TARGET juraic_field_game POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E make_directory "${game_files}/lv50"
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/lv50/net.lbin" "${CMAKE_CURRENT_SOURCE_DIR}/lv50/ways.bin" "${game_files}/lv50"
+            VERBATIM)
+    endif()
+endif()
+
 # Matches between AIs without a screen (ai/, play/replay.h).
 add_executable(ai_match tools/ai_match.cpp ai/agents.h ai/level.h ai/tactics.h ai/pace.h ai/exchange.h ai/gaze.h ai/value.h ai/agent.h ai/build.h ai/duel.h ai/observe.h ai/input.h play/replay.h play/settings.h)
 target_link_libraries(ai_match PRIVATE Threads::Threads)
@@ -158,10 +192,20 @@ add_executable(ai_tune tools/ai_tune.cpp tools/toko_game.h ai/build.h ai/detect.
 target_link_libraries(ai_tune PRIVATE Threads::Threads)
 # The tables of the ways from the spawn (ai/route_table.h).
 add_executable(route_table_gen tools/route_table_gen.cpp ai/route_table.h ai/route_tables.h)
+# The table of the ways of Lv50 out of two of them (lv50/net/way_table.h).
+add_executable(lv50_ways_gen tools/lv50_ways_gen.cpp lv50/net/way_table.h ai/route_table.h)
+target_include_directories(lv50_ways_gen PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/lv50")
 
 include(CTest)
 
 if(BUILD_TESTING)
+    # Lv50 in the list of the levels and the curve of its win chance (play/lv50.h). (Its play: --check-lv50 of the game.)
+    if(JURAIC_NET_SEAT)
+        add_executable(lv50_level_tests tests/lv50_level_tests.cpp play/lv50.h play/settings.h play/level_ex.h)
+        target_include_directories(lv50_level_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+        target_compile_definitions(lv50_level_tests PRIVATE JURAIC_NET_SEAT=1)
+        add_test(NAME lv50_level COMMAND lv50_level_tests)
+    endif()
     # Bitboard core and generator against cell-by-cell references, once with
     # the SSE implementation and once with the portable 64-bit one.
     add_executable(core_tests tests/core_tests.cpp)
@@ -255,6 +299,12 @@ target_link_libraries(ai_tests PRIVATE Threads::Threads)
     add_test(NAME realgame_screen_read COMMAND realgame_tests "${CMAKE_CURRENT_BINARY_DIR}")
     # (13 minutes on Windows run alone, longer on slower machines: more than the default 25)
     set_tests_properties(realgame_screen_read PROPERTIES TIMEOUT 3600)
+    add_executable(realgame_replay tools/realgame_replay.cpp tools/realgame_replay_drive.h)
+    target_link_libraries(realgame_replay PRIVATE Threads::Threads)
+    add_executable(realgame_fall_check tools/realgame_fall_check.cpp tools/realgame_fall_check.h)
+    target_link_libraries(realgame_fall_check PRIVATE Threads::Threads)
+    add_executable(realgame_tools_tests tests/realgame_tools_tests.cpp)
+    add_test(NAME realgame_tools COMMAND realgame_tools_tests)
     # The pairs put unseen under a light, numbered as the next pair appears.
     add_test(NAME realgame_put_unseen COMMAND realgame_tests --put-unseen)
     # Parts of the mode of the real game that are plain C++ (no window, no pad).

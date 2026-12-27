@@ -8,6 +8,9 @@
 // rest of that frame to be read by the game in the next.
 #include "../../ai/pace.h"
 #include "primary_play14.h"
+#if JURAIC_NET_SEAT
+#include "primary_net_seat14.h"
+#endif
 #include "primary_runtime14_win.h"
 #include <condition_variable>
 #include <cstdio>
@@ -29,6 +32,9 @@ public:
         bool turnsSwapped = true;     // the two turns are sent the other way round (the real game turns its pair so)
         std::filesystem::path record; // a folder for the record of the play (empty: none)
         uint64_t seed = 1;            // of the agent's rounds
+#if JURAIC_NET_SEAT
+        int level = 0;
+#endif
         // With a record: the bytes of each seat's field and player objects with every frame (PrimaryRuntime14::Raw14),
         // into raw.bin of the folder until it is this long - for finding where the score, the waiting garbage and
         // the chain are kept; boards.bin (PrimaryRuntime14::Board14) ends at the same length, and wide.bin, opened
@@ -60,6 +66,12 @@ public:
     // Sets the buttons on the pad (game/control.h Button bits, the turns as they go out), and tells what became of them
     // (PressResult14). Called on the thread of the play.
     std::function<PressResult14(uint8_t)> press;
+#if JURAIC_NET_SEAT
+    void netStatus(std::function<void(const std::string&)> status) { netSeat_.status = std::move(status); }
+    void netEvent(std::function<void(int64_t, const std::string&)> event) {
+        netSeat_.event = std::move(event);
+    }
+#endif
     // The garbage waiting above each field, as far as known (empty: none known). Called on the thread of the play.
     std::function<std::array<int, 2>()> notice;
     // The trial of buttons set late, while set: a side button or a turn newly pressed is set 0, 2, .. 14 ms after its
@@ -74,17 +86,29 @@ public:
     ~PrimaryDrive14() { stop(); }
     // The agent begins to play the seat. (Its taps a frame each; the second choice of a pair asked for in the air too,
     // the third pair being shown only as the pair appears.)
+#if JURAIC_NET_SEAT
+    void start(const Setup& setup, std::unique_ptr<juraic::ai::Agent> agent,
+               std::unique_ptr<juraic::ai::Agent> spare = {}) {
+#else
     void start(const Setup& setup, std::unique_ptr<juraic::ai::Agent> agent) {
+#endif
         stop();
         setup_ = setup;
         primaryListedPairs14 = setup.listedPairs;
         primaryGarbageRandom14 = setup.garbageRandom;
         primaryInputSeat14 = setup.opponentInput ? 1 - setup.me : -1;
+#if JURAIC_NET_SEAT
+        if (spare && !netSeatEligible14(setup.level, setup.cancel)) agent = std::move(spare);
+#endif
         prepare(agent.get(), setup.cancel);
         {
             std::lock_guard<std::mutex> hold(lock_);
             stop_ = false, agent_ = std::move(agent), next_.reset(), status_ = {};
         }
+#if JURAIC_NET_SEAT
+        netSeat_.begin(agent_, std::move(spare), setup.me, setup.cancel);
+#endif
+
         if (!setup_.record.empty()) {
             std::error_code ignored;
             std::filesystem::create_directories(setup_.record, ignored);
@@ -100,6 +124,14 @@ public:
                          "\tall_again_asked\tall_again_nothing_new\tall_again_no_speed\tall_again_no_time\tall_again_need_ms\tall_again_have_ms"
                          "\tahead_frames\tbudget_ms\tfirst_width\tall_rival_searches\tall_rival_reused\tall_rival_missed\tall_level\tall_revised"
                          "\tall_two_pairs_learned\tall_two_pairs_cut\tall_second_two_pairs\n";
+#if JURAIC_NET_SEAT
+            if (netSeat_.enabled()) {
+                std::ofstream(setup_.record / "net-seat-format.txt", std::ios::binary) << netSeatSettings14() << '\n';
+                netFile_.open(setup_.record / "net-seat.tsv");
+                netFile_ << kPrimaryNetSeatHeader14;
+            }
+#endif
+
             // (the reader: a row whenever it has scanned, bound or let go of the seats)
             reader_.open(setup_.record / L"primary-reader.tsv"), readerLine_.clear();
             reader_ << "us\tstate\tscans\tbinds\trebinds\tboards\tscan_ms\tscan_bytes\tplayer0\tfield0\tboard0\tplayer1\tfield1\tboard1\toperate0\toperate1\tbind_note\tabsent_pages\tpaged_in\trecord_dropped\n";
@@ -133,7 +165,11 @@ public:
         runtime_.start(setup_.program);
         recordPlay_ = record_.is_open();
         recordThinking_ = thinking_.is_open();
+#if JURAIC_NET_SEAT
+        if (netSeat_.enabled() || recordPlay_ || recordThinking_ || reader_.is_open() || faults_.is_open() ||
+#else
         if (recordPlay_ || recordThinking_ || reader_.is_open() || faults_.is_open() ||
+#endif
             raw_.is_open() || boards_.is_open() || wide_.is_open()) {
             recordStop_ = false;
             recordDropped_ = 0;
@@ -169,6 +205,10 @@ public:
         if (wide_.is_open()) wide_.close();
         if (faults_.is_open()) faults_.close();
         if (thinking_.is_open()) thinking_.close();
+#if JURAIC_NET_SEAT
+        if (netFile_.is_open()) netFile_.close();
+        netSeat_.stop();
+#endif
         if (reader_.is_open()) reader_.close();
         std::lock_guard<std::mutex> hold(lock_);
         agent_.reset(), next_.reset();
@@ -294,6 +334,10 @@ private:
     bool nextCancel_ = false; // Setup::cancel for next_ (taken into setup_ on the thread of the play, with the agent)
     Status status_;
     std::ofstream record_, raw_, faults_, reader_, boards_, wide_, thinking_;
+#if JURAIC_NET_SEAT
+    PrimaryNetSeat14 netSeat_;
+    std::ofstream netFile_;
+#endif
     std::thread recorder_;
     std::mutex recordLock_;
     std::condition_variable recordReady_;
@@ -394,6 +438,9 @@ private:
             readDiagnostics(dropped);
             for (const auto& [thinking, line] : lines)
                 (thinking ? thinking_ : record_) << line;
+#if JURAIC_NET_SEAT
+            netSeat_.write(netFile_);
+#endif
             if (const uint64_t now = PrimaryRuntime14::clockUs(); done || now >= flushAt) {
                 flushAt = now + 1000000;
                 if (recordPlay_) record_.flush();
@@ -466,6 +513,9 @@ private:
             // (the agent's settings as the play began with them: a player before this one may have left the ways over
             //  soonest switched off for a field not sure of, and the new one takes what it finds as what was asked for)
             player = makePrimaryPlayer14(*agent_, setup_.me, setup_.delay, setup_.cancel);
+#if JURAIC_NET_SEAT
+            netSeat_.attach(*player);
+#endif
             player->seed = setup_.seed;
             player->onRound = [this] { noteThinking(); };
         };
@@ -506,7 +556,11 @@ private:
                     make();
                     player->seed = seed;
                     // (the one before may still be thinking: let go on a thread of its own)
+#if JURAIC_NET_SEAT
+                    netSeat_.replace(std::move(old));
+#else
                     std::thread([gone = std::move(old)]() mutable { gone.reset(); }).detach();
+#endif
                 }
             }
             // The garbage waiting above each field: the game's own number where the seat's object has it (sooner than
@@ -517,7 +571,12 @@ private:
                 if (trayLast_[i] >= 0) waiting[i] = trayLast_[i];
             }
             const uint64_t driverBegin = PrimaryRuntime14::clockUs();
+            updatePrimaryFresh14(agent_.get());
+#if JURAIC_NET_SEAT
+            const uint8_t buttons = netSeat_.frame(*player, fresh, waiting);
+#else
             const uint8_t buttons = player->frame(s, waiting);
+#endif
             const uint64_t driverReply = PrimaryRuntime14::clockUs();
             const uint8_t out = setup_.turnsSwapped ? swapTurns(buttons) : buttons;
             if (resend_.exchange(false)) pad.lent();

@@ -155,6 +155,30 @@ private:
         if ((b & XINPUT_GAMEPAD_DPAD_RIGHT) || s.Gamepad.sThumbLX > 16000) bits |= 1ull << PAD_RIGHT;
         return true;
     }
+    // The kinds of the controllers plugged in now, as the raw input of Windows lists them, without those XInput reads (their
+    // names have "IG_"). False: they cannot be told.
+    static bool pluggedKinds(std::vector<Id>& kinds) {
+        UINT count = 0;
+        if (GetRawInputDeviceList(nullptr, &count, sizeof(RAWINPUTDEVICELIST)) == UINT(-1)) return false;
+        std::vector<RAWINPUTDEVICELIST> devices(count + 8);
+        count = UINT(devices.size());
+        const UINT got = GetRawInputDeviceList(devices.data(), &count, sizeof(RAWINPUTDEVICELIST));
+        if (got == UINT(-1)) return false;
+        for (UINT i = 0; i < got; ++i) {
+            if (devices[i].dwType != RIM_TYPEHID) continue;
+            RID_DEVICE_INFO info{};
+            info.cbSize = sizeof info;
+            UINT size = sizeof info;
+            if (GetRawInputDeviceInfoW(devices[i].hDevice, RIDI_DEVICEINFO, &info, &size) == UINT(-1)) return false;
+            if (info.hid.usUsagePage != 1 || info.hid.usUsage < 4 || info.hid.usUsage > 8) continue; // (sticks, pads and wheels)
+            wchar_t name[512] = L"";
+            UINT length = 511;
+            if (GetRawInputDeviceInfoW(devices[i].hDevice, RIDI_DEVICENAME, name, &length) == UINT(-1)) return false;
+            if (wcsstr(name, L"IG_")) continue;
+            kinds.push_back({uint16_t(info.hid.dwVendorId), uint16_t(info.hid.dwProductId)});
+        }
+        return true;
+    }
     static uint64_t readRaw(const Raw& raw) {
         bool buttons[32]{};
         Switch switches[8]{};
@@ -211,10 +235,14 @@ public:
                 list.clear();
                 listIds.clear();
                 xboxKinds.clear();
+                // (The list keeps a pad that was pulled out while this window is behind the others, and such a pad has the
+                //  layout of an Xbox pad no more: it was taken for another pad that stays. Only what is plugged in counts.)
+                std::vector<Id> plugged;
+                const bool known = pluggedKinds(plugged);
                 for (const Raw& raw : Raw::RawGameControllers()) {
                     const Id kind{raw.HardwareVendorId(), raw.HardwareProductId()};
                     if (Gamepad::FromGameController(raw)) xboxKinds.push_back(kind); // Xbox layout: XInput has it
-                    else list.push_back(raw), listIds.push_back(kind);
+                    else if (!known || std::find(plugged.begin(), plugged.end(), kind) != plugged.end()) list.push_back(raw), listIds.push_back(kind);
                 }
             }
         } catch (const winrt::hresult_error&) {

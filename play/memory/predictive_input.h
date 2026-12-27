@@ -27,7 +27,11 @@ inline void ageUnplayed(juraic::ai::Observation& o, int frames) {
 class PredictiveInput {
     struct Command {int64_t at;uint8_t buttons;};
     std::deque<Command> sent_;
+#if JURAIC_NET_SEAT
+    juraic::ai::Agent* agent_;
+#else
     juraic::ai::Agent& agent_;
+#endif
     std::optional<juraic::Player> expected_;
     int64_t last_=-1;
     uint8_t held_=0,applied_=0;
@@ -58,7 +62,14 @@ public:
     bool downInHand=false;
     juraic::ai::Observation predicted;
     bool predictionComplete=false;
+#if JURAIC_NET_SEAT
+    explicit PredictiveInput(juraic::ai::Agent& agent,int inputDelay):agent_(&agent),delay_(std::clamp(inputDelay,0,30)){}
+    void takeAgent(juraic::ai::Agent& agent) { agent_ = &agent; }
+    // 打ち手のボタンを、送る前に直す口（空なら、そのまま送る）。
+    std::function<uint8_t(const juraic::ai::Observation&,uint8_t)> refine;
+#else
     explicit PredictiveInput(juraic::ai::Agent& agent,int inputDelay):agent_(agent),delay_(std::clamp(inputDelay,0,30)){}
+#endif
     uint8_t plannedAt(int64_t gameFrame)const{return at(gameFrame);}
     // The own side as the model has it after the frame the buttons last given are for (nothing: not known). For records.
     const std::optional<juraic::Player>& expected()const{return expected_;}
@@ -111,10 +122,19 @@ private:
         else {
             const bool off=expected_ && (current.frame!=last_+1 || (pairOnly?mine.phase==juraic::Phase::Control && !sameControl(*expected_,mine):!sameControl(*expected_,mine)));
             if(off || (again_ && mine.phase==juraic::Phase::Control)){
+#if JURAIC_NET_SEAT
+                ++corrections;if(auto* placing=dynamic_cast<juraic::ai::PlacementAgent*>(agent_))placing->steer(predicted);
+#else
                 ++corrections;if(auto* placing=dynamic_cast<juraic::ai::PlacementAgent*>(&agent_))placing->steer(predicted);
+#endif
             }
             again_=keep;
+#if JURAIC_NET_SEAT
+            uint8_t answered=agent_->frame(predicted);
+            if(refine && !keep)answered=refine(predicted,answered);
+#else
             uint8_t answered=agent_.frame(predicted);
+#endif
             if(downInHand && current.self().phase==juraic::Phase::Control && mine.phase!=juraic::Phase::Control && mine.phase!=juraic::Phase::Dead)answered|=juraic::BTN_DOWN;
             if(!keep)held_=answered;
             expected_=mine;
