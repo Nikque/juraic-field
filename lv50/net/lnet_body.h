@@ -770,7 +770,7 @@ private:
     std::unique_ptr<crew::SharedStore> boards, columns; // 盤の幹、席ごとの列の答え
     std::atomic<crew::SharedStore*> lent{nullptr}, lentColumns{nullptr};
 
-    std::mutex lock;
+    mutable std::mutex lock;
     std::vector<std::unique_ptr<Ctx>> idle;
     int out = 0;  // 貸している置き場の数（共有の覚えに触るのも、借りている間だけ）
     Counts total; // 返された置き場の数え物の合計（lock の中で足す）
@@ -858,6 +858,12 @@ public:
         V::done();
         give(std::move(c.ctx));
     }
+#ifdef LV50_LEND_PROBE
+    bool hasIdle() const override {
+        std::lock_guard<std::mutex> g(lock);
+        return !idle.empty();
+    }
+#endif
     Counts counts() override {
         std::lock_guard<std::mutex> g(lock);
         return total;
@@ -865,15 +871,28 @@ public:
 
     void share(int) override {
         std::lock_guard<std::mutex> g(lock);
-        if (boards || !sets) return;
-        boards = std::make_unique<crew::SharedStore>(SHARED_BOARDS, KEY * sizeof(uint64_t), (planes && boned ? size_t(bone::BONE_SIDE) : 0) + sizeof(float) * (1 + (planes ? 0 : size_t(W) * size_t(d))) + sizeof(int16_t) * size_t(CELLS) * size_t(cp) + (bytePolicy ? sizeof(float) + sizeof(int16_t) * size_t(CELLS) * size_t(cp) : 0));
-        lent.store(boards.get(), std::memory_order_release);
-        if (!sideSets) return;
+        if (!sets) return;
+        if (!boards) {
+            boards = std::make_unique<crew::SharedStore>(SHARED_BOARDS, KEY * sizeof(uint64_t), (planes && boned ? size_t(bone::BONE_SIDE) : 0) + sizeof(float) * (1 + (planes ? 0 : size_t(W) * size_t(d))) + sizeof(int16_t) * size_t(CELLS) * size_t(cp) + (bytePolicy ? sizeof(float) + sizeof(int16_t) * size_t(CELLS) * size_t(cp) : 0));
+            lent.store(boards.get(), std::memory_order_release);
+        }
+        if (!sideSets || columns) return;
+#ifdef LV50_COLUMNS_PROBE
+        LV50_COLUMNS_PROBE();
+#endif
         columns = std::make_unique<crew::SharedStore>(SHARED_SIDES, sizeof(SideKey), sideSize * sizeof(float) + 1); // 中身と、手の口の列の分があるか
         lentColumns.store(columns.get(), std::memory_order_release);
     }
-    const crew::SharedStore* shared() const override { return lent.load(std::memory_order_acquire); }
-    const crew::SharedStore* sharedColumns() const override { return lentColumns.load(std::memory_order_acquire); }
+    std::optional<crew::SharedStore::Counts> shared() const override {
+        std::lock_guard<std::mutex> g(lock);
+        if (!boards) return std::nullopt;
+        return boards->counts();
+    }
+    std::optional<crew::SharedStore::Counts> sharedColumns() const override {
+        std::lock_guard<std::mutex> g(lock);
+        if (!columns) return std::nullopt;
+        return columns->counts();
+    }
     std::unique_ptr<Stripped> strip() override {
         auto big = std::make_unique<Big>();
         std::lock_guard<std::mutex> g(lock);
@@ -1677,8 +1696,8 @@ private:
             float* to = b + i * D;
             for (int j = 0; j < d; j += V::N) {
                 F v = V::add(V::add(V::load(axis + j), V::load(child + j)), V::load(whole + j));
-                v = V::fma(V::toFloat(V::loadI(m0 + j)), V::mul(V::load(fm.scale.data() + j), u0), V::add(V::load(fm.b.data() + j), v));
-                v = V::fma(V::toFloat(V::loadI(m1 + j)), V::mul(V::load(cell.scale.data() + j), u1), V::add(V::load(cell.b.data() + j), v));
+                v = MoveV<V>::fma(V::toFloat(V::loadI(m0 + j)), V::mul(V::load(fm.scale.data() + j), u0), V::add(V::load(fm.b.data() + j), v));
+                v = MoveV<V>::fma(V::toFloat(V::loadI(m1 + j)), V::mul(V::load(cell.scale.data() + j), u1), V::add(V::load(cell.b.data() + j), v));
                 V::store(to + j, v);
             }
         }

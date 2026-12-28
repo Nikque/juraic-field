@@ -648,7 +648,7 @@ public:
         ++game_;
         room_->clear();
         room_->resume();
-        chosen_ = chosenPair_ = calmPair_ = -1;
+        chosen_ = chosenPair_ = calmPair_ = calmAsked_ = choiceWorldPair_ = -1;
         choiceWorldValid_ = false;
         lv39_.reset();
         roundSeed_ = seed;
@@ -827,12 +827,12 @@ protected:
             }
         }
         chosen_ = id, chosenPair_ = o.self().phase == Phase::Control ? o.self().nextPair - 1 : o.self().nextPair;
-        if (rooted && id >= 0) choiceWorld_ = w, choiceWorldValid_ = true;
+        if (rooted && id >= 0) choiceWorld_ = w, choiceWorldValid_ = true, choiceWorldPair_ = chosenPair_;
         // （②' は見えない組を引いて深く読んだ答えなので、浅い答えには数えない。数は stats の from[5] と記録に残る）
         // （今の根をもう読み切っている時も数えない：どこへ置いても負けが確定した組は、試行0で読み終わる）
         if ((from == From::Policy || from == From::Lowest) && !readOut_ && ++shallow_ >= config_.shallowLimit) signal(FALL_SHALLOW);
         if (from != From::Lowest || readOut_) dead_ = 0;
-        else if (++dead_ >= config_.deadLimit) signal(FALL_DEAD);
+        else ++dead_;
         airPair_ = -1;
         if (config_.airFrames > 0 && rooted && !refused_ && id >= 0 && (from == From::Older || from == From::Policy || from == From::Lowest)) {
             airPair_ = chosenPair_, airLeft_ = config_.airFrames, airMark_ = chosenMark, airKind_ = from == From::Older ? 0 : 1, airSince_ = o.frame;
@@ -841,6 +841,7 @@ protected:
         }
         const int64_t depth = answerTicket_ == ticket_ ? int64_t(trials) + carried : 0; // いまの根で読めている深さ
         reading_ = config_.airRead > 0 && rooted && !refused_ && id >= 0 && !readOut_ && depth < config_.airLine && wantsMore(o);
+        if (!reading_) givenUp(); // （読み足す組は、空中でも答えが来ないまま終わった時）
         if (reading_) {
             airPair_ = chosenPair_, airLeft_ = config_.airRead, airMark_ = chosenMark, airSince_ = o.frame, rivalMoves_ = o.opponent().moves, need_.fill(0), differed_ = false;
             airFrom_ = answerTicket_ == ticket_ ? depth : config_.minDepth;
@@ -1223,6 +1224,7 @@ private:
     // 出た所の世界 w で判じ、決まっていれば、何も消えない手（calmMoves_）を控える。
     void calm(const World& w, int me, unsigned legal) {
         const ai::DuelPlayer& p = w.d.player[me];
+        calmAsked_ = p.nextPair - 1;
         const auto begin = Clock::now();
         const bool sure = last_.certain(w, me, config_.calmSteps, config_.stoppedClock ? 0 : config_.calmMicros);
         unsigned moves = 0;
@@ -1553,6 +1555,10 @@ private:
             && thirdPair_ == chosenPair_ && thirdAt_ >= 0;  // （3組目が見えていない組は、見えたら根が替わる）
     }
     void stopReading() { reading_ = false, airPair_ = -1, airLeft_ = 0, signature_ = 0; }
+    // 答えの来ない組が続いた時の合図。
+    void givenUp() {
+        if (dead_ >= config_.deadLimit) signal(FALL_DEAD);
+    }
     // 決めた後に相手が新しく置いて、それが消えている（撃った）。
     static bool fired(const Player& q, int since) { return q.moves > since && (q.phase == Phase::Wave || q.chain.chains > 0); }
 
@@ -1588,7 +1594,16 @@ private:
         bool turned = false;
         if (mine && a.trials >= config_.minTrials && depthOf(a) >= config_.minDepth) dead_ = 0; // （遅れただけで、この組の答えは来た）
         if (inHand && !struckNow && mine && a.trials >= config_.minTrials && depthOf(a) >= airFrom_) {
-            const int id = moveOf(a, p.field, openMoves(p, legalPlacements(p.field)), false);
+            int id = moveOf(a, p.field, openMoves(p, legalPlacements(p.field)), false);
+            // （相手の窒息が決まっているかを、まだ判じていない組：消える手へ替えようとする時に、答えの勝率が線に届いていれば1回判じる）
+            if (config_.calmEnd && a.value >= config_.calmLine && calmAsked_ != airPair_ && choiceWorldPair_ == airPair_ && id >= 0 && id != chosen_ && !quietMoves(p.field, &p.colors, 1, 1u << id)) {
+                calm(choiceWorld_, o.me, legalPlacements(p.field));
+                if (calmPair_ == airPair_) {
+                    std::lock_guard<std::mutex> g(config_.stats->lock);
+                    if (!config_.stats->log.empty()) config_.stats->log.back().calm = calmMark_;
+                }
+                id = moveOf(a, p.field, openMoves(p, legalPlacements(p.field)), false);
+            }
             const auto moveAt = [&](int want) -> const room::RankedMove* {
                 for (int k = 0; k < a.count; ++k)
                     if (a.move[k].id == want && a.move[k].visits > 0) return &a.move[k];
@@ -1630,6 +1645,7 @@ private:
                 if (beam_ && row.beam == beam::Guide::Reading && beam_->state() == beam::Guide::Mixed) row.beam = 3;
             }
         }
+        givenUp();
         stopReading();
         pendingValid_ = false; // （古い見込みの根は渡さない）
         aim(o);                // 今の姿で、置いた後の根へ移る
@@ -1889,6 +1905,7 @@ private:
     std::vector<Pair> choosePairs_;
     World pending_, choiceWorld_;
     bool choiceWorldValid_ = false;
+    int choiceWorldPair_ = -1; // choiceWorld_ が、どの組が出た所か
     uint64_t roundSeed_ = 0;
     std::unique_ptr<Lv39Choice> lv39_;
     bool pendingValid_ = false, refused_ = false;
@@ -1911,6 +1928,7 @@ private:
     Shown shown_;
     room::Mark airMark_, airSeen_;
     LastMoves last_;                                                // 相手の窒息が決まっているかの判じ
+    int calmAsked_ = -1; // 相手の窒息が決まっているかを、最後に判じた組
     int calmPair_ = -1, calmMark_ = 0;                              // 何も消えない手だけから選ぶ組（-1：無い）、記録に残す印（PairLog::calm）
     float answerValue_ = 0;                                         // 最後に使った答えの勝率
     Pair calmHand_{};                                               // その組

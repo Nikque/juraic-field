@@ -1,6 +1,22 @@
 // The watch over the large memory of Lv50 (play/lv50_lend.h): given back once, a while after the last seat is gone;
 // never while a seat has it; and nothing waits or falls whichever way the seats, the giving back and the end of the game meet.
+#include <thread>
+static int starts = 0;
+static bool failStart = false;
+template<class Work> static std::thread startWatch(Work work) {
+    ++starts;
+    if (failStart) throw std::bad_alloc();
+    return std::thread(work);
+}
+#define LV50_START_WATCH startWatch
 #include "../play/lv50_lend.h"
+#undef LV50_START_WATCH
+#define LV50_LEND_PROBE
+static bool failColumns = false;
+#define LV50_COLUMNS_PROBE() if (failColumns) throw std::bad_alloc()
+#include "net/lnet.h"
+#undef LV50_COLUMNS_PROBE
+#include <type_traits>
 #include <atomic>
 #include <iostream>
 #include <new>
@@ -44,6 +60,19 @@ template <class Done> static bool comes(Done&& done, int millis = 20000) {
     for (const auto until = Clock::now() + Millis(millis); !done(); std::this_thread::sleep_for(Millis(1)))
         if (Clock::now() >= until) return false;
     return true;
+}
+
+static void testWatchFailure() {
+    Things t;
+    starts = 0;
+    failStart = true;
+    auto lender = lenderOf(t, Millis(0));
+    auto card = lender->lend();
+    check(card && lender->lent() == 1 && starts == 1, "no watch attempted before lending");
+    t.use();
+    failStart = false;
+    card.reset();
+    check(starts == 1 && t.there && !lender->lent(), "a watch was started on return");
 }
 
 static void testLastSeat() {
@@ -146,8 +175,90 @@ static void testMany() {
     std::cout << "2000 seats, given back " << lender->returned() << " times\n";
 }
 
+static std::filesystem::path weight() {
+    return std::filesystem::path(__FILE__).parent_path().parent_path() / "lv50/net.lbin";
+}
+
+namespace juraic::net::crew {
+struct StoreProbe {
+    static void fill(SharedStore& store) {
+        for (size_t i = 0; i < 2; ++i)
+            store.set_[i].count = {2147483648u, 2147483648u, 2147483648u};
+    }
+};
+}
+
+static void testWideCounts() {
+    using namespace juraic::net::crew;
+    SharedStore store(8, 8, 1);
+    StoreProbe::fill(store);
+    const auto sum = store.counts();
+    check(sum.asked == 4294967296ull && sum.found == sum.asked && sum.twice == sum.asked,
+          "counts wrapped at 32 bits");
+}
+
+static void testColumnRetry() {
+    using namespace juraic::net::lnet;
+    Raw raw;
+    std::string error;
+    check(raw.read(weight(), error), error);
+    if (!raw.side) raw.side = 1;
+    Isa isa;
+    check(bestIsa(isa), "no supported instructions");
+    auto engine = engineOf(isa, raw, Options{});
+    failColumns = true;
+    try {
+        engine->share(2);
+    } catch (const std::bad_alloc&) {
+        failColumns = false;
+    }
+    check(!failColumns && engine->shared() && !engine->sharedColumns(), "no partial allocation");
+    engine->share(2);
+    check(engine->sharedColumns().has_value(), "no columns on retry");
+}
+
+static void testMoveRounding() {
+#if LV50_X64
+    using namespace juraic::net::lnet;
+    using V = MoveV<V128>;
+    const auto sum = V::fma(V::set(4097), V::set(4097.0f / 16777216), V::set(-1.0f - 1.0f / 2048));
+    check(_mm_cvtss_f32(sum) == 1.0f / 16777216, "two roundings in the move head");
+#endif
+}
+
+static void testSampleMemory() {
+    juraic::net::LNet model;
+    juraic::net::lnet::Options options;
+    options.int8 = options.int8Policy = false;
+    std::string error;
+    check(model.load(weight(), error, options), error);
+    check(!model.hasIdle(), "the sample kept a workspace");
+}
+
+static void testSharedCounts() {
+    juraic::net::LNet model;
+    std::string error;
+    check(model.load(weight(), error), error);
+    model.share(2);
+    const auto boards = model.shared();
+    const auto columns = model.sharedColumns();
+    std::thread other([&] { model.strip().reset(); });
+    other.join();
+    // A pointer would now need a freed lock to read the counts.
+    check(!std::is_pointer_v<decltype(boards)> && !std::is_pointer_v<decltype(columns)>,
+          "shared counts need a store after it was freed");
+    check(boards && boards->asked == 0 && (!columns || columns->asked == 0) && !model.shared() && !model.sharedColumns(),
+          "counts after the stores were freed");
+}
+
 int main() {
     try {
+        testSharedCounts();
+        testWatchFailure();
+        testColumnRetry();
+        testWideCounts();
+        testSampleMemory();
+        testMoveRounding();
         testLastSeat();
         testNextMatchSoon();
         testInUse();

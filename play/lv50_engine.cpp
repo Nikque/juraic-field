@@ -134,6 +134,14 @@ public:
         } catch (...) { // （スレッドを作れない時は、ここで片づける）
         }
     }
+    void wait() {
+        std::vector<std::future<void>> going;
+        {
+            std::lock_guard<std::mutex> hold(lock_);
+            going.swap(going_);
+        }
+        for (auto& one : going) one.wait();
+    }
 };
 Retired retired_;
 
@@ -243,6 +251,13 @@ std::string prepare(const std::filesystem::path& directory) {
 }
 
 bool ready() { return prepared() != nullptr; }
+
+void settle() {
+    retired_.wait();
+    std::shared_ptr<const Prepared> gone;
+    std::lock_guard<std::mutex> hold(lock_);
+    gone.swap(prepared_);
+}
 
 bool fits(const juraic::Rules& rules) {
     if (!rules.cancel || rules.colorsInPlay() != 4 || rules.clearCount != 4 || rules.speedPercent != 100 || !ready()) return false;

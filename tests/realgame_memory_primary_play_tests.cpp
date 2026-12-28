@@ -1187,6 +1187,19 @@ int main(int argc, char** argv) {
         ok = both(65, seatOf(1, 65, 1, false, second, true), seatOf(0, 65, 0, true, first));
         check(ok && o.mine().count() == 4 && o.mine().pair(3).child == Cell(5) && o.mine().pair(1).child == Cell(2),
               "the observer: the window standing again a frame before the next pair: its third pair is known a frame sooner");
+        auto skipped = seen;
+        PrimarySample14 gap;
+        gap.generation = 1, gap.serial = 123;
+        gap.seat[1] = seatOf(1, 122, 2, false, second, true);
+        gap.seat[0] = seatOf(0, 122, 0, true, first);
+        check(skipped.observe(gap, 1, notice, o) && o.mine().count() == 4 && o.mine().pair(2).child == second[1].child, "windowGap");
+        const auto old = skipped.round();
+        gap.seat[0].reset(), gap.seat[1] = seatOf(1, 123, 0, true, first);
+        ++gap.serial;
+        check(!skipped.observe(gap, 1, notice, o), "roundGap");
+        gap.seat[0] = seatOf(0, 124, 0, true, first), gap.seat[1]->pose.count108 = 124;
+        ++gap.serial;
+        check(skipped.observe(gap, 1, notice, o) && skipped.round() == old + 1 && o.mine().count() == 3, "roundOnce");
         ok = both(66, seatOf(1, 66, 1, true, second), seatOf(0, 66, 0, true, first));
         check(ok && o.self().wait == 1 && o.mine().count() == 4, "the observer: ... and the pair appears as it was shown");
     }
@@ -1836,6 +1849,100 @@ int main(int argc, char** argv) {
                 check(wrong.empty(), what.c_str());
             }
     }
+    const auto singleWave = [](int tick, int rate, bool owes) {
+        const std::array<Pair, 3> pairs{Pair{Cell(1), Cell(1)}, Pair{Cell(3), Cell(3)}, Pair{Cell(4), Cell(4)}};
+        auto a = seatOf(0, tick, tick < 84 ? 5 : 6, tick < 84, pairs);
+        a.field.f.set(1, 0, Cell(2));
+        if (tick < 84) {
+            a.field.f.set(0, 0, Cell(1)), a.field.f.set(0, 1, Cell(1));
+            a.pose.x = 0, a.pose.y = 12, a.pose.dir = UP, comeDown(a);
+        }
+        a.pose.fieldActive = tick >= 98 && tick <= 155;
+        a.pose.phase = tick == 155 ? 8 : tick >= 100 && tick < 155 ? 1 : 0;
+        a.counted = a.rateKnown = a.trayKnown = true, a.rate = rate;
+        a.pieces = tick < 84 ? 3 : tick < 155 ? 5 : 1;
+        a.trayConfirmed = owes && tick < 124;
+        a.score = PrimaryScore14{};
+        return a;
+    };
+    for (int side : {0, 1}) {
+        PrimaryObserver14 seen(Rules{}, primaryTiming14(false));
+        ai::Observation o;
+        bool ok = true;
+        for (int tick = 83; tick <= 124; ++tick) {
+            PrimarySample14 s;
+            s.generation = 1, s.serial = tick;
+            s.seat[side] = singleWave(tick, 20, true);
+            s.seat[1-side] = singleWave(tick, 40, false);
+            ok &= seen.observe(s, side, {0, 0}, o);
+        }
+        ai::Duel d(o);
+        check(ok && o.ledgers.on && d.player[1-side].incoming.inAir() == 0, "crossOffset");
+        d.run(o.frame + 56);
+        check(d.player[1-side].incoming.total() == 0 && d.player[1-side].field == singleWave(155, 40, false).field, "crossDrop");
+    }
+    for (int me : {0, 1}) {
+        PrimaryObserver14 seen(Rules{}, primaryTiming14(false));
+        ai::Observation o;
+        bool ok = true;
+        for (int tick = 83; tick <= 155; ++tick) {
+            PrimarySample14 s;
+            s.generation = 1, s.serial = tick;
+            s.seat[0] = singleWave(tick, 70, false);
+            s.seat[0]->bonusKnown = true, s.seat[0]->bonusWaits = tick == 83;
+            s.seat[1] = seatOf(1, tick, 5, false, {});
+            ok &= seen.observe(s, me, {0, 0}, o);
+        }
+        check(ok && o.player[0].wait == (me ? 1 : 11) && o.overdue[0] == 1, "bonusEnd");
+    }
+    for (int skip : {0, 148}) {
+        PrimaryObserver14 seen(Rules{}, primaryTiming14(false));
+        ai::Observation o;
+        bool ok = true;
+        for (int tick = 83; tick <= 149; ++tick) {
+            if (tick == skip) continue;
+            PrimarySample14 s;
+            s.generation = 1, s.serial = tick;
+            s.seat[0] = singleWave(tick, 20, true);
+            s.seat[1] = seatOf(1, tick, 5, false, {});
+            s.seat[1]->trayKnown = true, s.seat[1]->trayFlying = tick >= 148;
+            ok &= seen.observe(s, 1, {0, 0}, o);
+        }
+        check(ok && o.ledgers.on && landedSureAt(o, 1, 149) == 172, "flightGap");
+    }
+    for (int skip : {0, 100, 156}) {
+        PrimaryObserver14 seen(Rules{}, primaryTiming14(false));
+        ai::Observation o;
+        for (int tick = 99; tick <= 157; ++tick) {
+            if (tick == skip) continue;
+            PrimarySample14 s;
+            s.generation = 1, s.serial = tick;
+            s.seat[1] = seatOf(1, tick, 5, false, {});
+            auto& a = s.seat[0].emplace(seatOf(0, tick, 5, false, {}));
+            a.pose.fieldActive = tick < 156, a.pose.phase = tick == 99 ? 8 : tick < 156 ? 10 : 0;
+            a.trayKnown = a.columnsKnown = a.counted = true, a.trayConfirmed = tick == 99;
+            a.pieces = a.garbagePieces = a.columnPieces[3] = tick > 99;
+            const bool ok = seen.observe(s, 0, {0, 0}, o);
+            if (tick == 101 || tick == 157) check(ok && o.self().wait == 166 - tick, "fallEdges");
+        }
+    }
+    {
+        PrimaryObserver14 seen(Rules{}, primaryTiming14(false));
+        ai::Observation o;
+        for (int tick : {98, 101, 120}) {
+            PrimarySample14 s;
+            s.generation = 1, s.serial = tick;
+            auto& a = s.seat[0].emplace(seatOf(0, tick, tick == 98 ? 5 : 6, tick == 98, {Pair{Cell(1), Cell(1)}, Pair{Cell(2), Cell(2)}, Pair{Cell(3), Cell(3)}}));
+            if (tick == 98) {
+                a.field.f.set(0, 0, Cell(1)), a.field.f.set(1, 0, Cell(1));
+                a.pose.x = 1, a.pose.dir = UP, comeDown(a);
+            }
+            a.counted = true, a.pieces = tick == 98 ? 2 : 4;
+            s.seat[1] = seatOf(1, tick, 5, false, {});
+            check(seen.observe(s, 1, {0, 0}, o), "splitRead");
+        }
+        check(o.player[0].wait >= 135 + 55 - 120, "splitGap");
+    }
     // The other seat's chain of two waves with garbage in its own preview that the first wave's garbage does not take
     // off: the last wave takes the rest off first, and what it sends lands Timing::attackOffset frames later - known
     // from the waves still to come before the last begins (each wave's garbage, from its points, the pool and the rate,
@@ -1890,6 +1997,18 @@ int main(int argc, char** argv) {
                 PrimarySeat14& mine = *s.seat[1];
                 mine.trayKnown = true;
                 mine.trayFlying = tick >= rise && tick < lands ? 2 : 0;
+                if (tick == first) {
+                    auto gap = seen;
+                    auto row = s;
+                    ai::Observation after;
+                    bool read = true;
+                    for (auto at : {first, first + 54, second}) {
+                        row.serial = row.seat[0]->pose.count108 = row.seat[1]->pose.count108 = uint32_t(at);
+                        row.seat[0]->pieces = at == first ? 8 : 4;
+                        read &= gap.observe(row, 1, {0, 0}, after);
+                    }
+                    check(read && !after.ledgers.on && after.player[0].wait == last - second, "waveGap");
+                }
                 mine.trayPending = tick >= lands && tick <= last ? 2 : 0, mine.trayConfirmed = tick >= lands && tick > last ? 2 : 0;
                 if (!seen.observe(s, 1, std::array<int, 2>{0, 0}, o)) wrong = " (not observed in the frame " + std::to_string(tick) + ")";
                 if (hands || tick >= lands || !wrong.empty()) continue;

@@ -474,6 +474,70 @@ Seen round(uint64_t seed, bool lost, bool calmEnd, bool floating = false, float 
     CHECK(agent.stats()->illegal == 0 && agent.fallback() == 0);
     return out;
 }
+// A seat whose answers come only once the pair is in the air (comes), or not at all. line: as for round.
+struct Late {
+    bool given = false; // it was given up
+    int64_t judged = 0;
+    int turned = 0, calmed = 0, cleared = 0; // other moves in the air, those of them of pairs kept to what clears nothing, and those that cleared something all the same
+};
+Late late(uint64_t seed, bool comes, float line) {
+    Late out;
+    seat::Config config;
+    std::string error;
+    CHECK(seat::configFrom("dummy,draws=8,keep=1,calmend=1,air=6,airline=20000", config, error));
+    config.room.threads = 0, config.room.params.threads = 1, config.room.idleMillis = 0;
+    config.room.priority = net::room::Priority::Normal;
+    config.room.params.simulations = 32, config.minDepth = 32, config.slowLimit = config.shallowLimit = 1 << 30, config.deadLimit = 1;
+    config.stoppedClock = true, config.calmLine = line;
+    fake::Gate gate;
+    config.room.testInLoop = [&gate] { gate.atLoop(); };
+    seat::NetSeat agent(std::move(config));
+    struct Release {
+        fake::Gate& gate;
+        ~Release() { gate.close(); }
+    } release{gate};
+    const Setup setup = Setup::make(Physics::Real);
+    Rng rng(seed, 0x73656174);
+    Round r;
+    r.start(setup.rules, seed, 2, setup.timing);
+    r.player[ME].field = drawField(rng, 2, 6, 0, -1);
+    r.player[HIM].field = drawField(rng, 7, 10, 85, 8 + int(rng.below(3)));
+    r.player[HIM].incoming.confirmed = 30 + int(rng.below(60));
+    agent.startRound(ME, seed);
+    ai::Observation seen;
+    int asked = -1;
+    while (r.state == RoundState::Playing && r.frame < 1500 && r.player[ME].moves < 6 && !(agent.fallback() & seat::FALL_DEAD)) {
+        ai::observe(r, ME, seen);
+        const uint8_t buttons[2] = {agent.frame(seen), 0};
+        const Player& mine = seen.self();
+        if (comes && mine.phase == Phase::Control && asked != mine.nextPair) asked = mine.nextPair, gate.grant(agent.room(), 96);
+        PlayerEvents events[2];
+        r.step(buttons, events);
+        const auto& log = agent.stats()->log;
+        if (events[ME].waveStarted && !log.empty() && log.back().calm && log.back().switched >= 0) ++out.cleared;
+    }
+    out.given = agent.fallback() & seat::FALL_DEAD;
+    out.judged = agent.stats()->calmAsked;
+    gate.close();
+    agent.suspend();
+    for (const seat::PairLog& row : agent.stats()->log) out.turned += row.switched >= 0, out.calmed += row.switched >= 0 && row.calm;
+    return out;
+}
+void lateAnswers(int count) {
+    int turned = 0, calmed = 0;
+    int64_t judged = 0;
+    for (int k = 0; k < count; ++k) {
+        const uint64_t seed = 300 + uint64_t(k);
+        // An answer that comes in the air is an answer: the seat plays on. One that never came gives it up.
+        const Late in = late(seed, true, 0), below = late(seed, true, 2), never = late(seed, false, 0);
+        CHECK(!in.given && !below.given && never.given);
+        // The other player lost for certain, first known as the answer comes: no move that clears something is turned to.
+        CHECK(in.cleared == 0 && below.judged == 0);
+        turned += in.turned, calmed += in.calmed, judged += in.judged;
+    }
+    std::printf("%d rounds with the answers in the air: %d other moves, whether the other player is lost worked out for %lld pairs, %d of the moves so\n", count, turned, static_cast<long long>(judged), calmed);
+    CHECK(turned > count && judged > 0 && calmed > 0);
+}
 void seats(int count) {
     int kept = 0, turned = 0, same = 0, open = 0, let = 0;
     int64_t judged = 0;
@@ -555,6 +619,7 @@ int main(int argc, char** argv) {
     positions(argc > 2 ? std::atoi(argv[2]) : 1500, argc > 3 ? std::atoi(argv[3]) : 30, argc > 4 ? uint64_t(std::atoll(argv[4])) : 1, argc > 6 ? std::atoi(argv[6]) : seat::Config{}.calmSteps);
     positions(argc > 2 ? std::atoi(argv[2]) : 1500, argc > 3 ? std::atoi(argv[3]) : 30, argc > 4 ? uint64_t(std::atoll(argv[4])) : 2, argc > 6 ? std::atoi(argv[6]) : seat::Config{}.calmSteps, true);
     seats(argc > 5 ? std::atoi(argv[5]) : 20);
+    lateAnswers(12);
     floats(12);
     piecesLeft = true;
     positions(argc > 2 ? std::atoi(argv[2]) : 500, argc > 3 ? std::atoi(argv[3]) : 30, 3, argc > 6 ? std::atoi(argv[6]) : seat::Config{}.calmSteps);

@@ -1,5 +1,6 @@
 #include "../play/memory/predictive_input.h"
 #include "../play/memory/pose_input_model.h"
+#include "../ai/duel.h"
 #include <cstdio>
 #include <map>
 using namespace juraic;
@@ -17,6 +18,22 @@ struct ProbeAgent:ai::Agent {
 int main(){
     int checks=0,failed=0;const auto check=[&](bool b,const char* what){++checks;if(!b){++failed;std::printf("FAIL %s\n",what);}};
     ProbeAgent a;play::realgame::PredictiveInput input(a,4);Round r;r.start(Rules{},50,2);
+ for(int wait : {0,1}) for(int delay : {0,1,3}){
+    auto now=ai::observe(r,1);
+    now.frame=100;
+    auto& other=now.player[0];
+    other.phase=Phase::Land,other.wait=1,now.overdue[0]=1-wait;
+    other.incoming.pending=6,other.incoming.confirmAt=100+wait;
+    ai::Duel direct(now);
+    direct.run(104);
+    auto later=now;
+    later.frame+=delay;
+    play::realgame::ageUnplayed(later,delay);
+    ai::Duel projected(later);
+    projected.run(104);
+    const auto& p=projected.player[0];
+    check(p.fallen==0 && p.incoming.confirmed==6 && p.at==direct.player[0].at && p.field==direct.player[0].field,"delayedCheck");
+ }
     std::deque<uint8_t> pad(4,0);std::map<int64_t,Player> predictions;
     int matched=0,bad=0;bool visibleOnly=true,duplicateSafe=true;
     for(int f=0;f<1200 && r.state==RoundState::Playing;++f){

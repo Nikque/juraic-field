@@ -35,6 +35,16 @@ public:
         auto card = std::shared_ptr<Lender>(shared_from_this());
         {
             std::lock_guard<std::mutex> hold(lock_);
+            if (!worker_.joinable()) {
+                try {
+#ifdef LV50_START_WATCH
+                    worker_ = LV50_START_WATCH([this] { work(); });
+#else
+                    worker_ = std::thread([this] { work(); });
+#endif
+                } catch (...) { // 作れない時は持ち続ける。次の貸し出しでまた試す
+                }
+            }
             ++out_, due_.reset();
         }
         return std::shared_ptr<void>(static_cast<void*>(this), [card = std::move(card)](void*) { card->back(); }); // （作れない時は、その場で back が呼ばれる）
@@ -61,11 +71,8 @@ private:
     void back() noexcept {
         std::lock_guard<std::mutex> hold(lock_);
         if (--out_) return;
+        if (!worker_.joinable()) return;
         due_ = Clock::now() + rest_;
-        try {
-            if (!worker_.joinable()) worker_ = std::thread([this] { work(); });
-        } catch (...) { // （スレッドを作れない時は、返さずに持ち続ける。次に使い終わった時に、また作ってみる）
-        }
         wake_.notify_all();
     }
     std::shared_ptr<void> taken() const noexcept {

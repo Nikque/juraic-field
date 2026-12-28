@@ -23,6 +23,12 @@ inline void ageOther(juraic::ai::Observation& o, int i, int frames) {
 }
 inline void ageUnplayed(juraic::ai::Observation& o, int frames) {
     if (frames <= 0) return;
+    if (!o.ledgers.on && o.players == 2) {
+        // Keep the previews at their original frame so checks within the delay run in order.
+        o.ledgers = {};
+        o.ledgers.on = true, o.ledgers.frame = o.frame - frames;
+        for (int i = 0; i < 2; ++i) o.ledgers.incoming[i] = o.player[i].incoming;
+    }
     for (int i = 0; i < o.players && i < 2; ++i) {
         if (o.busyLeft[i] > 0) ageLeft(o.busyLeft[i], o.overdue[i], frames);
         if (i != o.me) ageOther(o, i, frames);

@@ -132,7 +132,7 @@ public:
         write(&data_[(s * WAYS + k) * bytes_]);
     }
     struct Counts {
-        uint32_t asked = 0, found = 0, twice = 0; // 聞かれた数、あった数、2本が同じ物を作った数
+        uint64_t asked = 0, found = 0, twice = 0; // 聞かれた数、あった数、2本が同じ物を作った数
     };
     Counts counts() const { // 全部の組の合計（組ごとに錠の中で数えるので、数えるために全員が同じ場所へ書く事は無い）
         Counts all;
@@ -144,6 +144,9 @@ public:
     }
 
 private:
+#ifdef LV50_LEND_PROBE
+    friend struct StoreProbe;
+#endif
     struct alignas(64) Set {
         Latch latch;
         uint32_t now = 0, used[WAYS]{}; // used 0：空き

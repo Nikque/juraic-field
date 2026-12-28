@@ -74,7 +74,7 @@ public:
         lay_ = {-1, -1}, busy_ = {-1, -1}, due_ = {-1, -1}, seen_ = {-1, -1}, placed_ = {true, true};
         pairs_.clear(), learned_.clear(), windowed_.clear(), listedSome_ = false;
         hidden_ = {}, fallColumns_ = {}, chainBase_ = {-1, -1}, made_ = {-1, -1};
-        running_ = {}, beforeKnown_ = {}, phaseWas_ = {};
+        alternatives_ = {}, running_ = {}, beforeKnown_ = {}, phaseWas_ = {};
         boardKnown_ = {}, activeWas_ = {}, guessed_ = {}, allClear_ = {}, beforePieces_ = {-1, -1}, bonus_ = {}, rest_ = {}, bonusRead_ = {};
         colours_ = {};
         ground_ = {-1, -1}, restless_ = {}, cleared_ = {-1, -1}, lieAt_ = {-1, -1};
@@ -349,6 +349,9 @@ public:
         if (back) {
             reset();
             begun_ = true, generation_ = s.generation, tick_ = tick, fresh_ = true, overNetwork = s.overNetwork;
+            for (size_t i = 0; i < 2; ++i)
+                if (stale[i]) kept_[i].reset();
+            if (stale[0] || stale[1]) return false;
         }
         // (the round is over, not begun yet, or the numbers of a seat are out of place in this sample: nothing is shown,
         //  and what is known of the round is kept - a new round is told by the counter, the binding and the count of
@@ -359,6 +362,19 @@ public:
         std::array<Hidden, 2> fallen;
         for (size_t i = 0; i < 2; ++i) fallen[i] = withFallen(*seats[i], fields[i], &fallColumns_[i]);
         bool any = false, opening = true;
+        juraic::Incoming prior[2]{};
+        juraic::Flight expected[2]{};
+        for (size_t i = 0; i < 2; ++i) {
+            prior[i].confirmed = landedWas_[i];
+            if (flyWas_[i]) prior[i].fly[prior[i].flyCount++] = {0, flyWas_[i]};
+            const auto at = int64_t(seats[i]->pose.count108);
+            const auto f = unseen(i, at - 1);
+            if (!stale[i] && !stale[1-i] && seen_[i] >= 0 && seen_[i] + 1 < at) {
+                expected[1-i] = unseen(i, seen_[i]);
+                expected[1-i].at += int32_t(int64_t(seats[1-i]->pose.count108) - at);
+            }
+            if (!stale[i] && f.amount && f.at == at) prior[1-i].air[0] = {0, f.amount}, prior[1-i].airCount = 1;
+        }
         for (size_t i = 0; i < 2; ++i) {
             const PrimarySeat14& seat = *seats[i];
             const OwnedPublicPose14& p = seat.pose;
@@ -386,6 +402,7 @@ public:
             // a frame before the next pair is in the hands, with that pair and the two after it: the third of them is
             // known a frame sooner so. (Only a window seen to slide since the pair was put is taken as the new one.)
             if (!p.operating && p.lockedPairs && !stale[i]) {
+                if (p.lockedPairs != put_[i]) slid_[i] = false;
                 if (seat.windowRead.stage == PrimaryWindow14::Sliding) slid_[i] = true;
                 else if (seat.windowKnown && slid_[i])
                     for (int k = 0; k < 3; ++k) learn(index + k, seat.window[size_t(k)]);
@@ -395,6 +412,7 @@ public:
             if (p.operating) {
                 // (a pair newly in the hands: in its first frame it is shown, and moved from the next frame on)
                 const bool taken = !operated_[i] || p.lockedPairs != put_[i];
+                if (taken) alternatives_[i].clear();
                 if (taken) hand_[i] = juraic::PairControl{}, handRead_[i] = false, lay_[i] = ground_[i] = -1, restless_[i] = false;
                 const juraic::PairControl was = hand_[i]; // (where the pair was last read)
                 bonus_[i] = 0;
@@ -451,6 +469,7 @@ public:
                     //  frame, or a chain that ends in it (chainOf) - none when no placement does, or when two that do fall
                     //  apart otherwise: garbage not in the board, a board not read whole.)
                     Running chained;
+                    alternatives_[i].clear();
                     if (beforeKnown_[i] && !stale[i]) {
                         const unsigned legal = juraic::legalPlacements(before_[i]);
                         for (int id = 0; id < juraic::PLACEMENTS && rows != -2; ++id) {
@@ -461,7 +480,8 @@ public:
                             if (rows >= 0 && (r.split != rows || (r.lockY >= 12) != top)) rows = -2;
                             else rows = r.split, top = r.lockY >= 12;
                         }
-                        chained = chainOf(before_[i], beforePair_[i], seat.field, rules, timing, handRead_[i] ? juraic::placementId(hand_[i].placement()) : -1);
+                        chained = chainOf(before_[i], beforePair_[i], seat.field, rules, timing, handRead_[i] ? juraic::placementId(hand_[i].placement()) : -1,
+                                          seen_[i] >= 0 && seen_[i] + 1 < at && seat.counted ? &alternatives_[i] : nullptr);
                         if (rows == -1 && chained.waves) rows = chained.split, top = chained.splitTop;
                     }
                     // (the frame of the lock: this one, or, with rows not read before it, the latest of theirs and this one that
@@ -477,6 +497,14 @@ public:
                             else if (told.fits) break;
                         }
                         guessed_[i] = true, slack = lock - lowest;
+                        auto& ways = alternatives_[i];
+                        if (ways.size() < 2) ways.clear();
+                        for (Running& other : ways) {
+                            rows = other.split, top = other.splitTop;
+                            other.base = beforePieces_[i] + 2;
+                            other.startLo = first + landing(first) + timing.checkFrames;
+                            other.waveAt = at + landing(at) + timing.checkFrames;
+                        }
                     }
                     due_[i] = lock + land + timing.checkFrames + timing.nextFrames - 1;
                     lay_[i] = ground_[i] = -1, restless_[i] = false, cleared_[i] = -1, busy_[i] = -1, busyLast_[i] = false;
@@ -500,6 +528,28 @@ public:
                         else if (chained) allClear_[i] = false;
                     }
                     beforePieces_[i] = -1;
+                }
+                if (!stale[i] && seat.counted && !alternatives_[i].empty()) {
+                    auto& ways = alternatives_[i];
+                    Running& r = running_[i];
+                    if (r.waves && !r.entered && p.phase <= 1) {
+                        const int64_t lo = p.phase == 1 ? seen_[i] + 1 : at + (p.fieldActive ? 1 : timing.checkFrames + 1);
+                        const int64_t hi = at + (p.phase == 1 ? 0 : timing.checkFrames);
+                        for (Running& way : ways) {
+                            way.startLo = std::max(way.startLo, lo);
+                            if (p.fieldActive) way.waveAt = std::min(way.waveAt, hi);
+                        }
+                        std::erase_if(ways, [](const Running& way) { return way.startLo > way.waveAt; });
+                        if (!ways.empty() && (r.waveAt < lo || (p.fieldActive && r.waveAt > hi))) {
+                            const auto same = std::find_if(ways.begin(), ways.end(), [&](const Running& a) { return a.start == r.start; });
+                            r = same == ways.end() ? ways.front() : *same;
+                            int played = 0;
+                            r.exact = playedTo(r, r.waves, rules, played).field == seat.field && played == r.waves;
+                            r.startLo = -1;
+                            due_[i] = r.waveAt + timing.nextFrames - 1;
+                        }
+                    }
+                    if (p.phase != 0 || !r.waves) ways.clear();
                 }
                 if (took) bonus_[i] = rules.allClearBonus / rateOf(seat, at);
                 if (told.fits && told.wave >= 0) {
@@ -529,7 +579,10 @@ public:
                     // (seen to begin after frames not read: in the frame the model has it begin in - the end of the wave
                     //  before, or for the first the landing -, when that is one of them; records of the real game: the
                     //  counter read a few frames apart, and the wave reckoned that much later otherwise)
-                    if (p.phase == 1 && phaseWas_[i] != 1) {
+                    const bool skippedFall = p.phase == 1 && phaseWas_[i] == 1 && seen_[i] + 1 < at && r.entered &&
+                        r.wave + 1 < r.waves && at >= r.waveAt + PRIMARY_ERASE_FRAMES14 && seat.counted && r.base >= 0 &&
+                        r.base - seat.pieces >= r.gone[size_t(r.wave)];
+                    if (p.phase == 1 && (phaseWas_[i] != 1 || skippedFall)) {
                         int64_t begun = at;
                         r.startLo = -1;
                         if (seen_[i] >= 0 && seen_[i] + 1 < at && r.wave < r.waves) {
@@ -566,7 +619,8 @@ public:
                     // (frames not seen between the last busy frame seen and this quiet one, and that one was not marked
                     //  as the last: the last busy frame is one of those not seen - the latest of them, so that no pair
                     //  is reckoned to come sooner than it does)
-                    busy_[i] = at - 1, busyLast_[i] = true;
+                    const auto end = fallDue_[i] - quietFrames;
+                    busy_[i] = end >= seen_[i] && end < at ? end : at - 1, busyLast_[i] = true;
                 }
                 // Garbage falling (marked 10): from its first frame the fall lasts Timing::garbageFrames, and the next
                 // pair is in the hands quietFrames after its last frame (records of the real game: 580 falls of 581).
@@ -576,7 +630,7 @@ public:
                     const bool falling = p.fieldActive && p.phase == 10 && seat.chainGarbage == 0;
                     if (!falling) fallFrom_[i] = fallDue_[i] = -1;
                     else {
-                        if (fallFrom_[i] < 0) fallFrom_[i] = at, fallTaken_[i] = confirmedWas_[i] >= 0 && seat.trayKnown ? confirmedWas_[i] - seat.trayConfirmed : 0;
+                        if (fallFrom_[i] < 0) fallFrom_[i] = phaseWas_[i] == LAST_BUSY && seen_[i] < at ? seen_[i] + 1 : at, fallTaken_[i] = confirmedWas_[i] >= 0 && seat.trayKnown ? confirmedWas_[i] - seat.trayConfirmed : 0;
                         if (fallDue_[i] < 0)
                             if (const int frames = fallFrames(seat, fallTaken_[i]); frames > 0) fallDue_[i] = fallFrom_[i] + frames - 1 + quietFrames;
                     }
@@ -600,15 +654,22 @@ public:
                 r.offsetFor = r.wave, r.sending = 0;
                 if (r.points[0] >= 0 && r.pool >= 0 && rate_[i] > 0) {
                     const int made = int((r.pool + r.points[size_t(r.wave)]) / rate_[i]), was = flyWas_[i] + landedWas_[i];
-                    r.sending = was > 0 || r.owes > 0 ? std::max(0, made - was) : 0, r.sendAt = r.waveAt + timing.attackOffset + timing.attackFlight;
+                    r.sendAt = r.waveAt + timing.attackOffset + timing.attackFlight;
+                    if (was > 0 || r.owes > 0) prior[i].own[0] = {0, made}, prior[i].ownCount = 1;
                 }
             }
-            if (!stale[i]) track(i, seat, at), pool_[i] = seat.score ? int64_t(seat.score->pool) : -1, rate_[i] = rateOf(seat, at);
+            if (!stale[i]) track(i, seat, at, expected[i]), pool_[i] = seat.score ? int64_t(seat.score->pool) : -1, rate_[i] = rateOf(seat, at);
             if (!stale[i]) activeWas_[i] = p.fieldActive, board_[i] = fields[i], boardKnown_[i] = fallen[i].sure;
             if (!stale[i]) seen_[i] = at, phaseWas_[i] = p.phase, confirmedWas_[i] = seat.trayKnown ? seat.trayConfirmed : -1;
             if (p.operating) fallFrom_[i] = fallDue_[i] = -1;
             operated_[i] = p.operating, put_[i] = p.lockedPairs;
             if (p.operating || put_[i]) any = true;
+        }
+        if (prior[0].ownCount || prior[1].ownCount) {
+            int released[2], made[2];
+            juraic::ledgerStart(prior[0], prior[1], timing, 0, released, made);
+            for (size_t i = 0; i < 2; ++i)
+                if (released[i] >= 0) running_[i].sending = prior[1-i].inAir();
         }
         // Neither seat has had a pair yet: the first one is in the hands in the frame firstTick of the counter. Once it is
         // known what it is, the AI is shown the frames before it, so that it has its placement when the pair appears.
@@ -715,6 +776,8 @@ public:
                     //  frame: known)
                     left = over - at + timing.nextFrames, exact = true;
                     lastWaveTold(i, at, o.frame, q);
+                } else if (p.fieldActive && p.phase == LAST_BUSY && bonus_[i] > 0) {
+                    left = timing.nextFrames;
                 } else if (p.fieldActive) {
                     // (busy: no sooner than that - nor than the landing of the pair just put is over; a chain is told by
                     //  the garbage it makes as well as by the field's phase, which is neither 1 nor 2 in its first frames)
@@ -927,6 +990,7 @@ private:
         int startPieces = 0;
     };
     std::array<Running, 2> running_{};
+    std::array<std::vector<Running>, 2> alternatives_{};
     std::array<juraic::GameField, 2> before_{}; // the board as it was while the seat's pair was in its hands
     std::array<juraic::Pair, 2> beforePair_{};  // ... and that pair
     std::array<bool, 2> beforeKnown_{};
@@ -952,7 +1016,7 @@ private:
     // by the model, ends in that board (waves 0: none does) - the one the pair was last read in (`last`, a placement id;
     // records of the real game: every chain two placements end so was that one's), else the first such; with the rows a
     // piece of the pair fell apart as it was put, not known when two that are taken fall apart otherwise.
-    static Running chainOf(const juraic::GameField& before, juraic::Pair pair, const juraic::GameField& after, const juraic::Rules& rules, const juraic::Timing& timing, int last = -1) {
+    static Running chainOf(const juraic::GameField& before, juraic::Pair pair, const juraic::GameField& after, const juraic::Rules& rules, const juraic::Timing& timing, int last = -1, std::vector<Running>* alternatives = nullptr) {
         const unsigned legal = juraic::legalPlacements(before);
         Running found;
         bool lastFound = false; // (found is of the placement `last`)
@@ -980,6 +1044,7 @@ private:
             }
             if (!r.waves || !(g == after)) continue;
             r.split = placed.split, r.splitTop = placed.lockY >= 12;
+            if (alternatives && !top) alternatives->push_back(r);
             const bool lastOne = id == last;
             if (!found.waves || (lastOne && !lastFound)) {
                 found = r, lastFound = lastOne;
@@ -1168,11 +1233,12 @@ private:
         }
         return preview[s];
     }
-    void track(size_t i, const PrimarySeat14& seat, int64_t at) {
+    void track(size_t i, const PrimarySeat14& seat, int64_t at, juraic::Flight expected) {
         std::vector<Seen>& fl = flights_[i];
         const int now = seat.trayKnown ? seat.trayFlying : 0, landed = seat.trayKnown ? seat.trayPending + seat.trayConfirmed : 0;
         if (now > flyWas_[i]) {
-            fl.push_back({at, now - flyWas_[i]});
+            const bool matches = expected.amount == now - flyWas_[i] && expected.at > seen_[i] && expected.at < at;
+            fl.push_back({matches ? expected.at : at, now - flyWas_[i]});
         } else if (now < flyWas_[i]) {
             const bool down = landed > landedWas_[i];
             for (int gone = flyWas_[i] - now; gone > 0 && !fl.empty();) {

@@ -331,7 +331,7 @@ inline void plain(ai::Duel& d) {
     d.fullGarbageOrder = false, d.tallPaths = 0;
     for (int i = 0; i < 2; ++i) {
         d.nextGarbageOrder[size_t(i)].reset();
-        d.wait[i] = 0, d.fastestSeat[i] = 0, d.firstMoves[i] = 0, d.fastestStates[i] = 0, d.overdue[i] = 0, d.inHand[i] = {};
+        d.wait[i] = 0, d.fastestSeat[i] = 0, d.firstMoves[i] = 0, d.fastestStates[i] = 0, d.inHand[i] = {};
     }
 }
 

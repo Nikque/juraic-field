@@ -4,6 +4,7 @@
 //   lv50_reply_tests <folder of ways.bin>     (77: skipped, the table is not there or is of another version)
 #define LV50_SAME_CHECK // (the order of the arrivals is counted: lv50/net/reply_beam.h)
 #include "net/beam.h"
+#include "net/rail.h"
 
 #include <algorithm>
 #include <chrono>
@@ -557,6 +558,110 @@ static void carriedOn(Dice& dice) {
     CHECK(less > 0);
 }
 
+static rail::Config answerConfig(int depth) {
+    rail::Config c;
+    c.answer = 1, c.least = 1, c.depth = depth;
+    return c;
+}
+
+static void railLosing() {
+    Dice dice;
+    Position p;
+    do {
+        if (!makePosition(p, dice)) continue;
+        auto& own = p.world.d.player[p.view.seat];
+        own.field = {};
+        own.incoming = {};
+        own.incoming.confirmed = 6;
+        own.scoring.pool = 30, own.scoring.allClear = false;
+        for (int y = 0; y < 11; ++y) detail::putCell(own.field, DEATH_X, y, GARBAGE);
+        const auto red = p.setup.rules.palette[0];
+        detail::putCell(own.field, 0, 0, red);
+        detail::putCell(own.field, 0, 1, red);
+        p.pairs[size_t(own.nextPair - 1)] = {red, red};
+        p.world.order[p.view.seat] = std::array<uint8_t, W>{2, 1, 0, 3, 4, 5};
+        p.view = view(p.world, p.view.seat);
+        const auto o = reply::outlookOf(p.view);
+        if (o.chain && !o.falls && o.coming > 6 && !o.sent) break;
+    } while (true);
+    const auto& field = p.view.pub.player[p.view.seat].field;
+    const auto open = legalPlacements(field);
+    uint32_t dies = 0;
+    reply::losing(p.view, p.view.band[0], 1, &dies);
+    int id = -1;
+    for (int k = 0; k < PLACEMENTS / 2; ++k)
+        if (placement(k).x == 0 && placement(k).childX() == 0) id = k;
+    CHECK(id >= 0 && (dies >> id & 1));
+    if (id < 0) return;
+    for (int depth : {1, 2}) {
+        rail::Planner plan(answerConfig(depth));
+        const uint64_t hidden = 1;
+        plan.plan(p.world, p.view, &hidden, 1);
+        float g[PLACEMENTS]{};
+        plan.advise(p.view, open, g);
+        CHECK(g[id] == 0);
+        bool fire = false;
+        CHECK(plan.next(p.world, p.view.seat, 0, 1, fire) != id);
+    }
+}
+
+static void railTwins() {
+    Dice dice;
+    for (int trial = 0; trial < 300; ++trial) {
+        Position p;
+        if (!makePosition(p, dice)) continue;
+        const auto o = reply::outlookOf(p.view);
+        if (!o.chain || o.falls || !o.coming || o.sent) continue;
+        auto& own = p.world.d.player[p.view.seat];
+        const auto red = p.setup.rules.palette[0];
+        p.pairs[size_t(own.nextPair - 1)] = {red, red};
+        p.view = view(p.world, p.view.seat);
+        rail::Planner plan(answerConfig(2));
+        const uint64_t hidden = 1;
+        plan.plan(p.world, p.view, &hidden, 1);
+        bool fire = false;
+        const int id = plan.next(p.world, p.view.seat, 0, 1, fire);
+        if (id < 0 || fire) continue;
+        const int first = id % (PLACEMENTS / 2), twin = first + PLACEMENTS / 2;
+        const Way a = wayOf(own.field, first, p.setup), b = wayOf(own.field, twin, p.setup);
+        if (b.check <= 0 || a.check != b.check + 1) continue;
+        CHECK(id == twin);
+        Engine e = engineOf(p, o.struck());
+        CHECK(e.put(id, p.view.band[0], p.setup) == Race::End::Next);
+        p.world.d = e.d;
+        CHECK(plan.next(p.world, p.view.seat, 0, 1, fire) >= 0 && fire);
+        return;
+    }
+    CHECK(false);
+}
+
+static void railOrders() {
+    Dice dice;
+    Position p;
+    do {
+        if (!makePosition(p, dice)) continue;
+        const auto o = reply::outlookOf(p.view);
+        if (o.chain && !o.falls && o.coming && !o.sent) break;
+    } while (true);
+    rail::Planner plan(answerConfig(2));
+    const uint64_t hidden = 1;
+    p.view.order.reset(), p.view.opOrder.reset();
+    plan.plan(p.world, p.view, &hidden, 1);
+    CHECK(plan.answering());
+    for (auto* order : {&p.view.order, &p.view.opOrder}) {
+        *order = std::array<uint8_t, W>{0, 1, 2, 3, 4, 5};
+        for (int k = 0; k < 3; ++k) {
+            if (k == 1) std::swap((**order)[0], (**order)[2]);
+            if (k == 2) order->reset();
+            const auto reused = rail::counts.reused.load();
+            plan.plan(p.world, p.view, &hidden, 1);
+            CHECK(rail::counts.reused == reused);
+            plan.plan(p.world, p.view, &hidden, 1);
+            CHECK(rail::counts.reused == reused + 1);
+        }
+    }
+}
+
 int main(int argc, char** argv) {
     const std::filesystem::path folder = argc > 1 ? argv[1] : "lv50";
     WayTable::Header head{};
@@ -568,6 +673,9 @@ int main(int argc, char** argv) {
     file.close();
     std::string error;
     if (!loadWays(folder, error)) return std::printf("FAILED: %s\n", error.c_str()), 1;
+    railOrders();
+    railLosing();
+    railTwins();
     Dice dice;
     for (const Kind kind : {Kind::Any, Kind::Heavy, Kind::Steps, Kind::Under}) lines(dice, 20000, kind);
     leads(dice);

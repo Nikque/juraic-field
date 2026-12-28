@@ -33,6 +33,30 @@ static int failures = 0;
     } while (false)
 
 namespace {
+// Whether two roots a frame apart are read on as one (ThinkRoom has no way to ask for it): not while it is not known whether
+// the other player's pair has locked.
+struct CompareRoots {
+    friend bool compareUnseen(CompareRoots);
+};
+template <class Job, auto same> struct CompareJobs {
+    static void fill(Job& j, int64_t frame) {
+        j.root.seat = 0;
+        auto& w = j.root.world;
+        w.d.frame = frame;
+        w.d.player[0].phase = ai::DuelPhase::Spawn;
+        w.d.player[1].phase = ai::DuelPhase::Check, w.d.player[1].at = 110;
+        w.before[1].on = true, w.before[1].lock = 100;
+    }
+    static bool run() {
+        Job a{}, b{};
+        fill(a, 100), fill(b, 101);
+        if (same(a, b)) return false;
+        a.root.world.before[1].on = b.root.world.before[1].on = false;
+        return same(a, b);
+    }
+    friend bool compareUnseen(CompareRoots) { return run(); }
+};
+template struct CompareJobs<net::room::ThinkRoom::Job, &net::room::ThinkRoom::sameRoot>;
 // The position read before the pair is there (NetSeat has no way to ask for it).
 struct NextView {
     using Type = View seat::NetSeat::*;
@@ -366,6 +390,26 @@ void misread(uint64_t seed) {
 
 int main(int argc, char** argv) {
     if (argc != 2) return std::puts("lv50_reads_tests <the folder lv50>"), 2;
+    CHECK(compareUnseen(CompareRoots{}));
+    GameField base;
+    base.f.set(0, 0, Cell(1)), base.f.set(1, 0, Cell(1));
+    const Pair red{Cell(1), Cell(1)};
+    const int vertical = placementId({1, UP});
+    const auto ways = real::solvePut(base, red, {}, Rules{}, primaryTiming14(false), vertical, ~0u, true);
+    CHECK(ways.id == vertical && ways.spread > 0);
+    GameField stairs;
+    for (int x = 0; x < 6; ++x) {
+        if (x) stairs.f.set(x, 0, Cell(1 + (x-1)%4));
+        for (int y = 1; y <= 3; ++y)
+            if ((x && x < 5) || y < 3) stairs.f.set(x, x ? y : y-1, Cell(1 + x%4));
+    }
+    stairs.f.set(4, 4, Cell(2)), stairs.f.set(4, 5, Cell(2));
+    const int upright = placementId({0, UP});
+    const auto six = real::solvePut(stairs, red, {}, Rules{}, primaryTiming14(false), upright);
+    CHECK(six.id == upright && six.waves == 6 && six.frames[0] >= 80);
+    auto different = six.frames;
+    ++different[5];
+    CHECK(different != six.frames);
     seat::tableFolder = argv[1];
     std::string error;
     if (!seat::waysReady(error)) return std::printf("FAILED ways.bin: %s\n", error.c_str()), 1;

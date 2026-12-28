@@ -554,6 +554,20 @@ int main(int argc, char** argv) {
     std::string error;
     if (argc != 2 || !loadWays(argv[1], error)) return std::printf("FAILED ways.bin: %s\n", error.c_str()), 1;
     DummyEvaluator evaluator;
+    {
+        const Setup setup = Setup::make(Physics::Real);
+        ai::Observation o;
+        o.rules = setup.rules, o.timing = setup.timing, o.frame = 101, o.state = RoundState::Playing;
+        o.player[0].phase = Phase::Control, o.player[1].phase = Phase::Land;
+        o.player[1].wait = o.overdue[1] = 1;
+        o.player[1].incoming.pending = 6, o.player[1].incoming.confirmAt = 101;
+        const InAir air[2]{};
+        Pair pairs[4]{};
+        ai::Duel direct(o);
+        auto world = worldFromDuel(setup, direct, pairs, 4, 1, air);
+        direct.run(102), world.d.run(102);
+        CHECK(world.d.player[1].fallen == 0 && world.d.player[1].at == direct.player[1].at && direct.player[1].at == 111);
+    }
     tree::extra.slack = 8;
     Games games;
     games.params.tableBits = 6;

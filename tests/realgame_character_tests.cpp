@@ -64,6 +64,7 @@ struct Bench {
     explicit Bench(bool byKeys) {
         gameInFront = true;
         m.frontWindow = front;
+        m.reading = RealGameMode::Reading::On;
         std::wstring error;
         m.pad.setWay(byKeys ? play::RealPad::WAY_KEYS_WINDOW : play::RealPad::WAY_PAD);
         if (byKeys) {
@@ -78,7 +79,7 @@ struct Bench {
         if (messages) DestroyWindow(messages);
     }
     USHORT held() const { return m.pad.heldButtons(); }
-    void step(uint8_t why = 1) {
+    void step(uint8_t why = 1, bool send = true) {
         Taken t{};
         t.frame = ++frame, t.width = 1280, t.height = 720, t.menu = menu;
         t.shown = t.came = t.read = timeOfFrame(frame) + 10;
@@ -89,6 +90,7 @@ struct Bench {
         std::deque<Taken> now;
         now.push_back(t);
         play::RealGameModeTest::follow(m, now);
+        if (!send) return;
         m.drive(frame, why);
         // (the screen takes a button as it goes down)
         const USHORT b = held(), down = USHORT(b & ~before);
@@ -194,10 +196,81 @@ static void testWay(bool byKeys) {
     }
 }
 
+static void testKeyConfirm() {
+    auto reserve = [](Bench& b) {
+        b.own = OWN_CHARACTER;
+        b.steps(5);
+        b.menu = Menu::Characters;
+        for (int k = 0; k < 60 && !b.m.pressing(); ++k) b.step(1, false);
+        check(b.m.pressing(), "no confirmation reserved");
+    };
+    {
+        Bench b(true);
+        reserve(b);
+        b.menu = Menu::Players;
+        b.step();
+        check(!b.held() && !b.m.presser.presses, "pressed after the screen changed");
+    }
+    for (int k = 0; k < 6; ++k) {
+        Bench b(true);
+        reserve(b);
+        b.m.drive(b.frame, 1);
+        check(b.held() == XUSB_GAMEPAD_A, "no first A");
+        if (k == 0) {
+            b.menu = Menu::None;
+            b.step();
+            check(b.held() == XUSB_GAMEPAD_A, "one picture broke the hold");
+            b.step();
+        } else if (k == 1) {
+            gameInFront = false;
+            b.step();
+        } else if (k == 2) {
+            b.m.keyboardSeat2 = {};
+            b.step();
+        } else if (k == 3) {
+            b.m.drive(++b.frame, 2);
+            check(b.held() == XUSB_GAMEPAD_A, "one missing picture broke the hold");
+            b.m.drive(++b.frame, 2);
+        } else if (k == 4) {
+            b.m.drive(++b.frame, 3);
+        } else {
+            b.m.reading = RealGameMode::Reading::Off;
+            b.step();
+        }
+        check(!b.held() && b.m.presser.presses == 1, "A held after cancellation");
+    }
+    {
+        Bench b(true);
+        reserve(b);
+        b.m.drive(b.frame, 1);
+        std::wstring error;
+        check(b.m.pressLater(error), "manual press refused");
+        b.menu = Menu::None;
+        b.step();
+        check(b.m.pressing() && !b.held(), "manual press cancelled");
+    }
+    {
+        Bench b(true);
+        b.own = OWN_CHARACTER;
+        b.steps(5);
+        b.menu = Menu::Characters;
+        for (int k = 0; k < 100 && b.chosenAt != 2; ++k) b.step();
+        check(b.chosenAt == 2 && b.m.presser.presses == 2, "no second A");
+        for (int k = 1; k < RealGameMode::PRESS_HOLD; ++k) {
+            b.menu = k == 1 ? Menu::None : Menu::Characters;
+            b.step();
+            check(b.held() == XUSB_GAMEPAD_A && b.m.presser.presses == 2, "second A interrupted or counted twice");
+        }
+        b.step();
+        check(!b.held() && b.m.presser.presses == 2, "second A extended");
+    }
+}
+
 int main() {
     winrt::init_apartment(winrt::apartment_type::single_threaded);
     testWay(false);
     testWay(true);
+    testKeyConfirm();
     std::printf(failures ? "%d FAILED\n" : "the character picked by the mode: passed\n", failures);
     winrt::uninit_apartment();
     return failures ? 1 : 0;

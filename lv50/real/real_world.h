@@ -68,13 +68,15 @@ struct Solved {
     int first = 0;                    // 最初の波の点
     int spread = 0;                   // 答えが2つ以上ある時の、連鎖の長さ（全部の波のフレーム数）の違い
 };
-inline Solved solvePut(const GameField& before, Pair pair, const GameField& after, const Rules& rules, const Timing& timing, int last) {
+inline Solved solvePut(const GameField& before, Pair pair, const GameField& after, const Rules& rules, const Timing& timing, int last, unsigned allowed = ~0u, bool gap = false) {
     struct Way1 {
-        int id, split, waves, points, frames, top;
+        int id, split, waves, points;
+        decltype(Solved::frames) frames;
+        int top;
     };
     std::array<Way1, PLACEMENTS> found{};
     int count = 0, shortest = 0, longest = 0;
-    const unsigned legal = legalPlacements(before);
+    const unsigned legal = legalPlacements(before) & allowed;
     for (int id = 0; id < PLACEMENTS; ++id) {
         if (!(legal >> id & 1)) continue;
         PlayerCore core;
@@ -83,9 +85,14 @@ inline Solved solvePut(const GameField& before, Pair pair, const GameField& afte
         Incoming none;
         ChainState chain;
         WaveReport w;
-        int frames = 0, total = 0;
-        while (chainWave(core, none, rules, 70, chain, w)) frames = frames * 31 + w.frames(timing), total += w.frames(timing);
+        decltype(Solved::frames) frames{};
+        int total = 0;
+        while (chainWave(core, none, rules, 70, chain, w)) {
+            if (chain.chains <= int(frames.size())) frames[size_t(chain.chains - 1)] = int16_t(w.frames(timing));
+            total += w.frames(timing);
+        }
         if (!(core.field == after)) continue;
+        if (gap) total += timing.lockToCheck(r.split, r.lockY);
         shortest = count ? std::min(shortest, total) : total, longest = std::max(longest, total);
         found[size_t(count++)] = {id, r.split, chain.chains, core.scoring.score, frames, r.lockY};
     }
@@ -660,6 +667,7 @@ private:
                 for (int k = 0; k < 3; ++k) learn(i, k, seat.window[size_t(k)], true, step);
             } else if (const auto two = PrimaryObserver14::firstPairs(seat.windowRead)) learn(i, 0, (*two)[0], true, step), learn(i, 1, (*two)[1], true, step);
         } else if (!p.operating) {
+            if (pairs != t.pairs) t.slid = false;
             if (seat.windowRead.stage == PrimaryWindow14::Sliding) t.slid = true;
             else if (seat.windowKnown && t.slid)
                 for (int k = 0; k < 3; ++k) learn(i, pairs + k, seat.window[size_t(k)], true, step);
@@ -720,6 +728,24 @@ private:
                 solve(i, t, seat, f, f.lock + 1);
                 if (f.solved.id >= 0) ++counts.solvedLate[i], step.locked |= 1 << i, step.solvedLate |= 1 << i;
             }
+            if (f.put && f.lockLo < f.lockHi && f.solved.answers > 1 && f.seenLo < 0 && p.phase <= 1 && !same) {
+                const Timing& timing = setup_->timing;
+                const int64_t lo = p.phase == 1 ? was : c + (p.fieldActive ? 0 : timing.checkFrames);
+                const int64_t hi = c - 1 + (p.phase == 1 ? 0 : timing.checkFrames);
+                unsigned keep = 0;
+                for (unsigned bits = f.solved.ids; bits; bits &= bits - 1) {
+                    GameField g = t.before;
+                    const auto a = juraic::place(g, placement(std::countr_zero(bits)), f.hand);
+                    const int delay = a.split ? timing.lockToCheck(a.split, a.lockY) : timing.landFrames - 1 + timing.checkFrames;
+                    if (f.lockHi + delay >= lo && (!p.fieldActive || f.lockLo + (a.split ? delay : 1 + timing.checkFrames) <= hi))
+                        keep |= bits & -bits;
+                }
+                if (keep && keep != f.solved.ids) {
+                    f.solved = solvePut(t.before, f.hand, f.after, setup_->rules, timing, f.solved.id, keep, true);
+                    f.check = f.lock + (f.solved.split ? timing.lockToCheck(f.solved.split, f.solved.lockY) :
+                        std::max(1, timing.landFrames - std::max(1, f.rested)) + timing.checkFrames);
+                }
+            }
             // 着地の終わり（最初の波、または波の無い終わり）が見えた。後の波の始まりからも、波の長さを引いて分かる。
             if (f.put && begun && !same && f.solved.id >= 0) {
                 if (p.phase == 1 && t.phase != 1) {
@@ -742,10 +768,10 @@ private:
             const int gone = seat.trayKnown && t.confirmed > seat.trayConfirmed ? t.confirmed - seat.trayConfirmed : 0;
             const int more = seat.counted && t.garbage >= 0 ? seat.garbagePieces - t.garbage : 0;
             if (f.fellAt < 0 && (f.put ? (more > 0 && (p.phase == 10 || !next)) || (gone > 0 && t.phase == 8) : next && more > 0 && p.phase == 10 && t.phase != 10)) {
-                f.fell = std::max(more, 0), f.fellAt = c;
+                f.fell = std::max(more, 0), f.fellAt = begun && t.phase == 8 && was < c ? was + 1 : c;
                 f.order = fallOrder(seat, std::max(gone, f.fell));
-                if (next) f.next = fallNext(seat, std::max(gone, f.fell), c);
-                if (f.next >= 0 && fallen.sure) f.done = c - 2, f.still = field, f.left = seat.trayKnown ? seat.trayConfirmed : -1;
+                if (next || f.fellAt < c) f.next = fallNext(seat, std::max(gone, f.fell), f.fellAt);
+                if (f.next >= 0 && fallen.sure) f.done = f.fellAt - 2, f.still = field, f.left = seat.trayKnown ? seat.trayConfirmed : -1;
                 step.fell |= 1 << i;
             }
         }
@@ -811,7 +837,7 @@ private:
         const Timing& timing = setup_->timing;
         const int last = t.poseRead ? placementId(t.pose.placement()) : -1;
         f.after = seat.field, f.hand = t.hand;
-        if (t.beforeSure) f.solved = solvePut(t.before, t.hand, seat.field, setup_->rules, timing, last);
+        if (t.beforeSure) f.solved = solvePut(t.before, t.hand, seat.field, setup_->rules, timing, last, ~0u, f.lockLo < f.lockHi);
         // 着地の残り：着地の時計は、組の下が地面の間（Timing::firstOwnLanding）を固定のフレームまで数える。
         // （記録：ちぎりの無い自席の組 3,681 のうち 3,680 でぴったり。残りの下限は1F：Timing::lockWait の2より1つ短い）
         int64_t from = timing.firstOwnLanding ? t.lay : t.ground;
@@ -1207,6 +1233,7 @@ private:
         for (int i = 0; i < 2; ++i) {
             ai::DuelPlayer& p = check_.w.d.player[i];
             if (p.phase == ai::DuelPhase::Check || p.phase == ai::DuelPhase::Settle) p.at = std::max(p.at - d.overdue[i], check_.w.d.frame);
+            check_.w.d.overdue[i] = 0;
             Incoming& in = p.incoming;
             in = o.ledgers.on ? o.ledgers.incoming[i] : o.player[i].incoming;
         }

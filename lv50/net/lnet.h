@@ -32,8 +32,10 @@
 #include <memory>
 #include <mutex>
 #include <new>
+#include <optional>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <utility>
 #include <vector>
 #if (defined(_M_X64) || defined(__x86_64__)) && !defined(LV50_NEON_ELSEWHERE)
@@ -352,10 +354,13 @@ struct Engine {
     virtual ~Engine() = default;
     virtual void eval(const Feat* in, int n, Eval* out, Sight* sight) = 0; // sight：空でなければ、火力の口も計算する（口のある重みだけ）
     virtual Counts counts() = 0;
+#ifdef LV50_LEND_PROBE
+    virtual bool hasIdle() const = 0;
+#endif
     virtual int colours() const = 0; // 4色で同じ重みの幹の、色1つの面の数（0：普通の幹）
     virtual void share(int threads) = 0;                // 盤の覚えを、全部のスレッドで共有する物も持つ（2回目からは何もしない）
-    virtual const crew::SharedStore* shared() const = 0; // その覚え（無ければ空）
-    virtual const crew::SharedStore* sharedColumns() const = 0; // 席ごとの列の答えの分
+    virtual std::optional<crew::SharedStore::Counts> shared() const = 0; // 盤の覚えの数え（無ければ空）
+    virtual std::optional<crew::SharedStore::Counts> sharedColumns() const = 0; // 席ごとの列の答えの分
     // スレッドごとの置き場と共有の覚えを外して渡す（次の計算と share で作り直す。答えは変わらない）。空：計算している最中で、外せない
     virtual std::unique_ptr<Stripped> strip() = 0;
 };
@@ -425,8 +430,8 @@ struct V128 {
     static LV50_INLINE __m128 fma1(__m128 a, const float* b, __m128 c) { return _mm_add_ss(_mm_mul_ss(a, _mm_load_ss(b)), c); } // 先頭の筋だけの fma
 };
 
-// SSE4.1 で8ビットの時に使う型。積和だけを、丸め1回の形で計算する（積は倍精度で誤差なし。和は端数を奇数に寄せて
-// から単精度へ丸めるので、二重の丸めが起きない）。切り替え無しの時は V128 のままで、今までと1ビットも変わらない。
+// SSE4.1 で積和だけを、丸め1回の形で計算する（積は倍精度で誤差なし。和は端数を奇数に寄せて
+// から単精度へ丸めるので、二重の丸めが起きない）。
 struct V128e : V128 {
     static LV50_INLINE __m128d fused2(__m128d p, __m128d c) {
         const __m128d s = _mm_add_pd(p, c), bv = _mm_sub_pd(s, p), av = _mm_sub_pd(s, bv);
@@ -444,6 +449,8 @@ struct V128e : V128 {
     }
     static LV50_INLINE __m128 fma1(__m128 a, const float* b, __m128 c) { return fma(a, _mm_load_ss(b), c); }
 };
+
+template<class V> using MoveV = std::conditional_t<std::is_same_v<V, V128>, V128e, V>;
 
 #ifdef _MSC_VER
 struct V256 {
@@ -747,6 +754,7 @@ inline std::unique_ptr<Engine> engineOf(Isa isa, const Raw& raw, const Options& 
 #endif
 #else
 // arm64。積和は丸め1回なので、答えは AVX2 と1ビットも違わない（足す順も同じ）。
+template<class V> using MoveV = V;
 struct VNeon {
     using F = float32x4_t;
     using I = int32x4_t;
@@ -807,8 +815,8 @@ inline std::unique_ptr<Engine> engineOf(Isa isa, const Raw& raw, const Options& 
 class LNet : public Evaluator, public crew::Sharing {
 public:
     void share(int threads) override { engine_->share(threads); }
-    const crew::SharedStore* shared() const { return engine_->shared(); }
-    const crew::SharedStore* sharedColumns() const { return engine_->sharedColumns(); }
+    auto shared() const { return engine_->shared(); }
+    auto sharedColumns() const { return engine_->sharedColumns(); }
     std::unique_ptr<lnet::Stripped> strip() { return engine_->strip(); }
 #define LV50_SHARED_COLUMNS 1
     bool load(const std::filesystem::path& path, std::string& error, const lnet::Options& options = {}) {
@@ -829,6 +837,7 @@ public:
         if (options.int8Policy) mark_ += "-p8";
         if (!check(raw, path.filename().string(), error)) return false;
         if (options.int8 || options.int8Policy) make(raw, options);
+        else engine_->strip(); // 見本の置き場は、席ができる前に返す
         return true;
     }
     void eval(const Feat* in, int n, Eval* out) override { engine_->eval(in, n, out, nullptr); }
@@ -838,6 +847,9 @@ public:
     const char* name() const override { return mark_.c_str(); }
     lnet::Isa isa() const { return isa_; }
     lnet::Counts counts() const { return engine_->counts(); }
+#ifdef LV50_LEND_PROBE
+    bool hasIdle() const { return engine_->hasIdle(); }
+#endif
     int colours() const { return engine_->colours(); }
 
 private:

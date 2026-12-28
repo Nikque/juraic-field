@@ -277,6 +277,9 @@ private:
         const int n = goesOn() && !look.quiet ? pairs(v) : std::min(pairs(v), params_.depth()); // （続きの読みは、分かっている組を全部使う）
         m.add(int(look.quiet) << 1 | int(look.struck), n * 2 + int(own.scoring.allClear));
         m.add(uint64_t(look.need));
+        uint64_t colours = 0; // （見えない組は、使う色から引く。4色目が分かるまでは、見込みの色）
+        for (const Cell c : v.pub.rules->palette) colours = colours << 3 | uint64_t(c);
+        m.add(colours);
         const Pair* p = seen(v);
         uint64_t word = 0;
         for (int k = 0; k < n; ++k) {

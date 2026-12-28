@@ -3061,6 +3061,21 @@ struct App {
 
 App* app = nullptr;
 
+// The game while the program runs. All it does on threads of its own (Lv50 being read, music, a search, a seat that was
+// given up) ends here, before main is left: Windows ends a program under a lock that a thread needs too as it first comes
+// to a static object, so a thread waited for only then could wait for that end itself, and the program stayed for good.
+struct Running {
+    std::unique_ptr<App> game = std::make_unique<App>(); // large (move history): not on the stack
+    Running() { app = game.get(); }
+    ~Running() {
+        app = nullptr;
+        game.reset();
+        lv50::settle();
+    }
+    Running(const Running&) = delete;
+    Running& operator=(const Running&) = delete;
+};
+
 #ifdef _WIN32
 LRESULT CALLBACK windowProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
     switch (m) {
@@ -3198,8 +3213,8 @@ int main(int argc, char** argv) {
     // Lv50 without a window: rounds that are the same on every machine, and 20 seconds as in a match (play/lv50.h).
     if (argc == 3 && std::string_view(argv[1]) == "--check-lv50-match") return lv50::checkMatch(programFolder(), fromUtf8(argv[2]), 20);
 #endif
-    static App a; // large (move history): not on the stack
-    app = &a;
+    const Running running;
+    App& a = *running.game;
     a.exeDirectory = programFolder();
     programFolders(a.dataDirectory, a.userDirectory, a.legacyAssets);
     a.loadAll();
@@ -3343,8 +3358,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     }
 #endif
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-    static App a; // large (move history): not on the stack
-    app = &a;
+    const Running running;
+    App& a = *running.game;
     wchar_t path[MAX_PATH];
     GetModuleFileNameW(nullptr, path, MAX_PATH);
     a.exeDirectory = std::filesystem::path(path).parent_path();

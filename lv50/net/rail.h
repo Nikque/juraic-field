@@ -116,6 +116,7 @@ class Planner : public tree::Rail {
     };
     struct Link { // 置き方ごと：次の層の番号（−1：無い）と、その手で起きる連鎖の点（返しの時は、そこまでに作る個数。per_ は1）
         std::array<int16_t, PLACEMENTS> child;
+        std::array<int8_t, PLACEMENTS> put; // ぞろ目でも、時刻を数えた向きで返す
         std::array<int, PLACEMENTS> points;
     };
     struct Curve { // [k]：ここから k 組を置いた次の組で撃てる最大の点と、いま置く手
@@ -132,6 +133,7 @@ class Planner : public tree::Rail {
         std::vector<Layer> layer;
         Pair pairs[DEEP + BAND]{};
         reply::Race race; // 返しの時だけ
+        uint32_t dies = 0;
     };
 
 public:
@@ -159,7 +161,18 @@ public:
         need_ = o.coming + 1;
         env::addField(m, own.field);
         m.add(own.nextPair, base.known), m.add(int(answer), futures);
-        if (answer) { const Key state = viewKey(v); m.add(state.a), m.add(state.b); }
+        if (answer) {
+            const Key state = viewKey(v);
+            m.add(state.a), m.add(state.b);
+            for (const auto* order : {&v.order, &v.opOrder}) {
+                uint64_t columns = 0;
+                if (*order) {
+                    columns = 1;
+                    for (uint8_t x : **order) columns = columns << 3 | x;
+                }
+                m.add(columns);
+            }
+        }
         m.add(uint64_t(v.S)), m.add(uint64_t(need));
         const bool even = c_.even && c_.shallow && c_.walk <= 0 && c_.judge <= 0 && v.pub.rules->colorsInPlay() == 4;
         for (int k = 0; k < futures && !even; ++k) m.add(hidden[k]);
@@ -185,7 +198,15 @@ public:
         for (int k = 0; k < 3; ++k) tried_[k] = 0, won_[k] = 0;
 
         // （見えない列のおじゃまが降る時は、始めから未来ごとに違う盤になる）
-        const int shared = answer && !future_[0].race.fixed() ? 0 : std::min(base.known - first_, depth_);
+        int shared = answer && !future_[0].race.fixed() ? 0 : std::min(base.known - first_, depth_);
+        if (answer) {
+            std::vector<uint32_t> dies(size_t(futures), 0);
+            reply::losing(v, pairAt(base, first_), futures, dies.data());
+            for (int k = 0; k < futures; ++k) {
+                future_[size_t(k)].dies = dies[size_t(k)];
+                if (dies[size_t(k)] != dies[0]) shared = 0;
+            }
+        }
         shared_ = std::max(shared, 1);
         for (int k = 0; k < futures; ++k) {
             Future& u = future_[size_t(k)];
@@ -270,7 +291,8 @@ public:
             const int at = find(u.layer[size_t(l)], field, key);
             if (at < 0) return false; // （この層までは、どの未来も同じ盤を持つ）
             for (int id = 0; id < PLACEMENTS; ++id)
-                if (open >> id & 1) w[id] += c_.chance ? chanceOf(u, l, at, twins && id >= PLACEMENTS / 2 ? id - PLACEMENTS / 2 : id) : worth(u, l, at, twins && id >= PLACEMENTS / 2 ? id - PLACEMENTS / 2 : id, c_.aim);
+                if ((open >> id & 1) && !(answer_ && !l && (u.dies >> id & 1)))
+                    w[id] += c_.chance ? chanceOf(u, l, at, twins && id >= PLACEMENTS / 2 ? id - PLACEMENTS / 2 : id) : worth(u, l, at, twins && id >= PLACEMENTS / 2 ? id - PLACEMENTS / 2 : id, c_.aim);
         }
         for (const double x : w) top = std::max(top, x);
         if (top <= 0) return false;
@@ -353,6 +375,7 @@ public:
     // 手 id に道が無ければ、ぞろ目の写し。どちらも無ければ −1。
     int way(const GameField& field, const Future& u, int l, int id) const {
         if (wayOf(field, id, *setup_).check > 0) return id;
+        if (answer_) return -1;
         id = u.pairs[l].axis == u.pairs[l].child ? tree::twinOf(id) : -1;
         return id >= 0 && wayOf(field, id, *setup_).check > 0 ? id : -1;
     }
@@ -603,6 +626,7 @@ private:
                 ai::resolveBuildChild(c.g.f, *rules_, *timing_, chain, answer_);
                 if (c.g.dead()) continue;
                 if (third_ < 12 && detail::countBits(c.g.f.occupied().column(DEATH_X)) > third_) continue;
+                link.put[size_t(id)] = int8_t(id);
                 if (answer_) {
                     // ぞろ目は、早い方（同じなら、下入力の点の多い方）の向きで置く
                     Way way = ways.of(id, placed);
@@ -613,7 +637,8 @@ private:
                         const Way other = ways.of(twin, placeAtHeights(same, t, pair, h[t.x], h[t.childX()]));
                         if (other.check > 0 && (way.check <= 0 || other.check < way.check || (other.check == way.check && other.soft > way.soft))) way = other, put = twin;
                     }
-                    if (way.check <= 0) continue;
+                    if (way.check <= 0 || (!l && (u.dies >> put & 1))) continue;
+                    link.put[size_t(id)] = int8_t(put);
                     GameField board;
                     reply::Race::Step s = u.race.step(n.line, n.g, pair, put, way, c.g, chain, board, last || chain.points >= params_.beamEndPoints ? 0 : need_);
                     if (chain.chains) link.points[size_t(id)] = reply::Race::told(s.made, n.line.taken, need_);
@@ -702,11 +727,11 @@ private:
                 Curve& c = layer.curve[i];
                 const Link& k = layer.link[i];
                 for (int id = 0; id < PLACEMENTS; ++id) {
-                    if (k.points[size_t(id)] > c.points[0]) c.points[0] = k.points[size_t(id)], c.id[0] = int8_t(id);
+                    if (k.points[size_t(id)] > c.points[0]) c.points[0] = k.points[size_t(id)], c.id[0] = k.put[size_t(id)];
                     if (k.child[size_t(id)] < 0 || l + 1 >= depth_) continue;
                     const Curve& after = below.curve[size_t(k.child[size_t(id)])];
                     for (int n = 0; l + 1 + n < depth_; ++n)
-                        if (after.points[size_t(n)] > c.points[size_t(n + 1)]) c.points[size_t(n + 1)] = after.points[size_t(n)], c.id[size_t(n + 1)] = int8_t(id);
+                        if (after.points[size_t(n)] > c.points[size_t(n + 1)]) c.points[size_t(n + 1)] = after.points[size_t(n)], c.id[size_t(n + 1)] = k.put[size_t(id)];
                 }
                 layer.index.emplace_back(keyOf(layer.node[i].g, layer.node[i].line.frames, layer.node[i].line.pool), int(i));
             }

@@ -335,6 +335,13 @@ struct RealGameMode {
     realgame::CharacterCursor characterCursor; // as last read
     realgame::CharacterPicker picker;
     bool movePress = false; // the press under way is of a direction
+    // Only an automatic A by keys may keep a key already down through one doubtful picture.
+    struct KeyConfirm {
+        realgame::Menu screen = realgame::Menu::None;
+        bool delivered = false;
+        int misses = 0;
+        int64_t picture = -1, drivenPicture = -1, missedAt = -1;
+    } keyConfirm;
     decltype(&GetForegroundWindow) frontWindow = GetForegroundWindow; // (a test has its own)
     // By keys, menus are pressed only where the keyboard was shown to be 2P's alone and with the game in front.
     bool menuKeysOpen() const { return automaticMenuInput() && (!pad.byKeys() || frontWindow() == capture.window()); }
@@ -524,6 +531,7 @@ struct RealGameMode {
         const Hold hold(state);
         if (!pad.running() && !pad.start(error)) return false;
         presser.cancel();
+        keyConfirm = {};
         pressLeft = PRESS_WAIT + PRESS_HOLD, pressBits = PRESS_BUTTON_BITS[pressButton], movePress = false;
 #if JURAIC_REALGAME_MEMORY
         handPress = true;
@@ -546,6 +554,7 @@ struct RealGameMode {
         pressLeft = -1;
         presser.cancel();
         padSeat2CharacterPress = false, movePress = false;
+        keyConfirm = {};
 #if JURAIC_REALGAME_MEMORY
         handPress = false;
         primary.resend(); // (the pad was the press's: the play's buttons go to it again)
@@ -579,14 +588,28 @@ struct RealGameMode {
             virtualPadSeat2.menuForPress(menu, otherPadsForSeat2(), now) != realgame::Menu::Characters)) stopPress();
         // (a direction, by keys too)
         if (movePress && (pressLeft < 0 || why == 3 || menu != realgame::Menu::Characters || !menuKeysOpen())) stopPress();
+        bool keepKey = false;
+        if (keyConfirm.screen != realgame::Menu::None) {
+            const bool missing = keyConfirm.picture == keyConfirm.drivenPicture || why == 2;
+            if (!missing) keyConfirm.drivenPicture = keyConfirm.picture, keyConfirm.missedAt = -1;
+            else if (keyConfirm.missedAt < 0) keyConfirm.missedAt = now;
+            keepKey = missing || keyConfirm.misses || menu != keyConfirm.screen;
+            if (pressLeft < 0 || why == 3 || reading != Reading::On || !pad.running() || !pad.byKeys() ||
+                !menuKeysOpen() || !keyboardSeat2.open(now) || (missing && now != keyConfirm.missedAt) ||
+                (keepKey && (!keyConfirm.delivered || pad.heldButtons() != XUSB_GAMEPAD_A))) stopPress();
+        }
         realgame::SentRecord sent{0, 0, why};
         if (pressLeft >= 0) {
             --pressLeft;
             const USHORT buttons = pressLeft >= 0 && pressLeft < PRESS_HOLD ? pressBits : USHORT(0);
-            const bool delivered = pad.hold(buttons);
+            const bool delivered = buttons && keepKey ? true : pad.hold(buttons);
+            if (buttons && delivered && keyConfirm.screen != realgame::Menu::None) keyConfirm.delivered = true;
             if (buttons && !movePress) presser.noteDelivery(delivered);
             if (buttons == XUSB_GAMEPAD_A && delivered && menu == realgame::Menu::Characters) picker.confirmed();
-            if (pressLeft < 0) presser.cancel(), padSeat2CharacterPress = false, movePress = false;
+            if (pressLeft < 0) {
+                presser.cancel(), padSeat2CharacterPress = false, movePress = false;
+                keyConfirm = {};
+            }
             held.by = 2;
 #if JURAIC_REALGAME_MEMORY
             handPress = pressLeft >= 0;
@@ -909,6 +932,7 @@ struct RealGameMode {
         stopPlayer();
         const Hold hold(state);
         clearPadSeat2();
+        if (keyConfirm.screen != realgame::Menu::None) stopPress();
         otherPads = -1;
         if (playing) stopPlaying();
 #if JURAIC_REALGAME_MEMORY
@@ -1077,6 +1101,7 @@ private:
     }
     // On the thread of the play: what was read, in its order.
     void followTaken(const std::deque<Taken>& now) {
+        bool cancelled = false;
         for (const Taken& t : now) {
             // (a picture shown when the last one followed was, or before, is not followed; one shown later of the same
             //  frame to the nearest is of the frame after: PlayPace)
@@ -1109,6 +1134,18 @@ private:
             menuFor = menu == realgame::Menu::None ? 0 : menuFor + 1;
             const bool seat2WasOpen = keyboardSeat2.open(frame);
             keyboardSeat2.step(t.keyboardSeat2, t.padSeat2, menu == realgame::Menu::Characters || menu == realgame::Menu::Decided, frame);
+            if (keyConfirm.screen != realgame::Menu::None) {
+                if (frame != keyConfirm.picture) {
+                    keyConfirm.picture = frame;
+                    keyConfirm.misses = menu == keyConfirm.screen ? 0 : keyConfirm.misses + 1;
+                }
+                if (!pad.byKeys() || reading != Reading::On || !keyboardSeat2.open(frame) || t.padSeat2 ||
+                    (t.playersForPadSeat2 && !t.keyboardSeat2) || keyConfirm.misses > 1 ||
+                    (keyConfirm.misses && !keyConfirm.delivered)) {
+                    stopPress();
+                    cancelled = true;
+                }
+            }
             if (!pad.byKeys()) {
                 if (t.leftPadSeat2Menus) clearPadSeat2();
                 virtualPadSeat2.step(menu, t.playersForPadSeat2, t.solePadShownInSeat2, otherPadsForSeat2(), frame);
@@ -1124,12 +1161,13 @@ private:
         auto menuForPress = pad.byKeys() && menu == realgame::Menu::PlayersWaiting ? realgame::Menu::None : menu;
         // (by the virtual pad, on the screen of the characters only once the pad is known to be 2P's)
         if (!pad.byKeys()) menuForPress = virtualPadSeat2.menuForPress(menuForPress, otherPadsForSeat2(), pace.last());
-        const bool mayPress = !now.empty() && pad.running() && pressLeft < 0 && menuKeysOpen() && (!pad.byKeys() || presser.presses < 2);
+        const bool mayPress = !cancelled && !now.empty() && pad.running() && pressLeft < 0 && menuKeysOpen() && (!pad.byKeys() || presser.presses < 2);
         // (the cursor is brought to the AI's character first)
         if (mayPress && menuForPress == realgame::Menu::Characters) {
             const realgame::CharacterStep to = picker.step(characterCursor, now.back().frame);
             if (to != realgame::CharacterStep::Confirm) menuForPress = realgame::Menu::None;
             if (realgame::isMove(to)) {
+                keyConfirm = {};
                 pressLeft = PRESS_HOLD, pressBits = moveBits(to), movePress = true;
                 padSeat2CharacterPress = !pad.byKeys();
 #if JURAIC_REALGAME_MEMORY
@@ -1142,6 +1180,7 @@ private:
         if (mayPress && pressLeft < 0 && presser.step(menuForPress)) {
             pressLeft = PRESS_HOLD, pressBits = XUSB_GAMEPAD_A, movePress = false;
             padSeat2CharacterPress = !pad.byKeys() && menuForPress == realgame::Menu::Characters;
+            if (pad.byKeys()) keyConfirm = {menuForPress, false, 0, pace.last()};
 #if JURAIC_REALGAME_MEMORY
             handPress = true; // (the thread of the play by the memory first does not let the key go)
 #endif
@@ -1189,7 +1228,7 @@ private:
                 } else {
                     lastPicture = realgame::frameAt(t);
                 }
-                if (menuFor >= MENU_HOLD) why = 4;
+                if (why != 3 && menuFor >= MENU_HOLD) why = 4;
                 // (the picture before this one left out, the frame the game reads next not driven yet: driven at once,
                 //  PlayPace::behind)
                 if (why == 1 && pace.behind(t, drivenLast)) drivenLast = pace.frameSet(t), drive(drivenLast, 2);

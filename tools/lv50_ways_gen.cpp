@@ -35,6 +35,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <stdexcept>
 #include <thread>
 #include <unordered_map>
 #include <utility>
@@ -346,6 +347,41 @@ constexpr int PUSH_FRAMES = 10, LOWEST = 8;
 struct Push {
     uint8_t at[W][2], up;
 };
+// Two runs can finish the same clock together. Each writes in its own directory.
+template<class Written>
+void savePushes(const std::filesystem::path& name, const char* data, std::streamsize bytes, Written written) {
+    namespace fs = std::filesystem;
+    fs::path folder;
+    for (int n = 0;; ++n) {
+        folder = name;
+        folder += ".part." + std::to_string(n);
+        if (fs::create_directory(folder)) break;
+    }
+    const auto unfinished = folder / "data";
+    struct Cleanup {
+        const fs::path& file;
+        const fs::path& folder;
+        ~Cleanup() {
+            std::error_code ec;
+            fs::remove(file, ec);
+            fs::remove(folder, ec);
+        }
+    } cleanup{unfinished, folder};
+    std::ofstream out(unfinished, std::ios::binary);
+    out.write(data, bytes);
+    out.close();
+    if (!out) throw std::runtime_error(unfinished.string() + ": cannot be written");
+    written();
+    std::error_code ec;
+    fs::rename(unfinished, name, ec);
+    if (!ec) return;
+    // Where rename cannot replace the first file, take it only if it is the same table.
+    std::ifstream in(name, std::ios::binary);
+    std::vector<char> saved(size_t(bytes), 0);
+    if (!in.read(saved.data(), bytes) || in.peek() != EOF || std::memcmp(saved.data(), data, size_t(bytes)))
+        throw fs::filesystem_error("publishing pushes", unfinished, name, ec);
+}
+
 class Pushes {
 public:
     Pushes(const std::filesystem::path& folder, int clock, int threads) : table_(size_t(6 * 6 * 4 * 6 * 6 * 6)) {
@@ -366,10 +402,7 @@ public:
                 }
             });
         for (auto& t : pool) t.join();
-        std::filesystem::path unfinished = name;
-        unfinished += ".part";
-        std::ofstream(unfinished, std::ios::binary).write(reinterpret_cast<const char*>(table_.data()), bytes);
-        std::filesystem::rename(unfinished, name);
+        savePushes(name, reinterpret_cast<const char*>(table_.data()), bytes, [] {});
     }
     const Push& of(const int (&h)[W]) const {
         size_t k = 0;
@@ -599,7 +632,18 @@ int make(const std::filesystem::path& folder, int threads, const std::filesystem
         if (std::filesystem::exists(there)) continue;
         std::filesystem::path taken = there;
         taken += ".taken";
-        if (std::FILE* mark = std::fopen(taken.string().c_str(), "wx")) std::fclose(mark);
+        // fail() exits even from a search thread, so the mark must outlive the stack.
+        static struct Mark {
+            std::filesystem::path file;
+            ~Mark() {
+                std::error_code ec;
+                if (!file.empty()) std::filesystem::remove(file, ec);
+            }
+        } mark;
+        if (std::FILE* claimed = std::fopen(taken.string().c_str(), "wx")) {
+            std::fclose(claimed);
+            mark.file = taken;
+        }
         else {
             ++left;
             continue;
@@ -610,6 +654,7 @@ int make(const std::filesystem::path& folder, int threads, const std::filesystem
         if (!pushes[clock]) pushes[clock] = std::make_unique<Pushes>(folder, clock, threads);
         searchTops(base, *pushes[clock], whole, threads), write(whole, folder), done(whole);
         std::filesystem::remove(taken);
+        mark.file.clear();
     }
     if (left) return std::printf("%d parts are left to other runs: when they are there, run it once more\n", left), 0;
 
@@ -697,14 +742,14 @@ int make(const std::filesystem::path& folder, int threads, const std::filesystem
 // animation running after a frame is over Timing::landFrames frames after it at the soonest, a pair not locked two frames.
 // (0: none; -1: more than PLAIN_STATES states in a frame, given up)
 constexpr size_t PLAIN_STATES = 12000000;
-int plainEnd(const GameField& field, const PairControl& born, Placement target, const Timing& timing, int limit) {
+int plainEnd(const GameField& field, const PairControl& born, Placement target, const Timing& timing, int limit, size_t states) {
     static thread_local Seen seen;
     const detail::Cells cells(field);
     int best = limit + 1;
     std::vector<PairControl> now{born}, next;
     for (int frame = 1; !now.empty() && frame < best; ++frame, now.swap(next)) {
         next.clear(), seen.clear();
-        if (now.size() > PLAIN_STATES) return -1;
+        if (now.size() > states) return -1;
         for (const PairControl& p : now)
             for (const int side : {0, int(BTN_LEFT), int(BTN_RIGHT)})
                 for (const int turn : {0, int(BTN_CW), int(BTN_CCW)})
@@ -719,6 +764,15 @@ int plainEnd(const GameField& field, const PairControl& born, Placement target, 
                     }
     }
     return best > limit ? 0 : best;
+}
+
+int plainCheck(const GameField& g, const PairControl& born, Placement target, const Timing& timing, int end, bool plain, size_t states) {
+    if (!plain) return end;
+    return plainEnd(g, born, target, timing, end ? end : WaySearch::LATEST, states);
+}
+
+int checkStatus(uint64_t wrong, uint64_t longer) {
+    return wrong ? 1 : longer ? 3 : 0;
 }
 
 int check(const std::filesystem::path& file, int threads, uint64_t count, uint64_t seed, bool plain) {
@@ -748,8 +802,14 @@ int check(const std::filesystem::path& file, int threads, uint64_t count, uint64
                 const Timing timing = WayTable::clock(clock);
                 const PairControl born = spawnPair(timing);
                 const bool found = f.find(g, born, placement(id), timing, way), floats = floating(g);
+                const int soonest = plainCheck(g, born, placement(id), timing, v.end, plain, PLAIN_STATES);
+                longer += soonest < 0;
                 if (!found && !v.end) { // (a piece floats in the way)
-                    wrong += !floats, ++none;
+                    ++none;
+                    if (floats && soonest <= 0) continue;
+                    ++wrong;
+                    std::lock_guard<std::mutex> hold(say);
+                    std::printf("clock %d field %u placement %d: table 0, searched 0, plain %d\n", clock, board, id, soonest);
                     continue;
                 }
                 const std::vector<uint8_t> held = table.path(v);
@@ -764,8 +824,6 @@ int check(const std::filesystem::path& file, int threads, uint64_t count, uint64
                         ++loose;
                         break;
                     }
-                const int soonest = plain ? plainEnd(g, born, placement(id), timing, v.end) : v.end;
-                longer += soonest < 0;
                 if (right && (soonest == v.end || soonest < 0)) continue;
                 ++wrong;
                 std::lock_guard<std::mutex> hold(say);
@@ -773,18 +831,24 @@ int check(const std::filesystem::path& file, int threads, uint64_t count, uint64
             }
         });
     for (auto& t : pool) t.join();
-    if (longer) std::printf("%llu given up\n", static_cast<unsigned long long>(longer));
+    if (longer) std::printf("%llu given up (unverified)\n", static_cast<unsigned long long>(longer));
     std::printf("%llu placements drawn, %llu legal (%llu with the down button let go, %llu closed by a floating piece); %llu differ\n", static_cast<unsigned long long>(count),
                 static_cast<unsigned long long>(legal), static_cast<unsigned long long>(loose), static_cast<unsigned long long>(none), static_cast<unsigned long long>(wrong));
-    return wrong ? 1 : 0;
+    return checkStatus(wrong, longer);
 }
 
 } // namespace
 
+#ifndef LV50_WAYS_TEST
 int main(int argc, char** argv) {
     if ((argc == 6 || (argc == 7 && !std::strcmp(argv[6], "plain"))) && !std::strcmp(argv[1], "check"))
         return check(argv[2], std::atoi(argv[3]), std::strtoull(argv[4], nullptr, 10), std::strtoull(argv[5], nullptr, 10), argc == 7);
     if ((argc != 4 && argc != 5) || std::atoi(argv[2]) < 1)
         return std::fprintf(stderr, "lv50_ways_gen <work folder> <threads> <ways.bin to write> [first part]\nlv50_ways_gen check <ways.bin> <threads> <placements> <seed> [plain]\n"), 2;
-    return make(argv[1], std::atoi(argv[2]), argv[3], argc == 5 ? std::atoi(argv[4]) : 0);
+    try {
+        return make(argv[1], std::atoi(argv[2]), argv[3], argc == 5 ? std::atoi(argv[4]) : 0);
+    } catch (const std::exception& e) {
+        fail(e.what());
+    }
 }
+#endif
