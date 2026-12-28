@@ -211,7 +211,7 @@ if(BUILD_TESTING)
         add_executable(lv50_lend_tests tests/lv50_lend_tests.cpp play/lv50_lend.h)
         target_include_directories(lv50_lend_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/lv50)
         target_link_libraries(lv50_lend_tests PRIVATE Threads::Threads)
-        add_test(NAME lv50_lend COMMAND lv50_lend_tests)
+        add_test(NAME lv50_lend COMMAND lv50_lend_tests "${CMAKE_CURRENT_SOURCE_DIR}/lv50")
         # Its reading of an answer to a chain against the rounds of the engine (lv50/net/reply.h).
         add_executable(lv50_reply_tests tests/lv50_reply_tests.cpp lv50/net/reply.h lv50/net/reply_beam.h lv50/net/beam.h)
         target_include_directories(lv50_reply_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/lv50)

@@ -175,9 +175,8 @@ static void testMany() {
     std::cout << "2000 seats, given back " << lender->returned() << " times\n";
 }
 
-static std::filesystem::path weight() {
-    return std::filesystem::path(__FILE__).parent_path().parent_path() / "lv50/net.lbin";
-}
+static std::filesystem::path folder = "lv50"; // of the weights
+static std::filesystem::path weight() { return folder / "net.lbin"; }
 
 namespace juraic::net::crew {
 struct StoreProbe {
@@ -251,7 +250,8 @@ static void testSharedCounts() {
           "counts after the stores were freed");
 }
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc > 1) folder = argv[1];
     try {
         testSharedCounts();
         testWatchFailure();
