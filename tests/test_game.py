@@ -128,10 +128,10 @@ class Game:
         lock_y = max(ay, cy) if dy == 0 else ay  # row of the axis piece when the pair stopped
         frames = t["place"][0] + t["place"][1] * abs(ax - 2) + t["place"][2] * (11 - lock_y)
         if split:
-            # the piece falls, then its own landing (one frame shorter after a fall of one row from the 13th) instead of the
-            # pair's
+            # the piece falls, from the frame after the one the pair comes to rest and locks in, then its own landing (one
+            # frame shorter after a fall of one row from the 13th) instead of the pair's
             fall = t["split"][split] if split <= 11 else t["split"][11] + 2 * (split - 11)
-            frames += fall + t["split_land"] - (1 if split == 1 and lock_y == 12 else 0) - t["land"]
+            frames += 1 + fall + t["split_land"] - (1 if split == 1 and lock_y == 12 else 0) - t["land"]
         if self.soft_bonus:
             me.score += soft
             me.pool += soft

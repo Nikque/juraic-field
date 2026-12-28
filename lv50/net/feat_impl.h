@@ -32,7 +32,7 @@ namespace feat {
 #ifdef LV50_SAME_CHECK
 // 照らし合わせ用：近道の答えを、盤を進めた答えと全部比べる（違えば止める）。数えるだけで、入力は変えない。
 struct SameCount {
-    long long feats = 0, calmFeats = 0, moves = 0, firing = 0, quick = 0, paces = 0, ways = 0, donors = 0;
+    long long feats = 0, calmFeats = 0, moves = 0, firing = 0, quick = 0, paces = 0, ways = 0, donors = 0, runs = 0;
 };
 inline thread_local SameCount sameCount;
 #endif
@@ -251,18 +251,20 @@ inline unsigned legalOf(const GameField& g, const int (&h)[W]) {
     return (1u << PLACEMENTS) - 1;
 }
 
-// 組 p を置くと消える置き方。同じ色の組は 0〜10 だけを答え（11〜21 は同じ盤）、横は多めに答える事がある。
-inline unsigned firingOf(const BitField& f, const Surface& s, Pair p) {
-    const Touch a = touchOf(s, f.colorMask(p.axis) & MASK_12);
-    if (p.axis == p.child) {
+// 高さ h の盤に組を置くと消える置き方。a・c：軸・子の色の Touch。同じ色の組（same）は 0〜10 だけを答え（11〜21 は同じ盤）、横は多めに答える事がある。
+inline unsigned firingOf(const int (&h)[W], const Touch& a, const Touch& c, bool same) {
+    if (same) {
         unsigned level = 0;
-        for (int x = 0; x + 1 < W; ++x) level |= unsigned(s.h[x] == s.h[x + 1]) << x;
+        for (int x = 0; x + 1 < W; ++x) level |= unsigned(h[x] == h[x + 1]) << x;
         const unsigned right = a.one | a.one >> 1 | (level & (a.any | a.any >> 1)) | (a.any & a.any >> 1);
         return a.one | a.two | (right & 31) << 6;
     }
-    const Touch c = touchOf(s, f.colorMask(p.child) & MASK_12);
     const unsigned up = a.one | c.upper, right = (a.one | c.one >> 1) & 31, down = c.one | a.upper, left = (a.one >> 1 | c.one) & 31;
     return up | right << 6 | down << 11 | left << 17;
+}
+inline unsigned firingOf(const BitField& f, const Surface& s, Pair p) {
+    const Touch a = touchOf(s, f.colorMask(p.axis) & MASK_12);
+    return firingOf(s.h, a, p.axis == p.child ? a : touchOf(s, f.colorMask(p.child) & MASK_12), p.axis == p.child);
 }
 
 // 置いて、連鎖を最後まで解いた結果。
@@ -278,6 +280,20 @@ inline void shoot(Shot& s, const Rules& rules, const Timing& timing) {
     s.right = s.after.f.empty();
 }
 using Shots = std::array<Shot, PLACEMENTS>;
+// 置いた後の盤の下ごしらえ（次の組の色によらない分）。使う時に作り、次の組だけが違う時に使い回す。
+struct Later {
+    bool ready = false;
+    uint8_t touched = 0; // touch に入っている色（ビット）
+    unsigned legal = 0;
+    int h[W]{};
+    Touch touch[MAX_COLORS + 1];
+};
+struct ShotSet {
+    uint64_t key[7]{}; // 盤・全消しの権利・組（0：空き）
+    Shots shots;
+    std::array<Later, PLACEMENTS> later;
+    int fired[PLACEMENTS], count = -1; // 撃つ手のうち、置いた後の盤が違う物（−1：まだ数えていない）
+};
 inline void shotsOf(const GameField& g, bool right, Pair pair, unsigned legal, const Rules& rules, const Timing& timing, Shots& out) {
     const Surface s(g.f);
     const unsigned firing = firingOf(g.f, s, pair);
@@ -304,31 +320,42 @@ struct Reach {
         if (chains <= 2) short2[k] = std::max(short2[k], p);
     }
 };
-inline Reach reachOf(const Shots& shots, unsigned legal, bool same, Pair second, const Rules& rules, const Timing& timing) {
+inline Reach reachOf(ShotSet& set, unsigned legal, bool same, Pair second, const Rules& rules, const Timing& timing) {
     Reach r;
+    const Shots& shots = set.shots;
     const bool seen = second.axis != EMPTY && second.child != EMPTY;
-    int fired[PLACEMENTS], count = 0;
+    unsigned fresh = 0; // 撃つ手のうち、同じ盤になる物の2つ目からを除いた物
+    if (set.count < 0) {
+        set.count = 0;
+        for (unsigned left = legal; left; left &= left - 1) {
+            const int id = std::countr_zero(left);
+            const Shot& a = shots[size_t(id)];
+            if (!a.chains || (same && id > 10 && (legal >> (id - 11) & 1))) continue;
+            bool known = false;
+            for (int k = 0; k < set.count && !known; ++k) known = shots[size_t(set.fired[k])].right == a.right && shots[size_t(set.fired[k])].after == a.after;
+            if (!known) set.fired[set.count++] = id;
+        }
+    }
+    for (int k = 0; k < set.count; ++k) fresh |= 1u << set.fired[k];
     for (unsigned left = legal; left; left &= left - 1) {
         const int id = std::countr_zero(left);
         const Shot& a = shots[size_t(id)];
         if (a.chains) r.add(0, a.chains, a.points);
         // 同じ盤になる置き方は1回だけ（撃たない手では、同じ色の組の入れ替えだけ）
-        if (!seen || (same && id > 10 && (legal >> (id - 11) & 1))) continue;
-        if (a.chains) {
-            bool known = false;
-            for (int k = 0; k < count && !known; ++k) known = shots[size_t(fired[k])].right == a.right && shots[size_t(fired[k])].after == a.after;
-            if (known) continue;
-            fired[count++] = id;
+        if (!seen || (same && id > 10 && (legal >> (id - 11) & 1)) || (a.chains && !(fresh >> id & 1))) continue;
+        Later& l = set.later[size_t(id)];
+        const unsigned need = (1u << second.axis | 1u << second.child) & ~unsigned(l.touched);
+        if (!l.ready || need) {
+            const Surface s(a.after.f);
+            if (!l.ready) l.ready = true, std::copy(std::begin(s.h), std::end(s.h), l.h), l.legal = legalOf(a.after, s.h);
+            for (unsigned c = need; c; c &= c - 1) l.touch[std::countr_zero(c)] = touchOf(s, a.after.f.colorMask(Cell(std::countr_zero(c))) & MASK_12);
+            l.touched |= uint8_t(need);
         }
-        const Surface s(a.after.f);
-        unsigned firing = firingOf(a.after.f, s, second);
-        if (!firing) continue;
-        firing &= legalOf(a.after, s.h);
-        for (; firing; firing &= firing - 1) {
+        for (unsigned firing = firingOf(l.h, l.touch[second.axis], l.touch[second.child], second.axis == second.child) & l.legal; firing; firing &= firing - 1) {
             const Placement p = placement(std::countr_zero(firing));
             Shot b;
             b.after = a.after, b.right = a.right;
-            placeAtHeights(b.after, p, second, s.h[p.x], s.h[p.childX()]);
+            placeAtHeights(b.after, p, second, l.h[p.x], l.h[p.childX()]);
             shoot(b, rules, timing);
             if (b.chains) r.add(1, b.chains, b.points);
         }
@@ -442,7 +469,7 @@ inline Ways waysOf(const GameField& g, const Setup& setup) {
     }
     return w;
 }
-// S に組が出る（出た）席の歩み。now より前にはもう固定できない（まだ空中の組）。
+// S に組が出る（出た）席の歩み。now より前にはもう固定できない（まだ空中の組）。v.held がある時は、木がその組を置く時刻（env::airWay）と同じに数える。
 inline Pace paceOf(const View& v, int seat, const GameField& g, const Ways& w, int64_t S, int64_t now) {
     Pace p;
     if (w.quickest < 0) return p;
@@ -463,6 +490,15 @@ inline Pace paceOf(const View& v, int seat, const GameField& g, const Ways& w, i
         }
     }
 #endif
+    if (v.held >= 0) {
+        if (S >= now) return p; // （まだ動かせていない組は、表のとおり）
+        p.first = -1;
+        for (unsigned left = w.safe ? w.safe : w.legal; left; left &= left - 1) {
+            const int64_t at = S + env::airWay(v.held, seat, w.way[size_t(std::countr_zero(left))], S, now).check;
+            if (p.first < 0 || at < p.first) p.first = at;
+        }
+        return p;
+    }
     if (S + w.way[size_t(w.quickest)].lock <= now) {
         p.first = -1;
         for (unsigned left = w.safe ? w.safe : w.legal; left; left &= left - 1) {
@@ -485,7 +521,8 @@ inline bool alwaysDies(const View& v, int seat, const GameField& g, const Scorin
     for (unsigned left = w.legal; left; left &= left - 1) {
         const int id = std::countr_zero(left);
         Way way = w.way[size_t(id)];
-        if (const int64_t late = now + 1 - (S + way.lock); late > 0) way.lock = int16_t(way.lock + late), way.check = int16_t(way.check + late);
+        if (v.held >= 0) way = env::airWay(v.held, seat, way, S, now);
+        else if (const int64_t late = now + 1 - (S + way.lock); late > 0) way.lock = int16_t(way.lock + late), way.check = int16_t(way.check + late);
         ai::Duel x = d;
         putPair(x, seat, id, pair, way);
         runToSpawn(x, seat);
@@ -581,25 +618,47 @@ struct Shape {
     Ways ways;
 };
 
+// Duel を進めて出す物は、いまの Duel と自分の手の組だけで決まり、先の組によらない。木の中では、先の組だけが違う同じ局面が何度も出る。
+struct Run {
+    // 鍵：makeFeat の Duel を進める所が読む物の全部（規則・時計・道の表は PartTable::fit が見る）
+    ai::Duel pub;
+    int64_t S = -1, opSpawn = 0;
+    int seat = -1, held = 0, loose = 0, behind = 0; // seat −1：空き
+    Pair hand;
+    // 答え：何もしない時の先（base）と、置き方ごとの欄のうち mv::p1w より前の物
+    ai::Duel base;
+    GameField opBoard;
+    Landing landing[2];
+    unsigned dying = 0;
+    int8_t move[PLACEMENTS][mv::p1w];
+    bool of(const View& v) const {
+        return seat == v.seat && S == v.S && opSpawn == v.opSpawn && held == v.held && loose == v.loose && behind == v.behind && hand.axis == v.band[0].axis &&
+               hand.child == v.band[0].child && !std::memcmp(static_cast<const void*>(&pub), &v.pub, sizeof pub); // （詰め物の違いで外れても、計算し直すだけ）
+    }
+};
+static_assert(std::is_trivially_copyable_v<ai::Duel>);
+
 struct PartTable {
-    static constexpr size_t SIZE = 4096, SHAPES = 8192;
+    static constexpr size_t SIZE = 4096, SHAPES = 8192, SHOTS = 256, RUNS = 512;
     std::vector<Part> list;
     std::vector<Shape> shapes;
+    std::vector<ShotSet> shots; // 置いた後の盤（盤と今の組ごと。次の組だけが違う時に使い回す）
+    std::vector<Run> runs;
     std::vector<uint16_t> byPair; // 盤と今の組が同じ件のある所（番地＋1。0：無い）
     Rules rules{};
     Timing timing{}, ways{}; // ways：道の表を引く時計（Setup の物）
     int speed = 0;
-    bool have = false, exact = false, ready = false;
+    bool have = false, ready = false;
     int64_t asked = 0, found = 0;
     // 規則・時計・道の表が前と同じか（違えば捨てる）
     void fit(const Rules& r, const Timing& t, const Setup& s) {
-        if (have && exact == env::exactWays && ready == env::wayTables.ready && speed == s.rules.speedPercent && !std::memcmp(&rules, &r, sizeof r) && !std::memcmp(&timing, &t, sizeof t) &&
+        if (have && ready == env::wayTables.ready && speed == s.rules.speedPercent && !std::memcmp(&rules, &r, sizeof r) && !std::memcmp(&timing, &t, sizeof t) &&
             !std::memcmp(&ways, &s.timing, sizeof ways))
             return;
-        list.assign(SIZE, Part{}), shapes.assign(SHAPES, Shape{}), byPair.assign(SIZE, 0);
+        list.assign(SIZE, Part{}), shapes.assign(SHAPES, Shape{}), shots.assign(SHOTS, ShotSet{}), runs.assign(RUNS, Run{}), byPair.assign(SIZE, 0);
         std::memcpy(static_cast<void*>(&rules), &r, sizeof r), std::memcpy(static_cast<void*>(&timing), &t, sizeof t);
         std::memcpy(static_cast<void*>(&ways), &s.timing, sizeof ways), speed = s.rules.speedPercent;
-        have = true, exact = env::exactWays, ready = env::wayTables.ready;
+        have = true, ready = env::wayTables.ready;
     }
 };
 inline thread_local PartTable partTable;
@@ -624,6 +683,19 @@ inline const Ways& waysFor(PartTable& t, const GameField& g, const Setup& setup)
     return s.ways;
 }
 
+// v の Duel を進めた答えの場所。hit が偽なら、鍵だけを入れてある（呼んだ側が答えを入れる）。
+inline Run& runOf(PartTable& t, const View& v, bool& hit) {
+    uint64_t h = uint64_t(v.S) << 9 ^ uint64_t(v.opSpawn) << 6 ^ uint64_t(v.band[0].axis) << 3 ^ v.band[0].child ^ uint64_t(v.seat) << 60;
+    const auto add = [&](uint64_t w) { h = (h ^ w) * 0x9E3779B97F4A7C15ull, h ^= h >> 32; };
+    for (const ai::DuelPlayer& p : v.pub.player) {
+        for (const FieldBits& plane : p.field.f.plane) add(plane.low()), add(plane.high());
+        add(uint64_t(p.at)), add(uint64_t(uint32_t(p.incoming.total())) << 32 | uint32_t(p.scoring.score));
+    }
+    Run& r = t.runs[size_t(h) & (PartTable::RUNS - 1)];
+    if (hit = r.of(v); !hit) std::memcpy(static_cast<void*>(&r.pub), &v.pub, sizeof r.pub), r.S = v.S, r.opSpawn = v.opSpawn, r.seat = -1, r.held = v.held, r.loose = v.loose, r.behind = v.behind, r.hand = v.band[0];
+    return r;
+}
+
 // 盤 g・組 pair・次の組 second の分。moves：置き方ごとの分も要る（自席）。seen：組が見えている（撃てる最大を数える）。
 inline const Part& partOf(const View& v, const GameField& g, bool right, Pair pair, Pair second, bool moves, bool seen, const Colours& colours) {
     PartTable& t = partTable;
@@ -643,7 +715,7 @@ inline const Part& partOf(const View& v, const GameField& g, bool right, Pair pa
     const bool same = !std::memcmp(p.key, key, sizeof key);
     ++t.asked, t.found += same && (p.moves || !moves);
     if (same && (p.moves || !moves)) return p;
-    static thread_local Shots shots;
+    ShotSet* shot = nullptr;
     // 置き方ごとの欄は、盤・今の組・全消しの権利で決まる（次の組は撃てる最大にだけ効く）。次の組だけ違う件があれば、そこから写す。
     constexpr uint64_t NEXT = uint64_t(63) << 10 | 1; // key[6] のうち、次の組と「見える」の印
     static thread_local Part donor;
@@ -667,8 +739,16 @@ inline const Part& partOf(const View& v, const GameField& g, bool right, Pair pa
         partSide(p, g, colours, rules, timing);
     }
     if (seen && !(given && same)) {
-        shotsOf(g, right, pair, p.ways.legal, rules, timing, shots);
-        if (!same) p.reach = reachOf(shots, p.ways.legal, pair.axis == pair.child, second, rules, timing);
+        uint64_t own[7], ho = 0; // 盤・全消しの権利・今の組（置ける手は盤で決まる）
+        std::copy(key, key + 6, own), own[6] = (key[6] & ~(NEXT | uint64_t(1023) << 2)) | 1;
+        for (const uint64_t k : own) ho = (ho ^ k) * 0x9E3779B97F4A7C15ull, ho ^= ho >> 32;
+        shot = &t.shots[size_t(ho) & (PartTable::SHOTS - 1)];
+        if (std::memcmp(shot->key, own, sizeof own)) {
+            std::memcpy(shot->key, own, sizeof own), shot->count = -1;
+            for (Later& l : shot->later) l.ready = false, l.touched = 0;
+            shotsOf(g, right, pair, p.ways.legal, rules, timing, shot->shots);
+        }
+        if (!same) p.reach = reachOf(*shot, p.ways.legal, pair.axis == pair.child, second, rules, timing);
     }
     if (given) {
         std::memcpy(p.chains, donor.chains, sizeof p.chains), std::memcpy(p.cell, donor.cell, sizeof p.cell);
@@ -689,7 +769,7 @@ inline const Part& partOf(const View& v, const GameField& g, bool right, Pair pa
         }
 #endif
     } else if (moves) {
-        partMoves(p, g, pair, shots, colours, rules, timing);
+        partMoves(p, g, pair, shot->shots, colours, rules, timing);
     }
     return p;
 }
@@ -710,12 +790,17 @@ inline void makeFeat(const View& v, Feat& out) {
     for (ai::DuelPlayer& p : start.player) p.fallen = 0, p.settleFrame = -1, p.confirmFrame = -1;
     const ai::DuelPlayer &own = start.player[me], &op = start.player[rival];
 
+    partTable.fit(rules, timing, *v.setup);
+    bool again; // 先の組だけが違う同じ局面で、もう進めてある
+    Run& run = runOf(partTable, v, again);
+
     // ---- 何もしない時の先 ----
-    ai::Duel base = start;
-    GameField opBoard = op.field;
+    ai::Duel base = again ? run.base : start;
+    GameField opBoard = again ? run.opBoard : op.field;
     Landing landing[2];
-    for (int i = 0; i < 2; ++i) landing[i].start(start.player[i].incoming, S);
-    for (int64_t next; base.state == RoundState::Playing && (next = nextEvent(base)) >= 0;) {
+    if (again) landing[0] = run.landing[0], landing[1] = run.landing[1];
+    for (int i = 0; !again && i < 2; ++i) landing[i].start(start.player[i].incoming, S);
+    for (int64_t next; !again && base.state == RoundState::Playing && (next = nextEvent(base)) >= 0;) {
         if (base.player[rival].phase == ai::DuelPhase::Check) opBoard = base.player[rival].field;
         const int fallen[2] = {base.player[0].fallen, base.player[1].fallen};
         base.run(next + 1);
@@ -724,7 +809,8 @@ inline void makeFeat(const View& v, Feat& out) {
     const ai::DuelPlayer &ownEnd = base.player[me], &opEnd = base.player[rival];
     const bool opDies = opEnd.phase == ai::DuelPhase::Dead;
     const bool opAir = op.phase == ai::DuelPhase::Control, opCheck = op.phase == ai::DuelPhase::Check;
-    const int64_t opSpawn = opAir ? v.opSpawn : opDies ? base.frame - 1 : opEnd.spawnFrame; // 相手が次に組を動かせる（窒息する）フレーム
+    const int64_t opSpawn = opAir ? v.opSpawn : opDies ? base.frame - 1 : opEnd.spawnFrame - v.loose; // 相手が次に組を動かせる（窒息する）フレーム
+    const int64_t opHeld = opAir ? S - v.behind : std::min(S, opSpawn); // 相手の組は、このフレームより前には固定していない
 
     // ---- 盤と組 ----
     const Colours colours = coloursOf(v, own.field, opBoard);
@@ -734,7 +820,6 @@ inline void makeFeat(const View& v, Feat& out) {
     for (int k = 0; k < 3; ++k) out.opPairs[k][0] = colours.to[v.opPairs[k].axis], out.opPairs[k][1] = colours.to[v.opPairs[k].child];
 
     // ---- 両席の道・歩み・撃てる最大 ----
-    partTable.fit(rules, timing, *v.setup);
     const Pair pair = v.band[0];
     static thread_local Part mine, theirs; // （表の中の物は、次に引いた時に書き替わる事があるので写す）
     mine = partOf(v, own.field, own.scoring.allClear, pair, v.band[1], true, true, colours);
@@ -746,7 +831,7 @@ inline void makeFeat(const View& v, Feat& out) {
     theirs = partOf(v, opBoard, opEnd.scoring.allClear, opFirst, opSecond, false, opFirst.axis != EMPTY && opFirst.child != EMPTY, colours);
     const Ways& opWays = theirs.ways;
     Pace opPace;
-    if (!opDies) opPace = paceOf(v, rival, opBoard, opWays, opSpawn, S);
+    if (!opDies) opPace = paceOf(v, rival, opBoard, opWays, opSpawn, opHeld);
     opPace.ends = opCheck ? opEnd.settleFrame : -1;
     const Reach& opReach = theirs.reach;
 
@@ -763,7 +848,23 @@ inline void makeFeat(const View& v, Feat& out) {
     out.legal = ways.legal;
     unsigned dying = 0;
     const int ownWeight = weight(ownEnd), opWeight = weight(opEnd);
-    for (unsigned rest = ways.legal; rest; rest &= rest - 1) {
+    const auto fixed = [&](int id) { // 盤と組だけで決まる欄
+        std::memcpy(out.move[id] + mv::p1w, mine.fixed[id], FIXED), std::memcpy(out.cell[id], mine.cell[id], 4);
+        out.move[id][mv::split] = mine.split[id];
+    };
+#ifdef LV50_SAME_CHECK
+    const bool copy = false;
+#else
+    const bool copy = again;
+#endif
+    if (copy) {
+        dying = run.dying;
+        for (unsigned rest = ways.legal; rest; rest &= rest - 1) {
+            const int id = std::countr_zero(rest);
+            std::memcpy(out.move[id], run.move[id], sizeof run.move[id]), fixed(id);
+        }
+    }
+    for (unsigned rest = copy ? 0 : ways.legal; rest; rest &= rest - 1) {
         const int id = std::countr_zero(rest);
         int8_t* m = out.move[id];
         const Way& way = ways.way[size_t(id)];
@@ -879,9 +980,19 @@ inline void makeFeat(const View& v, Feat& out) {
             m[mv::oppPairs] = PAIRS(opPace.before(at));
         }
 
-        // 盤と組だけで決まる欄
-        std::memcpy(m + mv::p1w, mine.fixed[id], FIXED), std::memcpy(out.cell[id], mine.cell[id], 4);
-        m[mv::split] = mine.split[id];
+        fixed(id);
+    }
+#ifdef LV50_SAME_CHECK
+    if (again) {
+        ++sameCount.runs;
+        bool same = dying == run.dying;
+        for (int id = 0; id < PLACEMENTS; ++id) same = same && !std::memcmp(out.move[id], run.move[id], sizeof run.move[id]);
+        if (!same) std::fprintf(stderr, "Duel を進めた答えの使い回しが違う\n"), std::abort();
+    }
+#endif
+    if (!again) {
+        run.base = base, run.opBoard = opBoard, run.landing[0] = landing[0], run.landing[1] = landing[1], run.dying = dying, run.seat = v.seat;
+        for (int id = 0; id < PLACEMENTS; ++id) std::memcpy(run.move[id], out.move[id], sizeof run.move[id]);
     }
 
     // ---- 列ごと・席ごと ----
@@ -931,7 +1042,7 @@ inline void makeFeat(const View& v, Feat& out) {
         in.pending = 0, in.flyCount = in.airCount = 0;
         while (d.state == RoundState::Playing && d.player[rival].phase != ai::DuelPhase::Control) d.run(d.frame + FOREVER);
         out.side[1][side::fatal] = FLAG(d.state != RoundState::Playing);
-    } else if (!opCheck && alwaysDies(v, rival, opBoard, op.scoring, op.incoming.confirmed, opFirst, opWays, opSpawn, S)) {
+    } else if (!opCheck && alwaysDies(v, rival, opBoard, op.scoring, op.incoming.confirmed, opFirst, opWays, opSpawn, opHeld)) {
         out.side[1][side::fatal] = RAW_ONE;
     }
 

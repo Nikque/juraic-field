@@ -16,6 +16,7 @@
 // memory, not read.
 #include "../game/field.h"
 #include "../game/timing.h"
+#include "fastest.h"
 #include <atomic>
 #include <bit>
 #include <cstdint>
@@ -48,7 +49,13 @@ namespace juraic::ai::route {
 enum class Kind : uint32_t { Straight = 1, Fastest = 2, Picture = 3 };
 enum class Clock : uint32_t { Default = 0, Recorded = 1 }; // DEFAULT_TIMING, recordedRules(DEFAULT_TIMING) (Rules::cancel)
 
-inline Timing clockTiming(Clock c) { return c == Clock::Recorded ? recordedRules(DEFAULT_TIMING) : DEFAULT_TIMING; }
+// `t` with the values the tables are made with where they change no way: the frames before the next pair, and what is left
+// of a landing at least as the ways are compared (FastestSearch::leastWait; the ends the tables hold are counted so).
+inline Timing tableClock(Timing t) {
+    t.nextFrames = 10, t.lockWait = FastestSearch::leastWait(t);
+    return t;
+}
+inline Timing clockTiming(Clock c) { return tableClock(c == Clock::Recorded ? recordedRules(DEFAULT_TIMING) : DEFAULT_TIMING); }
 inline const char* fileName(Kind k, Clock c) {
     const bool r = c == Clock::Recorded;
     return k == Kind::Straight ? (r ? "straight-recorded.jrt" : "straight-default.jrt")
@@ -120,6 +127,11 @@ struct Value {
     int16_t a = 0, b = 0, c = 0; // Straight: frames, soft, rested; Fastest: end, lock, soft
     bool operator==(const Value&) const = default;
 };
+
+// Whether a value of a table of Kind::Straight is taken. The frames a pair lay (Value::c) are 0 in nearly all of the table of
+// Clock::Default; the others are searched: the tables there are count the frame in which a move or a turn lays the pair on
+// the ground among them, restedFrames (game/control.h) does not.
+inline bool takenStraight(const Value& v, const Timing& t) { return t.firstOwnLanding || v.c == 0; }
 
 constexpr uint16_t ABSENT = 0xFFFF; // (a code of one byte: 0xFF)
 constexpr char MAGIC[8] = {'J', 'R', 'T', 'A', 'B', 'L', 'E', '1'};
@@ -317,9 +329,10 @@ inline void compared(bool same) {
 inline const Table* tableFor(Kind kind, const Timing& timing, int speed) {
     if (!anyLoaded().load(std::memory_order_relaxed) || speed != SPEED) return nullptr;
     Loaded& l = loaded();
+    const Timing clock = tableClock(timing);
     for (int c = 0; c < 2; ++c) {
         const Table& t = l.of(kind, c);
-        if (t.loaded() && t.timing == timing) return &t;
+        if (t.loaded() && t.timing == clock) return &t;
     }
     return nullptr;
 }

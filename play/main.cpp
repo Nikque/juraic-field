@@ -611,6 +611,7 @@ struct App {
         screen = Screen::Replay;
         // (a later version may have other frame counts: the buttons are played with those of this program)
         if (viewer.replay.timingVersion > TIMING_VERSION) say(L"このソフトより新しい版で保存したリプレイです。記録した時と違う進み方をするかもしれません");
+        if (viewer.replay.timingVersion < TIMING_VERSION) say(L"前の版で保存したリプレイです。記録した時と違う進み方をするかもしれません");
         return true;
     }
     // A file dropped on the window: a replay is played, a board opens a game alone. Not during a match over a
@@ -1734,6 +1735,7 @@ struct App {
         case Screen::RealGame: updateRealGame(); break;
 #endif
         }
+        if (screen != Screen::Versus) versus.leave(); // (by whichever way; a match cannot be gone back to)
         typed.clear();   // (what was typed is for the frame it came in)
         clicked = false; // (a click is for the frame it came in)
         padWas.assign(size_t(pads.count()), 0);
@@ -2977,8 +2979,9 @@ struct App {
         } else if (screen == Screen::Menu) {
             // The menu picture also reports the controllers the system knows. And the music the
             // settings ask for must be playing in every scene (result 10 when one is not): each scene
-            // is given until its music plays or its file has turned out unreadable, twenty seconds at
-            // most (a large file on a busy machine takes seconds to read), and half a second at least.
+            // is given until its music plays or its file has turned out unreadable, half a second at least and
+            // twenty seconds at most - three minutes while a file is still being read (some megabytes a few
+            // kilobytes at a time: from a slow drive, as one of Windows seen from WSL, that takes longer).
             audio.init();
 #ifdef _WIN32
             MFStartup(MF_VERSION, MFSTARTUP_LITE);
@@ -2987,7 +2990,7 @@ struct App {
             const wchar_t* const sceneNames[MUSIC_SCENES] = {L"対戦", L"とこ", L"メニュー"};
             for (int scene : {int(MUSIC_OTHER), int(MUSIC_VERSUS), int(MUSIC_TOKO), int(MUSIC_OTHER)}) {
                 musicSceneForced = scene;
-                for (int i = 0; i < 1000; ++i) {
+                for (int i = 0; i < 1000 || (musicJob.valid() && i < 9000); ++i) {
 #ifdef _WIN32
                     MSG msg;
                     while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&msg);

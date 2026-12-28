@@ -163,6 +163,7 @@ struct Counts {
     uint64_t posts = 0, taken = 0, batches = 0, trials = 0, errors = 0, clears = 0, rests = 0;
     uint64_t placed = 0, placeFailed = 0; // 優先度・置き場を付けたスレッドの数、失敗した数
     uint64_t restMicros = 0;              // 読む根が無い・上限に着いた・止めてある、で全員が休んでいた時間の合計
+    uint64_t kept = 0;                    // taken のうち、時刻が進んだだけの根で、止めずに読み続けた数
 };
 
 // ---- 木の中を束ごとに読むための口（net/search.h は変えない。明示的な実体化は非公開の名前を使える） ----------------------
@@ -191,6 +192,14 @@ struct Placer {
     void lift(std::vector<Thread>& helpers, bool up) const {
 #if defined(_WIN32)
         for (Thread& t : helpers) SetThreadPriority(t.native_handle(), up ? std::max(THREAD_PRIORITY_NORMAL, levelOf(false)) : levelOf(true));
+#else
+        (void)helpers, (void)up;
+#endif
+    }
+    // 手伝いを、持ち主と同じ段まで上げる（真）・元へ戻す（偽）。新しい根が来て「ふつう」へ上がった持ち主には、割り込まれる高さ。
+    void level(std::vector<Thread>& helpers, bool up) const {
+#if defined(_WIN32)
+        for (Thread& t : helpers) SetThreadPriority(t.native_handle(), levelOf(!up));
 #else
         (void)helpers, (void)up;
 #endif
@@ -297,7 +306,7 @@ public:
         job->posted = Clock::now();
         posted_ = mark, havePosted_ = true;
         alive();
-        delete box_.exchange(job.release(), std::memory_order_acq_rel); // （まだ受け取られていない前の根は捨てる）
+        delete box_.exchange(job.release()); // （まだ受け取られていない前の根は捨てる）
         if (placer_->yielding) urgent(thread_.native_handle(), true), raised_.store(true); // （上げるのが答えの後になっても、受け手が次の1試行で下げる）
         posts_.fetch_add(1, std::memory_order_relaxed);
         wake();
@@ -349,7 +358,7 @@ public:
         // （休んでいる途中なら、今までの分も。合計を先に読む：考える側は、印を0にしてから合計に足すので、同じ休みを2回数えない）
         const int64_t rested = restNanos_.load(), since = restSince_.load();
         return {posts_.load(), taken_.load(), batches_.load(), trials_.load(), errors_.load(), clears_.load(), rests_.load(), placer_->placed.load(), placer_->failed.load(),
-                uint64_t(rested + (since ? std::max<int64_t>(0, nanos(Clock::now()) - since) : 0)) / 1000};
+                uint64_t(rested + (since ? std::max<int64_t>(0, nanos(Clock::now()) - since) : 0)) / 1000, kept_.load()};
     }
 
 private:
@@ -363,6 +372,36 @@ private:
         uint32_t epoch = 0;
         Clock::time_point posted;
     };
+    // b の根は、a の根から時刻が進んだだけか（間に何も起きず、見えている事も同じ）。真なら、a の根で読んでいる木は、そのまま b の木でもある。
+    // どちらかの席が組を操作している間は、時刻が進むだけでも置ける手の時刻や相手の割合が変わるので、いつも偽。
+    static bool sameRoot(const Job& a, const Job& b) {
+        const World &x = a.root.world, &y = b.root.world;
+        if (a.seed != b.seed || a.epoch != b.epoch || a.root.seat != b.root.seat || x.setup != y.setup || x.known != y.known || x.beyond != y.beyond || x.order[0] != y.order[0] ||
+            x.order[1] != y.order[1] || x.held != y.held || x.loose != y.loose || y.d.frame < x.d.frame || y.d.state != x.d.state || x.d.nextGarbageOrder != y.d.nextGarbageOrder)
+            return false;
+        const auto pairs = [](const Pair& p, const Pair& q) { return p.axis == q.axis && p.child == q.child; };
+        if (!std::equal(a.pairs.begin(), a.pairs.end(), b.pairs.begin(), b.pairs.end(), pairs)) return false;
+        const auto points = [](const Scoring& p, const Scoring& q) { return p.score == q.score && p.pool == q.pool && p.allClear == q.allClear; };
+        const auto chains = [](const ChainState& p, const ChainState& q) {
+            return p.chains == q.chains && p.held == q.held && p.lastWave == q.lastWave && p.lastFrames == q.lastFrames && p.confirmAt == q.confirmAt;
+        };
+        const auto flights = [](const auto& p, const auto& q, int n) { return std::equal(p.begin(), p.begin() + n, q.begin(), [](const Flight& f, const Flight& g) { return f.at == g.at && f.amount == g.amount; }); };
+        for (int i = 0; i < 2; ++i) {
+            const ai::DuelPlayer &p = x.d.player[i], &q = y.d.player[i];
+            if (p.phase == ai::DuelPhase::Control || p.phase != q.phase || p.at != q.at || p.spawnFrame != q.spawnFrame || p.lockFrame != q.lockFrame || p.nextPair != q.nextPair ||
+                p.moves != q.moves || p.dropped != q.dropped || p.settleFrame != q.settleFrame || p.confirmFrame != q.confirmFrame || !(p.field == q.field) || !points(p.scoring, q.scoring) ||
+                !chains(p.chain, q.chain))
+                return false;
+            const Incoming &f = p.incoming, &g = q.incoming;
+            if (f.pending != g.pending || f.confirmed != g.confirmed || f.flyCount != g.flyCount || f.airCount != g.airCount || f.ownCount != g.ownCount || f.owed != g.owed ||
+                f.chainDone != g.chainDone || f.confirmAt != g.confirmAt || !flights(f.fly, g.fly, f.flyCount) || !flights(f.air, g.air, f.airCount) || !flights(f.own, g.own, f.ownCount))
+                return false;
+            const Before &c = x.before[i], &d = y.before[i];
+            if (c.on != d.on || (c.on && (!(c.field == d.field) || !points(c.scoring, d.scoring) || !chains(c.chain, d.chain) || c.moves != d.moves || c.spawn != d.spawn || c.lock != d.lock || c.id != d.id)))
+                return false;
+        }
+        return true;
+    }
     static constexpr int LONG_BATCH = 4096;
     static constexpr size_t WORDS = sizeof(Answer) / 8;
     struct Slot {
@@ -391,7 +430,10 @@ private:
     void wake() {
         signal_.fetch_add(1);
         signal_.notify_all();
+        alarm_.ring(); // （手伝いの1本を待って眠っている時）
     }
+    // 持ち主が、いまの根を読み続けるより先にする用が来ているか。
+    bool called() const { return box_.load() || quit_.load() || stopped_.load() || epoch_.load() != epochNow_.load(); }
 
     void write(const Answer& a) {
         const uint32_t i = (front_.load(std::memory_order_relaxed) + 1) & 1;
@@ -473,6 +515,18 @@ public:
         int done = 0, tries = 0;
         const size_t batch = size_t(std::max(1, params.batch));
         if (params.threads > 1) m.urge = [this](std::vector<Thread>& helpers, bool up) { placer_->lift(helpers, up); };
+        const std::function<void(bool)> hurry = [this, &m](bool up) {
+            if (m.team) placer_->level(m.team->threads, up);
+        };
+        bool gaveUp = false; // 用が来て、手伝いを待つのをやめた（読み終わりではない）
+        giveUp_ = [&m, &gaveUp] {
+            if (m.team) m.team->hurry.store(true, std::memory_order_release);
+            gaveUp = true;
+        };
+        const struct Hook {
+            Hook(const std::function<void(bool)>* f, crew::Alarm* a) { crew::whileWaiting = f, crew::alarm = a; }
+            ~Hook() { crew::whileWaiting = nullptr, crew::alarm = nullptr; }
+        } hook(params.threads > 1 ? &hurry : nullptr, params.threads > 1 ? &alarm_ : nullptr);
         const auto settle = [&] { // 何本かで読む時：全員を止め、まだ数えていない試行を数に入れる
             if (params.threads < 2 || !prepared || finished) return;
             m.halt(true);
@@ -480,6 +534,7 @@ public:
         };
         const auto rest = [&](uint32_t signal) {
             settle(), calm();
+            if (m.extra.guide) m.extra.guide->rest();
             seen_.store(signal);
             const int64_t from = nanos(Clock::now());
             restSince_.store(from);
@@ -512,8 +567,22 @@ public:
             if (now != epoch) {
                 drop();
                 search.clear();
-                epoch = now;
+                epoch = now, epochNow_.store(now);
                 clears_.fetch_add(1, std::memory_order_relaxed);
+            }
+            // 時刻が進んだだけの根：手伝いを止めずに、番号と先読みの姿だけを替えて読み続ける（盤の置き場は、読んでいる方の物を使い続ける）。
+            if (fresh && params.threads > 1 && job && prepared && !finished && !tries && sameRoot(*job, *fresh)) {
+                job->ticket = fresh->ticket, job->mark = fresh->mark, job->posted = fresh->posted;
+                const std::unique_ptr<View> ahead = std::move(fresh->ahead);
+                fresh.reset();
+                taken_.fetch_add(1, std::memory_order_relaxed), kept_.fetch_add(1, std::memory_order_relaxed);
+                try {
+                    publish(m, *job, answer, answer.flags);
+                    if (ahead && m.extra.guide) m.extra.guide->early(*ahead);
+                } catch (...) {
+                    errors_.fetch_add(1, std::memory_order_relaxed);
+                }
+                calm();
             }
             if (fresh) {
                 drop();
@@ -570,7 +639,8 @@ public:
                     publish(m, *job, answer, (answer.flags | FINISHED | (broken ? ERRORED : 0u)));
                     if (broken) m.leave(), search.clear();
                 } else if (search.params.threads > 1) { // 全員で読み続けたまま、1試行ごとに控えを書く
-                    finished = !m.drive(search.params, config_.cap - done);
+                    const bool more = m.drive(search.params, config_.cap - done);
+                    finished = !std::exchange(gaveUp, false) && !more;
                     const int all = int(m.finished());
                     batches_.fetch_add(1, std::memory_order_relaxed);
                     trials_.fetch_add(uint64_t(all - done), std::memory_order_relaxed);
@@ -579,7 +649,7 @@ public:
                     calm();
                 } else { // 束を1つ（Search::Impl::run の1周と同じ）
                     const SearchParams& p = search.params;
-                    if (m.guideLate && m.own >= 0 && !p.noise) m.guideRoot();
+                    if (m.stale() && m.own >= 0 && !p.noise) m.guideRoot();
                     int here = 0;
                     // （全部の試行が局の終わりまで行く根では、葉が溜まらない。その時も、次の根を見に戻る）
                     while (done + here < config_.cap && here < LONG_BATCH && m.feats.size() < batch) {
@@ -627,13 +697,15 @@ private:
     bool havePosted_ = false;
 
     std::atomic<Job*> box_{nullptr};
-    std::atomic<uint32_t> signal_{0}, seen_{0}, epoch_{0};
+    std::atomic<uint32_t> signal_{0}, seen_{0}, epoch_{0}, epochNow_{0}; // epochNow_：持ち主がいま考えている局の切れ目
     std::atomic<int64_t> alive_{0}, restNanos_{0}, restSince_{0};
     std::atomic<bool> quit_{false}, stopped_{false}, idle_{false}, resting_{false}, failed_{false};
+    std::function<void()> giveUp_; // ぶつかって待っている試行をやめる（持ち主だけが入れて、呼ぶ）
+    crew::Alarm alarm_{[this] { return called() && (giveUp_(), true); }}; // 持ち主が手伝いを待って眠っている間も、次の根などで起こす
     std::atomic<bool> raised_{false}; // 受け取る1本の優先度を上げてある（urgent・calm）
     std::atomic<uint32_t> front_{0};
     Slot slot_[2];
-    std::atomic<uint64_t> posts_{0}, taken_{0}, batches_{0}, trials_{0}, errors_{0}, clears_{0}, rests_{0};
+    std::atomic<uint64_t> posts_{0}, taken_{0}, batches_{0}, trials_{0}, errors_{0}, clears_{0}, rests_{0}, kept_{0};
     Thread thread_;
 };
 

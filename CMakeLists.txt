@@ -56,7 +56,7 @@ endif()
 
 if(MSVC)
     # The playable game (Direct2D, XAudio2). One self-contained executable.
-    add_executable(juraic_field_game WIN32 play/main.cpp play/session.h play/view.h play/view_state.h play/canvas.h play/gfx.h play/gfx_d2d.h play/audio.h play/media.h play/settings.h play/pad.h play/input.h play/replay.h play/net.h play/udp.h play/netplay.h play/realgame_win.h play/realgame_read.h play/realgame_follow.h play/realgame_drive.h play/realgame_capture_win.h play/realgame_pad_win.h play/realgame_film.h play/realgame_topfilm.h play/realgame_log.h play/realgame_menu.h play/realgame_pace.h play/start_beat.h game/link.h)
+    add_executable(juraic_field_game WIN32 play/main.cpp play/session.h play/view.h play/view_state.h play/canvas.h play/gfx.h play/gfx_d2d.h play/audio.h play/media.h play/settings.h play/pad.h play/input.h play/replay.h play/net.h play/udp.h play/netplay.h play/realgame_win.h play/realgame_read.h play/realgame_follow.h play/realgame_drive.h play/realgame_capture_win.h play/realgame_pad_win.h play/realgame_film.h play/realgame_topfilm.h play/realgame_log.h play/realgame_menu.h play/realgame_character.h play/realgame_pace.h play/start_beat.h game/link.h)
     set_target_properties(juraic_field_game PROPERTIES OUTPUT_NAME JuraicField)
     target_link_libraries(juraic_field_game PRIVATE juraic_engine d2d1 dwrite windowscodecs xaudio2 mfplat mfreadwrite mfuuid ole32 shell32 comdlg32 user32 windowsapp xinput ws2_32 d3d11 dxgi dwmapi winmm)
     # The pad the mode of the real game presses 2P with: the client of the driver ViGEmBus (third_party/ViGEmClient, MIT).
@@ -147,7 +147,7 @@ endif()
 # of the real game on Windows. x64 (the fastest instructions the processor has, chosen as it starts) or arm64.
 option(JURAIC_NET_SEAT "Build Lv50 into the game" ON)
 if(JURAIC_NET_SEAT AND TARGET juraic_field_game)
-    target_sources(juraic_field_game PRIVATE play/lv50.h play/lv50_engine.h play/lv50_engine.cpp play/lv50_gate.h)
+    target_sources(juraic_field_game PRIVATE play/lv50.h play/lv50_engine.h play/lv50_engine.cpp play/lv50_gate.h play/lv50_lend.h)
     target_compile_definitions(juraic_field_game PRIVATE JURAIC_NET_SEAT=1 LV50_INT8=1)
     target_include_directories(juraic_field_game PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/lv50")
     if(WIN32 AND JURAIC_REALGAME_MEMORY)
@@ -192,9 +192,11 @@ add_executable(ai_tune tools/ai_tune.cpp tools/toko_game.h ai/build.h ai/detect.
 target_link_libraries(ai_tune PRIVATE Threads::Threads)
 # The tables of the ways from the spawn (ai/route_table.h).
 add_executable(route_table_gen tools/route_table_gen.cpp ai/route_table.h ai/route_tables.h)
-# The table of the ways of Lv50 out of two of them (lv50/net/way_table.h).
-add_executable(lv50_ways_gen tools/lv50_ways_gen.cpp lv50/net/way_table.h ai/route_table.h)
+# The table of the ways of Lv50 (lv50/net/way_table.h).
+add_executable(lv50_ways_gen tools/lv50_ways_gen.cpp lv50/net/way_search.h lv50/net/way_table.h ai/fastest.h ai/route_table.h)
 target_include_directories(lv50_ways_gen PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/lv50")
+target_compile_definitions(lv50_ways_gen PRIVATE JURAIC_WAYS_GEN=1 JURAIC_NET_SEAT=1)
+target_link_libraries(lv50_ways_gen PRIVATE Threads::Threads)
 
 include(CTest)
 
@@ -205,6 +207,74 @@ if(BUILD_TESTING)
         target_include_directories(lv50_level_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
         target_compile_definitions(lv50_level_tests PRIVATE JURAIC_NET_SEAT=1)
         add_test(NAME lv50_level COMMAND lv50_level_tests)
+        # When its large memory is given back (play/lv50_lend.h). (With its network: --check-lv50-match of the game.)
+        add_executable(lv50_lend_tests tests/lv50_lend_tests.cpp play/lv50_lend.h)
+        target_link_libraries(lv50_lend_tests PRIVATE Threads::Threads)
+        add_test(NAME lv50_lend COMMAND lv50_lend_tests)
+        # Its reading of an answer to a chain against the rounds of the engine (lv50/net/reply.h).
+        add_executable(lv50_reply_tests tests/lv50_reply_tests.cpp lv50/net/reply.h lv50/net/reply_beam.h lv50/net/beam.h)
+        target_include_directories(lv50_reply_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/lv50)
+        target_compile_definitions(lv50_reply_tests PRIVATE JURAIC_NET_SEAT=1)
+        target_link_libraries(lv50_reply_tests PRIVATE Threads::Threads)
+        if(MSVC)
+            target_link_options(lv50_reply_tests PRIVATE /STACK:8388608)
+        else()
+            set_source_files_properties(tests/lv50_reply_tests.cpp PROPERTIES COMPILE_OPTIONS
+                "$<$<AND:$<CXX_COMPILER_ID:GNU>,$<NOT:$<CONFIG:Debug>>>:-O2>")
+        endif()
+        add_test(NAME lv50_reply COMMAND lv50_reply_tests ${CMAKE_CURRENT_SOURCE_DIR}/lv50)
+        set_tests_properties(lv50_reply PROPERTIES SKIP_RETURN_CODE 77)
+        # The other player's pair in the air as Lv50 reads it, against games of the engine.
+        add_executable(lv50_rival_tests tests/lv50_rival_tests.cpp lv50/net/world_impl.h lv50/net/feat_impl.h lv50/net/search_impl.h lv50/real/net_seat.h)
+        target_include_directories(lv50_rival_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/lv50")
+        target_compile_definitions(lv50_rival_tests PRIVATE JURAIC_NET_SEAT=1)
+        target_link_libraries(lv50_rival_tests PRIVATE Threads::Threads)
+        if(WIN32 AND JURAIC_REALGAME_MEMORY) # (and through the samples of the real game)
+            target_sources(lv50_rival_tests PRIVATE lv50/real/real_world.h lv50/real/real_source.h play/lv50_check_game.h)
+            target_compile_definitions(lv50_rival_tests PRIVATE JURAIC_REALGAME_MEMORY=1)
+        endif()
+        if(NOT MSVC) # (as play/lv50_engine.cpp)
+            set_source_files_properties(tests/lv50_rival_tests.cpp PROPERTIES COMPILE_OPTIONS
+                "-ffp-contract=off;$<$<AND:$<CXX_COMPILER_ID:GNU>,$<NOT:$<CONFIG:Debug>>>:-O2>")
+        endif()
+        add_test(NAME lv50_rival COMMAND lv50_rival_tests "${CMAKE_CURRENT_SOURCE_DIR}/lv50")
+        if(WIN32 AND JURAIC_REALGAME_MEMORY)
+            # The additional reads of the real game, from the samples to the roots of the tree.
+            add_executable(lv50_reads_tests tests/lv50_reads_tests.cpp lv50/real/net_seat.h lv50/real/real_world.h lv50/real/real_source.h play/lv50_check_game.h)
+            target_include_directories(lv50_reads_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/lv50")
+            target_compile_definitions(lv50_reads_tests PRIVATE JURAIC_NET_SEAT=1 JURAIC_REALGAME_MEMORY=1)
+            target_link_libraries(lv50_reads_tests PRIVATE Threads::Threads)
+            add_test(NAME lv50_reads COMMAND lv50_reads_tests "${CMAKE_CURRENT_SOURCE_DIR}/lv50")
+            # The world of those samples begun anew: rows that did not come, a round joined on its way.
+            add_executable(lv50_anew_tests tests/lv50_anew_tests.cpp tests/pairs_beyond_tests.h lv50/real/real_world.h play/memory/primary_play14.h play/memory/primary_madeup14.h)
+            target_include_directories(lv50_anew_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/lv50")
+            target_compile_definitions(lv50_anew_tests PRIVATE JURAIC_NET_SEAT=1 JURAIC_REALGAME_MEMORY=1)
+            target_link_libraries(lv50_anew_tests PRIVATE Threads::Threads)
+            add_test(NAME lv50_anew COMMAND lv50_anew_tests)
+        endif()
+        # Whether the other player is lost whatever is played, and the placements that clear nothing (lv50/real/last_moves.h).
+        add_executable(lv50_last_moves_tests tests/lv50_last_moves_tests.cpp lv50/real/last_moves.h lv50/real/net_seat.h play/lv50_engine.h play/lv50_gate.h)
+        target_include_directories(lv50_last_moves_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/lv50")
+        target_compile_definitions(lv50_last_moves_tests PRIVATE JURAIC_NET_SEAT=1)
+        target_link_libraries(lv50_last_moves_tests PRIVATE Threads::Threads)
+        if(NOT MSVC) # (as play/lv50_engine.cpp)
+            set_source_files_properties(tests/lv50_last_moves_tests.cpp PROPERTIES COMPILE_OPTIONS
+                "-ffp-contract=off;$<$<AND:$<CXX_COMPILER_ID:GNU>,$<NOT:$<CONFIG:Debug>>>:-O2>")
+        endif()
+        add_test(NAME lv50_last_moves COMMAND lv50_last_moves_tests "${CMAKE_CURRENT_SOURCE_DIR}/lv50")
+        set_tests_properties(lv50_last_moves PROPERTIES SKIP_RETURN_CODE 77)
+        # The other player's pair in the air, read from where it is.
+        add_executable(lv50_rival_now_tests tests/lv50_rival_now_tests.cpp lv50/net/rival_reach.h lv50/net/search_impl.h)
+        target_include_directories(lv50_rival_now_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/lv50")
+        target_compile_definitions(lv50_rival_now_tests PRIVATE JURAIC_NET_SEAT=1)
+        target_link_libraries(lv50_rival_now_tests PRIVATE Threads::Threads)
+        if(NOT MSVC) # (as play/lv50_engine.cpp)
+            set_source_files_properties(tests/lv50_rival_now_tests.cpp PROPERTIES COMPILE_OPTIONS
+                "-ffp-contract=off;$<$<AND:$<CXX_COMPILER_ID:GNU>,$<NOT:$<CONFIG:Debug>>>:-O2>")
+        endif()
+        add_test(NAME lv50_rival_now COMMAND lv50_rival_now_tests "${CMAKE_CURRENT_SOURCE_DIR}/lv50")
+        # lv50/ways.bin is a table of this source: ways drawn at random are searched again.
+        add_test(NAME lv50_ways COMMAND lv50_ways_gen check "${CMAKE_CURRENT_SOURCE_DIR}/lv50/ways.bin" 2 6000 1)
     endif()
     # Bitboard core and generator against cell-by-cell references, once with
     # the SSE implementation and once with the portable 64-bit one.
@@ -308,7 +378,7 @@ target_link_libraries(ai_tests PRIVATE Threads::Threads)
     # The pairs put unseen under a light, numbered as the next pair appears.
     add_test(NAME realgame_put_unseen COMMAND realgame_tests --put-unseen)
     # Parts of the mode of the real game that are plain C++ (no window, no pad).
-    add_executable(realgame_parts_tests tests/realgame_parts_tests.cpp)
+    add_executable(realgame_parts_tests tests/realgame_parts_tests.cpp tests/character_screen.h play/realgame_character.h)
     target_link_libraries(realgame_parts_tests PRIVATE Threads::Threads)
     add_test(NAME realgame_parts COMMAND realgame_parts_tests)
     # Playing the real game through its memory (play/memory/primary_play14.h), on rounds of this program's engine shown as
@@ -416,6 +486,14 @@ target_link_libraries(ai_tests PRIVATE Threads::Threads)
             add_executable(realgame_pad_send_tests tests/realgame_pad_send_tests.cpp play/realgame_pad_win.h)
             target_include_directories(realgame_pad_send_tests PRIVATE third_party/ViGEmClient/include)
             add_test(NAME realgame_pad_send COMMAND realgame_pad_send_tests)
+            # The character of the AI's seat picked by the mode, with the same client replaced and no window shown.
+            add_executable(realgame_character_tests tests/realgame_character_tests.cpp tests/character_screen.h play/realgame_win.h play/realgame_character.h)
+            target_include_directories(realgame_character_tests PRIVATE third_party/ViGEmClient/include)
+            target_link_libraries(realgame_character_tests PRIVATE windowsapp d3d11 dxgi dwmapi user32 winmm)
+            if(JURAIC_REALGAME_MEMORY)
+                target_compile_definitions(realgame_character_tests PRIVATE JURAIC_REALGAME_MEMORY=1)
+            endif()
+            add_test(NAME realgame_character COMMAND realgame_character_tests)
             # The client of ViGEmBus itself, with or without the driver: what it keeps of a client disconnected and freed.
             add_executable(vigem_client_tests tests/vigem_client_tests.cpp)
             target_link_libraries(vigem_client_tests PRIVATE vigem_client)

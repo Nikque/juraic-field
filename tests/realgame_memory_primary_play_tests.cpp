@@ -12,6 +12,7 @@
 #include <map>
 using namespace juraic;
 using namespace play::realgame;
+#include "pairs_beyond_tests.h"
 
 constexpr int DIFFS = 16; // (Played::diff)
 struct Played {
@@ -135,23 +136,33 @@ static void checkRow14Fall(const auto& check) {
           "row14 does not shorten the garbage fall");
 }
 
-// The counter of the frame in which the AI's reading of `o` (a sample of the counter `tick`, the same for both seats)
-// has the garbage waiting above seat `r` sure: none of it pending any more (-1: not within `most` frames).
+// The counter of the first sample in which the AI's reading of `o` (a sample of the counter `tick`, the same for both seats)
+// has the garbage waiting above seat `r` sure: none of it pending any more (-1: not within `most` frames). (The first
+// frame played, Observation::frame, is shown in the sample after `tick`.)
 static int64_t sureAt(const ai::Observation& o, int r, int64_t tick, int most = 400) {
     ai::Duel d(o);
     for (int64_t f = o.frame; f < o.frame + most; ++f) {
         while (d.state == RoundState::Playing && d.frame <= f) d.run(f + 1);
-        if (d.player[r].incoming.pending == 0) return f - o.frame + tick;
+        if (d.player[r].incoming.pending == 0) return f - o.frame + tick + 1;
     }
     return -1;
 }
-// The same with nothing on its way either: none of the garbage waiting above seat `r` pending, flying or in the air.
+// The pair in the seat's hands where it lies under where it is now (the frame it comes to lie in).
+static void comeDown(PrimarySeat14& s) {
+    PairControl p;
+    p.x = s.pose.x, p.y = s.pose.y, p.upper = false, p.dir = uint8_t(s.pose.dir);
+    const detail::Cells cells(s.field);
+    while (cells.canStepDown(p)) --p.y;
+    s.pose.y = p.y, s.pose.upper = false;
+}
+
+// The same with nothing on its way either: garbage above seat `r`, none of it pending, flying or in the air.
 static int64_t landedSureAt(const ai::Observation& o, int r, int64_t tick, int most = 400) {
     ai::Duel d(o);
     for (int64_t f = o.frame; f < o.frame + most; ++f) {
         while (d.state == RoundState::Playing && d.frame <= f) d.run(f + 1);
         const Incoming& in = d.player[r].incoming;
-        if (in.pending == 0 && in.flying() == 0 && in.inAir() == 0) return f - o.frame + tick;
+        if (in.confirmed > 0 && in.pending == 0 && in.flying() == 0 && in.inAir() == 0) return f - o.frame + tick + 1;
     }
     return -1;
 }
@@ -312,7 +323,7 @@ static Played playRound(const Setup& u) {
                 if (q.field.f.get(5, y) != EMPTY) t.sixthHeight = y + 1;
             t.bonusKnown = true, t.bonusWaits = bonusMark[i];
             // (LISTED: the pairs beyond the window as read from the game's own list - PrimarySeat14::listed)
-            if (std::getenv("LISTED") && t.pairsKnown && int(t.pose.lockedPairs) + 3 + int(LISTED14) <= TSUMO_PAIRS) {
+            if (std::getenv("LISTED") && t.pairsKnown) {
                 t.listedKnown = true;
                 for (size_t k = 0; k < LISTED14; ++k) t.listed[k] = round.tsumo.pair(int(t.pose.lockedPairs) + 3 + int(k));
             }
@@ -1417,7 +1428,7 @@ int main(int argc, char** argv) {
         bool ok = at(100, 6, 2);
         const Incoming& on = o.player[1].incoming;
         check(ok && on.confirmed == 2 && on.pending == 0 && on.flyCount == 1 && on.fly[0].amount == 6 &&
-                  on.fly[0].at == o.frame + primaryTiming14(false).attackFlight && on.chainDone,
+                  on.fly[0].at == o.frame + primaryTiming14(false).attackFlight - 1 && on.chainDone, // (o.frame: shown in the sample after this one)
               "garbage on its way after the other seat's chain: not sure before it comes - it lands sure Timing::attackFlight frames after it is first seen");
         ok = at(101, 0, 8);
         check(ok && o.player[1].incoming.confirmed == 8 && o.player[1].incoming.pending == 0,
@@ -1487,6 +1498,7 @@ int main(int argc, char** argv) {
                 s.seat[1] = seatOf(1, tick, 5, false, none);
                 PrimarySeat14& his = *s.seat[0];
                 his.field = hands || !fits ? before : GameField{};
+                if (hands) comeDown(his);
                 his.pose.phase = phase, his.pose.fieldActive = active;
                 his.counted = true, his.pieces = pieces, his.chainGarbage = hands ? 0 : 10;
                 return seen.observe(s, 1, notice, o);
@@ -1505,21 +1517,21 @@ int main(int argc, char** argv) {
                 }
                 continue;
             }
-            // (the pair rested a frame: its landing land - 1 frames from the frame after the last in the hands; records of
-            //  the real game: the first wave Timing::checkFrames after the landing)
-            check(ok && o.player[0].phase == Phase::Land && o.player[0].wait == land - 1 + timing.checkFrames + first + second &&
+            // (the pair came to lie in the last frame in the hands and locked in the next: its landing land - 2 frames from
+            //  there; records of the real game: the first wave Timing::checkFrames after the landing)
+            check(ok && o.player[0].phase == Phase::Land && o.player[0].wait == land - 2 + timing.checkFrames + first + second &&
                       o.player[0].moves == 6,
                   "the other seat's chain: in the frame its pair is put, the frames of the landing and of both waves");
             // (records of the real game: each wave its frames from its first frame marked 1, the last to the frame marked 8,
-            //  the last busy one; the chain shown running to the frame after that one)
+            //  the last busy one: that of the check that finds nothing)
             ok = at(uint32_t(101 + land), false, 1, 8, true);
-            check(ok && o.player[0].phase == Phase::Land && o.player[0].wait == first + second + 1, "the other seat's chain: the first wave begins - the frames of both waves");
+            check(ok && o.player[0].phase == Phase::Land && o.player[0].wait == first + second, "the other seat's chain: the first wave begins - the frames of both waves");
             ok = at(190, false, 2, 4, true);
-            check(ok && o.player[0].phase == Phase::Land && o.player[0].wait == 101 + land + first + second + 1 - 190, "the other seat's chain: its pieces falling - the same end");
+            check(ok && o.player[0].phase == Phase::Land && o.player[0].wait == 101 + land + first + second - 190, "the other seat's chain: its pieces falling - the same end");
             // (the frame before it read: it begins where it is seen to, not where the model has it among frames not read)
             ok = at(uint32_t(101 + land + first + 2), false, 2, 4, true) && ok;
             ok = at(uint32_t(101 + land + first + 3), false, 1, 4, true) && ok;
-            check(ok && o.player[0].phase == Phase::Land && o.player[0].wait == second + 1, "the other seat's chain: the second wave seen to begin three frames late - its frames from there");
+            check(ok && o.player[0].phase == Phase::Land && o.player[0].wait == second, "the other seat's chain: the second wave seen to begin three frames late - its frames from there");
             ok = at(uint32_t(101 + land + first + 3 + second), false, 0, 0, false);
             check(ok && o.player[0].phase == Phase::Next, "the other seat's chain: over - the seat waits for its pair");
         }
@@ -1573,8 +1585,8 @@ int main(int argc, char** argv) {
     }
     // The end of a chain reckoned the same in every frame from the pair put to the last wave (records of the real game: the
     // first wave Timing::checkFrames after the landing, each wave its frames from its first frame marked 1, the last to
-    // the frame marked 8 - the last busy one -, the next pair in the hands Timing::nextFrames after that): the other seat
-    // shown in its chain to the frame after the last busy one, the own seat's next pair in the hands nextFrames after it.
+    // the frame marked 8 - the last busy one -, the next pair moved from the frame Timing::nextFrames after that on, in the
+    // hands a frame before): the other seat shown in its chain to the last busy frame, the own seat's next pair in its frame.
     {
         const std::array<Pair, 3> none{}, pairs{Pair{Cell(1), Cell(2)}, Pair{Cell(3), Cell(3)}, Pair{Cell(4), Cell(4)}};
         const std::array<int, 2> notice{0, 0};
@@ -1597,20 +1609,19 @@ int main(int argc, char** argv) {
                 s.seat[1] = seatOf(1, uint32_t(tick), 5, false, none);
                 PrimarySeat14& his = *s.seat[0];
                 his.field = hands ? before : GameField{};
+                if (hands) comeDown(his);
                 his.pose.phase = tick < wave ? 0 : tick == wave || tick == wave + first ? 1 : 2, his.pose.fieldActive = !hands;
                 his.counted = true, his.pieces = hands ? 6 : tick <= wave ? 8 : tick <= wave + first ? 4 : 0, his.chainGarbage = hands ? 0 : 10;
                 const bool ok = seen.observe(s, me, notice, o);
                 if (hands) continue;
                 const Player& q = o.player[0];
-                // (the own seat: in the last frames of the chain the floor of a field busy with a chain may hold the pair
-                //  later - never sooner)
-                const int64_t hand = tick + q.wait - 1, due = last + timing.nextFrames;
-                const bool right = me == 1 ? ok && q.phase == Phase::Land && tick + q.wait == last + 1
-                                           : ok && q.phase == Phase::Next && (tick < last - 30 ? hand == due : hand >= due);
+                const int64_t moved = tick + q.wait, due = last + timing.nextFrames;
+                const bool right = me == 1 ? ok && q.phase == Phase::Land && tick + q.wait == last
+                                           : ok && q.phase == Phase::Next && moved == due && o.busyChain[0] && tick + o.busyLeft[0] == last;
                 if (!right) wrong = " (frame " + std::to_string(tick) + ", phase " + std::to_string(int(q.phase)) + ", wait " + std::to_string(q.wait) + ")";
             }
-            const std::string what = me == 1 ? "the other seat's chain: shown running to the frame after its last busy one in every frame" + wrong
-                                             : "the own seat's chain: its next pair reckoned in the hands nextFrames after the last busy frame in every frame" + wrong;
+            const std::string what = me == 1 ? "the other seat's chain: shown running to its last busy frame in every frame" + wrong
+                                             : "the own seat's chain: its next pair reckoned nextFrames after the last busy frame in every frame" + wrong;
             check(wrong.empty(), what.c_str());
         }
     }
@@ -1656,6 +1667,8 @@ int main(int argc, char** argv) {
             //  last busy frame `last` - the frame of the engine's check that finds nothing)
             const int64_t wave = 100 + (timing.landFrames - 1) + timing.checkFrames, last = wave + frames;
             const int64_t network = shape ? wave + timing.quickConfirm : wave + timing.floatingBase + timing.floatingPerRow * (fall - 1);
+            // (seen by the other seat, and by the seat whose chain it is)
+            for (int me : {1, 0})
             for (int net = 1; net >= 0; --net) {
                 const int64_t due = net ? network : last;
                 PrimaryObserver14 seen(Rules{}, timing);
@@ -1669,6 +1682,7 @@ int main(int argc, char** argv) {
                     s.seat[1] = seatOf(1, uint32_t(tick), 5, false, none);
                     PrimarySeat14& his = *s.seat[0];
                     his.field = hands ? before : end;
+                    if (hands) comeDown(his);
                     his.pose.phase = !running ? 0 : tick < wave ? 0 : tick == wave ? 1 : 2, his.pose.fieldActive = running;
                     his.counted = true, his.pieces = hands ? pieces(before) : tick <= wave ? pieces(before) + 2 : pieces(end);
                     his.chainGarbage = running ? 10 : 0;
@@ -1676,12 +1690,12 @@ int main(int argc, char** argv) {
                     //  the game has it sure)
                     PrimarySeat14& mine = *s.seat[1];
                     mine.trayKnown = true, mine.trayPending = hands || tick > due ? 0 : 10, mine.trayConfirmed = tick > due ? 10 : 0;
-                    if (!seen.observe(s, 1, std::array<int, 2>{0, 0}, o)) wrong = " (not observed in the frame " + std::to_string(tick) + ")";
+                    if (!seen.observe(s, me, std::array<int, 2>{0, 0}, o)) wrong = " (not observed in the frame " + std::to_string(tick) + ")";
                     if (hands || tick > due || !wrong.empty()) continue;
                     const int64_t sure = sureAt(o, 1, tick);
-                    if (sure != std::max(due, tick)) wrong = " (frame " + std::to_string(tick) + ": sure in " + std::to_string(sure) + ", not " + std::to_string(due) + ")";
+                    if (sure != std::max(due, tick + 1)) wrong = " (frame " + std::to_string(tick) + ": sure in " + std::to_string(sure) + ", not " + std::to_string(due) + ")";
                 }
-                const std::string what = std::string("the other seat's chain ") + (shape ? "whose last wave has nothing above what it erases" : "that ends with a piece of the 14th row over an empty 13th") +
+                const std::string what = std::string(me ? "the other seat's chain " : "the own seat's chain ") + (shape ? "whose last wave has nothing above what it erases" : "that ends with a piece of the 14th row over an empty 13th") +
                                          (net ? ", over a network: its garbage sure as the game has it" : ", against the game's own player: its garbage sure at its end") + wrong;
                 check(wrong.empty(), what.c_str());
             }
@@ -1741,7 +1755,7 @@ int main(int argc, char** argv) {
                 s.seat[1] = seatOf(1, uint32_t(tick), 5, false, none);
                 PrimarySeat14& his = *s.seat[0];
                 his.field = hands ? before : end;
-                if (hands) his.pose.x = 0, his.pose.y = 12, his.pose.upper = false, his.pose.dir = acrossShape ? RIGHT : UP;
+                if (hands) his.pose.x = 0, his.pose.y = 12, his.pose.upper = false, his.pose.dir = acrossShape ? RIGHT : UP, comeDown(his);
                 const bool begins = tick == wave || tick == second || ((shape == 2 || shape == 3) && tick == second + 3);
                 his.pose.phase = hands || tick < wave ? 0 : begins ? 1 : 2, his.pose.fieldActive = !hands;
                 his.chainGarbage = hands ? 0 : 10;
@@ -1752,9 +1766,10 @@ int main(int argc, char** argv) {
                 if (!seen.observe(s, 1, std::array<int, 2>{0, 0}, o)) wrong = " (not observed in the frame " + std::to_string(tick) + ")";
                 if (hands || tick < from || !wrong.empty()) continue;
                 const Player& q = o.player[0];
-                if (q.phase != Phase::Land || q.chain.chains != int(frames.size()) || q.wait != last + 1 - tick)
-                    wrong = " (frame " + std::to_string(tick) + ": " + std::to_string(q.chain.chains) + " waves, over in " + std::to_string(q.wait) +
-                            " frames, not " + std::to_string(last + 1 - tick) + ")";
+                // (in the last busy frame: over, told as a frame left and one overdue)
+                if (q.phase != Phase::Land || q.chain.chains != int(frames.size()) || q.wait - o.overdue[0] != last - tick || q.wait < 1)
+                    wrong = " (frame " + std::to_string(tick) + ": " + std::to_string(q.chain.chains) + " waves, over in " + std::to_string(q.wait - o.overdue[0]) +
+                            " frames, not " + std::to_string(last - tick) + ")";
             }
             const std::string what = std::string("the other seat's chain, of the pair ") +
                                      (shape == 0 ? "last read across two columns: one wave, not the two of the first placement that ends so"
@@ -1803,7 +1818,7 @@ int main(int argc, char** argv) {
                     s.seat[1] = seatOf(1, uint32_t(tick), 5, false, none);
                     PrimarySeat14& his = *s.seat[0];
                     his.field = hands ? before : end;
-                    if (hands) his.pose.x = 0, his.pose.y = 12, his.pose.upper = false, his.pose.dir = UP;
+                    if (hands) his.pose.x = 0, his.pose.y = 12, his.pose.upper = false, his.pose.dir = UP, comeDown(his);
                     his.pose.phase = !running || tick < wave ? 0 : tick == wave ? 1 : 2, his.pose.fieldActive = running;
                     his.counted = true, his.pieces = hands ? 4 : tick <= wave ? 6 : 2, his.chainGarbage = running ? 10 : 0;
                     his.trayKnown = true, his.trayConfirmed = owed && tick < wave + timing.attackOffset ? 3 : 0;
@@ -1866,7 +1881,7 @@ int main(int argc, char** argv) {
                 s.seat[1] = seatOf(1, uint32_t(tick), 5, false, none);
                 PrimarySeat14& his = *s.seat[0];
                 his.field = hands ? before : mid; // (the board has the end of the chain from the frame the pair is put)
-                if (hands) his.pose.x = 0, his.pose.y = 12, his.pose.upper = false, his.pose.dir = UP;
+                if (hands) his.pose.x = 0, his.pose.y = 12, his.pose.upper = false, his.pose.dir = UP, comeDown(his);
                 his.pose.phase = !running || tick < first ? 0 : tick == first || tick == second ? 1 : 2, his.pose.fieldActive = running;
                 his.counted = true, his.pieces = hands ? 6 : tick <= first ? 8 : tick <= second ? 4 : 0, his.chainGarbage = running ? 5 : 0;
                 his.trayKnown = true, his.trayConfirmed = tick < second + timing.attackOffset ? 3 : 0;
@@ -1924,6 +1939,7 @@ int main(int argc, char** argv) {
             const int64_t first = put + land, two = second(put);
             seat.field = hands ? before : mid;
             if (hands) seat.pose.x = 0, seat.pose.y = 12, seat.pose.upper = false, seat.pose.dir = UP;
+            if (tick == put) comeDown(seat);
             seat.pose.phase = !running || tick < first ? 0 : tick == first || tick == two ? 1 : 2, seat.pose.fieldActive = running;
             seat.counted = true, seat.pieces = hands ? 6 : tick <= first ? 8 : tick <= two ? 4 : 0, seat.chainGarbage = running ? 5 : 0;
             seat.score = PrimaryScore14{tick < first ? 0u : tick < two ? 40u : 360u, tick < first ? 0u : tick < two ? 40u : 10u,
@@ -1956,7 +1972,7 @@ int main(int argc, char** argv) {
                 if (tick <= his0 || tick >= rise || !wrong.empty()) continue;
                 const Incoming& in = o.player[1].incoming;
                 int64_t told = -1;
-                for (int k = 0; k < in.flyCount; ++k) told = std::max<int64_t>(told, in.fly[size_t(k)].at - o.frame + tick);
+                for (int k = 0; k < in.flyCount; ++k) told = std::max<int64_t>(told, in.fly[size_t(k)].at - o.frame + tick + 1);
                 if (told != lands) wrong = " (frame " + std::to_string(tick) + ": told to land in " + std::to_string(told) + ", not " + std::to_string(lands) + ")";
             }
             const std::string what = std::string("both seats in a chain, the own garbage going into the other seat's preview before its last wave") +
@@ -1994,7 +2010,7 @@ int main(int argc, char** argv) {
                 s.seat[1] = seatOf(1, uint32_t(tick), 5, false, none);
                 PrimarySeat14& his = *s.seat[0];
                 his.field = hands ? before : end;
-                if (hands) his.pose.x = 0, his.pose.y = 12, his.pose.upper = false, his.pose.dir = UP;
+                if (hands) his.pose.x = 0, his.pose.y = 12, his.pose.upper = false, his.pose.dir = UP, comeDown(his);
                 his.pose.phase = !running || tick < wave ? 0 : tick == wave ? 1 : 2, his.pose.fieldActive = running;
                 his.chainGarbage = running ? 10 : 0;
                 PrimarySeat14& mine = *s.seat[1];
@@ -2012,7 +2028,7 @@ int main(int argc, char** argv) {
     }
     // A chain the model does not play (a board it does not end in), of the own seat: its next pair reckoned in the hands
     // no sooner than the quickest wave after the field last began to clear - the last wave of a chain may be one (records
-    // of the real game: 55 frames, 184 of 818 last waves) - and Timing::nextFrames after it.
+    // of the real game: 55 frames, 184 of 818 last waves) - and moved Timing::nextFrames after it.
     {
         const std::array<Pair, 3> none{}, pairs{Pair{Cell(1), Cell(2)}, Pair{Cell(3), Cell(3)}, Pair{Cell(4), Cell(4)}};
         const std::array<int, 2> notice{0, 0};
@@ -2036,7 +2052,7 @@ int main(int argc, char** argv) {
         }
         const std::string what = "the own seat's chain the model does not play: its next pair no sooner than the quickest wave and nextFrames (wait " +
                                  std::to_string(o.player[0].wait) + ")";
-        check(ok && o.player[0].phase == Phase::Next && cleared + o.player[0].wait - 1 == cleared + timing.waveQuick + timing.nextFrames, what.c_str());
+        check(ok && o.player[0].phase == Phase::Next && o.player[0].wait == timing.waveQuick + timing.nextFrames, what.c_str());
     }
     // The frame counts the AI reckons with on the real game with the cancels (what is left of the other model's rules):
     // a round played with them is the one the AI plays when shown the round itself.
@@ -2148,10 +2164,10 @@ int main(int argc, char** argv) {
             s.seat[0] = seatOf(0, 301, 6, false, pairs), s.seat[1] = seatOf(1, 301, 5, true, pairs);
             s.seat[0]->field = after;
             ok = seen.observe(s, 1, notice, o) && ok;
-            // (records of the real game: the field busy split + 14 frames after the pair left the hands, the frame marked 8 two
-            //  frames later, the engine's check that finds nothing a frame after that - Phase::Land ends with that check)
+            // (records of the real game: the field busy split + 14 frames after the pair left the hands, the frame marked 8 -
+            //  that of the check that finds nothing, with which Phase::Land ends - two frames later)
             right = right && ok && o.player[0].phase == Phase::Land &&
-                    o.player[0].wait == timing.split[fall] + timing.splitLandFrames + timing.checkFrames + 1;
+                    o.player[0].wait == timing.split[fall] + timing.splitLandFrames + timing.checkFrames;
         }
         check(right, "a pair whose piece falls apart: its next pair is reckoned to come without the frames of that fall");
     }
@@ -2185,7 +2201,7 @@ int main(int argc, char** argv) {
             s.seat[0]->field = core.field;
             ok = seen.observe(s, 1, notice, o) && ok;
             right = right && ok && chain.chains == 1 && o.player[0].phase == Phase::Land && o.player[0].chain.chains == 1 &&
-                    o.player[0].wait == timing.split[fall] + timing.splitLandFrames + 1 + timing.checkFrames + chain.frames;
+                    o.player[0].wait == timing.split[fall] + timing.splitLandFrames + timing.checkFrames + chain.frames;
         }
         check(right, "a pair whose piece falls apart and fires a chain: its first wave is reckoned to begin without the frames of that fall");
     }
@@ -2356,10 +2372,10 @@ int main(int argc, char** argv) {
         check(ok && !o.player[0].scoring.allClear && o.player[1].incoming.total() == 30, "the mark gone as a pair is put: the bonus is taken, its garbage waits above the other seat");
         primaryListedPairs14 = true;
         listed = true, ok = feed(false);
-        check(ok && o.tsumo.count() >= 3 + 3 + int(LISTED14) && o.tsumo.known(6) && o.tsumo.pair(6).axis == Cell(2) && o.tsumo.pair(7).axis == Cell(3) && o.tsumo.pair(13).child == Cell(3),
+        check(ok && o.tsumo.count() == 3 + 3 + int(LISTED_SHOWN14) && o.tsumo.known(6) && o.tsumo.pair(6).axis == Cell(2) && o.tsumo.pair(7).axis == Cell(3) && o.tsumo.pair(13).child == Cell(3),
               "the pairs beyond the window: read, the AI is shown them after the window's three");
         listed = false, ok = feed(false);
-        check(ok && o.tsumo.count() >= 3 + 3 + int(LISTED14) && o.tsumo.pair(13).child == Cell(3), "the pairs beyond the window not read for a while: those read before are still shown");
+        check(ok && o.tsumo.count() == 3 + 3 + int(LISTED_SHOWN14) && o.tsumo.pair(13).child == Cell(3), "the pairs beyond the window not read for a while: those read before are still shown");
         primaryListedPairs14 = false, ok = feed(false);
         check(ok && o.tsumo.known(6) && !o.tsumo.known(7) && !o.tsumo.known(13), "the reading of the pairs beyond the window switched off: those only it had shown are forgotten");
     }
@@ -2533,7 +2549,7 @@ int main(int argc, char** argv) {
             const int64_t miss = std::llabs(int64_t(tick - 1) + o.player[size_t(falls)].wait - comes);
             off += miss, offMost = std::max(offMost, miss);
             good = good && o.player[size_t(falls)].phase == Phase::Next && o.player[size_t(falls)].wait == left &&
-                   (falls != me || o.busyLeft[size_t(me)] == left - timing.nextFrames);
+                   (falls != me || (o.busyLeft[size_t(me)] == left && !o.busyChain[size_t(me)])); // (busy to that pair: nothing more falls before it)
         }
         ok = feed(false, false, 0, amount, 0) && ok;
         std::cout << "garbage " << amount << " falling on seat " << falls << ": " << fall << " frames, the next pair's frame off by "
@@ -2699,9 +2715,9 @@ int main(int argc, char** argv) {
     {
         // The other seat's chain the model does not play: over no sooner than a wave after the field began to clear - the
         // quickest, as the last wave of a chain may be (records of the real game: Timing::waveQuick from its first frame
-        // marked 1 to the frame marked 8; the chain over in the frame after that).
+        // marked 1 to the frame marked 8, in which the chain is over).
         const Timing timing = primaryTiming14(true);
-        const int wave = timing.waveQuick + 1;
+        const int wave = timing.waveQuick;
         PrimaryObserver14 seen(Rules{}, timing);
         ai::Observation o;
         const std::array<Pair, 3> pairs{{{Cell(1), Cell(2)}, {Cell(3), Cell(4)}, {Cell(2), Cell(3)}}};
@@ -2795,6 +2811,7 @@ int main(int argc, char** argv) {
         ok = feed(3, 5, DOWN);
         check(ok && !q.pair.grounded && q.pair.groundFrames == 0 && !q.pair.owned, "... in the air: not lying");
     }
+    check(testPairsBeyond(), "the pairs the AI reckons on beyond the one to come: not in the frames the round has them in");
     std::printf("memory first, the player: %d checks, %d failures\n", checks, failed);
     return failed ? 1 : 0;
 }

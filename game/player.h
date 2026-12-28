@@ -166,10 +166,10 @@ inline PlayerEvents advancePlayer(Player& p, Incoming& opponent, uint8_t buttons
     ++p.moves;
     p.chain = {};
     p.placed = place(p.field, p.pair.placement(), p.colors);
-    const int split = timing.splitTime(p.placed.split);
     // The landing animation has run since the pair came to rest (Timing::lockWait): a pair that lay
     // on the ground before it locked has less of it left. Phase::Land ends checkFrames after the landing.
     const int rested = restedFrames(p.pair, timing);
+    const int split = timing.splitPhase(p.placed.split, rested);
     p.phase = split ? Phase::Split : Phase::Land;
     p.wait = split ? split : timing.landAfterLock(rested) + timing.checkFrames;
     return e;

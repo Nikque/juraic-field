@@ -28,11 +28,11 @@ public:
         const bool samePose=sameHeight && derived.x==seen.x && derived.dir==seen.dir;
         derived.x=seen.x;derived.y=seen.y;derived.upper=seen.upper;derived.dir=seen.dir;
         // (a pair off to the side or turned otherwise at the same height - a button a frame late - keeps the clocks of its fall)
-        if(samePair && !samePose){++repaired;if(!sameHeight){derived.gain=0;derived.groundFrames=0;}}
+        if(samePair && !samePose){++repaired;if(!sameHeight){derived.gain=0;derived.groundFrames=0;derived.unrested=0;}}
         if(mine.phase==juraic::Phase::Control && (!samePair || !samePose)){
             const juraic::detail::Cells cells(mine.field);
             const bool grounded=!derived.upper && !cells.canStepDown(derived);
-            if(!grounded || !derived.grounded)derived.groundFrames=0;
+            if(!grounded || !derived.grounded)derived.groundFrames=0,derived.unrested=0;
             derived.grounded=grounded;
         }
         mine.pair=derived;mine.buttons=plannedPrevious;

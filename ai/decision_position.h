@@ -97,14 +97,14 @@ bool readList(std::istream& in, std::vector<T>& list, uint32_t maximum) {
 template<class O, class IO>
 bool observationValues(O& o, IO io) {
     return io(o.rules, o.timing, o.players, o.me, o.frame, o.state, o.player, o.ownTsumo,
-              o.busyLeft, o.busyChain, o.fastestRead, o.fastestReadStates, o.ownWayTarget,
+              o.busyLeft, o.busyChain, o.overdue, o.ledgers, o.fastestRead, o.fastestReadStates, o.ownWayTarget,
               o.ownWayCheck, o.ownWayLock, o.ownWaySoft, o.ownAir, o.ownAirPair, o.ownAirSeat);
 }
 
 inline constexpr uint32_t maxPairs = 1u << 20;
 inline constexpr uint32_t maxWidths = 1024;
 inline constexpr std::array<uint32_t, 14> signature{
-    0x4A445031u, sizeof(Rules), sizeof(Timing), sizeof(Player), sizeof(FieldBits), sizeof(PairControl),
+    0x4A445034u, sizeof(Rules), sizeof(Timing), sizeof(Player), sizeof(FieldBits), sizeof(PairControl),
     sizeof(Pair), sizeof(Rng), sizeof(unsigned), sizeof(Context), sizeof(Input), sizeof(Carry),
     sizeof(side_response::Ready), sizeof(HeldRival)
 };

@@ -229,8 +229,29 @@ static void testRouteTablesByDefault() {
     std::filesystem::remove(file);
 }
 
+// A match is left (Versus::leave): the seat of Lv50 is let go of, with the memory it thinks in; another AI stays.
+static void testLeaveLetsLv50Go() {
+    struct Seat final : juraic::ai::Agent {
+        bool& gone;
+        explicit Seat(bool& g) : gone(g) {}
+        ~Seat() override { gone = true; }
+        void startRound(int, uint64_t) override {}
+        uint8_t frame(const juraic::ai::Observation&) override { return 0; }
+    };
+    bool gone[2]{};
+    Versus v;
+    for (int i = 0; i < 2; ++i) v.agent[i] = std::make_unique<Seat>(gone[i]);
+    v.chance[1] = std::make_shared<lv50::Chance>(); // (as Versus::seatLv50 leaves it)
+    v.leave();
+    check(gone[1] && !v.agent[1] && !v.chance[1], "Lv50 is kept after the match was left");
+    check(!gone[0] && v.agent[0], "another AI was let go of");
+    v.leave(); // (called for every frame of the other screens)
+    check(!gone[0], "another AI was let go of");
+}
+
 int main() {
     try {
+        testLeaveLetsLv50Go();
         testRouteTablesByDefault();
         testSeatBudget();
         testSeatPokeNet();

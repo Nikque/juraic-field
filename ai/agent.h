@@ -331,10 +331,12 @@ public:
         if (p.phase == Phase::Next && !p.field.dead()) {
             // (a pair whose colours are not known - not read on the screen of another program - is chosen once they are)
             // (the own field busy only with what falls on it - garbage, the pair put landing: Observation::busyLeft without
-            //  busyChain -: begun as when its pair is nextFrames + 1 frames away, however many it still is)
+            //  busyChain -: begun as when its pair is nextFrames frames away, however many it still is)
             const bool falling = o.busyLeft[o.me] > 0 && !o.busyChain[o.me];
-            const int away = falling ? std::min(p.wait, o.timing.nextFrames + 1) : p.wait;
-            if (!thought && (p.wait == 1 || away <= ahead) && o.mine().known(p.nextPair)) {
+            const int away = falling ? std::min(p.wait, o.timing.nextFrames) : p.wait;
+            // (garbage sure above the own field as its chain ends: not on the field it falls on, but as it begins to fall)
+            const bool falls = o.busyChain[o.me] && p.incoming.confirmed > 0;
+            if (!thought && (p.wait == 1 || (away <= ahead && !falls)) && o.mine().known(p.nextPair)) {
                 think(o);
             } else if (thought && !asked && o.mine().count() > shownAtThink) {
                 // The screen shows a pair the choice did not know. The second choice is made with what
@@ -630,7 +632,7 @@ private:
         before.ownAirPair = q.pair;
         before.ownAirSeat = before.me;
         q.phase = Phase::Next, q.wait = 1, --q.nextPair;
-        before.busyLeft[before.me] = 0;
+        before.busyLeft[before.me] = before.overdue[before.me] = 0;
         return before;
     }
     // The placements choose() is offered.
@@ -676,9 +678,9 @@ private:
         if (!(fastestWays || o.ownAir) || !air || air->locked || target < 0 || step >= path.frames()) return;
         const PairControl& pair = *air;
         const std::vector<uint8_t> rest(path.buttons.begin() + step, path.buttons.end());
-        const int end = FastestSearch::ends(p.field, pair, rest, o.timing, o.rules.speedPercent);
+        const int end = FastestSearch::over(p.field, pair, rest, o.timing, o.rules.speedPercent);
         if (end <= 0) return;
-        // (the buttons lock the pair with the last of them: ends() gives 0 otherwise)
+        // (the buttons lock the pair with the last of them: over() gives 0 otherwise)
         PairControl q = pair;
         int soft = 0;
         for (const uint8_t b : rest) soft += stepPair(q, p.field, b, o.timing, o.rules.speedPercent).dropBonus;

@@ -10,7 +10,7 @@
 //
 // The frames of one move (Round::frame of the step in which it happens):
 //   S   the pair appears (it can be moved in this frame)
-//   L   the pair locks. Fastest input: S + placeFrames - (landFrames + checkFrames + nextFrames)
+//   L   the pair locks. Fastest input: S + Timing::spawnToLock
 //   W1  L + Timing::lockToCheck: the first wave, or nothing clears
 //   Wk+1 = Wk + waveFrames(longest falls of wave k)
 //   D   the frame in which nothing clears any more (W1 without a chain): the
@@ -95,7 +95,7 @@ inline SpawnInput tallSpawnInput(const GameField& field, Placement target, const
     // (a table of these ways, when one is loaded for this clock and speed: ai/route_table.h)
     if (const route::Table* table = route::tableFor(route::Kind::Straight, timing, speed)) {
         route::Value v;
-        const bool held = table->find(field, placementId(target), v);
+        const bool held = table->find(field, placementId(target), v) && route::takenStraight(v, timing);
         route::counted(held);
         if (held) {
             if (!route::checking()) return {v.a, v.b, v.c};
@@ -188,8 +188,8 @@ private:
 
 // The way over soonest to `target` that a search finds (InputPlanner::planSure with fastest: FastestSearch, within
 // FASTEST_READ_STATES states, and no more than `states` - the seat's own search within a frame - when that is above 0):
-// the frames from `from` to the end of its landing as FastestSearch counts it (end; 0: none found sooner than the straight
-// way, or no way), to its lock (lock), and its points of the down key (soft).
+// the frames from `from` to the end of its landing as the game plays it (end, FastestSearch::over; 0: none found sooner than
+// the straight way, or no way), to its lock (lock), and its points of the down key (soft).
 constexpr int FASTEST_READ_STATES = 4000;
 static_assert(FASTEST_READ_STATES == route::FASTEST_LIMIT);
 // What fastestEnd searches for, with no cache and no table (and the tables are made with).
@@ -204,7 +204,7 @@ inline FastestWay searchFastestEnd(const GameField& field, const PairControl& fr
     static thread_local std::vector<uint8_t> buttons;
     int soft = 0, found = 0;
     if (search.findSooner(field, from, target, timing, speed, now, buttons, soft, found))
-        return {found, int(buttons.size()), soft};
+        return {FastestSearch::over(field, from, buttons, timing, speed), int(buttons.size()), soft};
     return {};
 }
 
@@ -225,7 +225,10 @@ inline FastestWay fastestEnd(const GameField& field, const PairControl& from, in
     if (limit == route::FASTEST_LIMIT)
         if (const route::Table* table = route::tableFor(route::Kind::Fastest, timing, speed); table && from == spawnPair(timing)) {
             route::Value v;
-            const bool held = table->find(field, placementId(target), v);
+            // (a way whose pair lay so long that the game may wait for less after its lock than the table counts is searched:
+            //  the tables have none)
+            const int least = FastestSearch::leastWait(timing);
+            const bool held = table->find(field, placementId(target), v) && (!v.a || v.a - v.b > least || timing.lockWait == least);
             route::counted(held);
             if (held) {
                 if (!route::checking()) return {v.a, v.b, v.c};
@@ -262,7 +265,7 @@ inline FastestWay fastestBound(const GameField& field, const PairControl& from, 
 #endif
         static thread_local FastestSearch search;
         int lock = 0;
-        const int end = search.estimate(field, from, target, timing, speed, &lock);
+        const int end = search.estimate(field, from, target, timing, speed, &lock, true);
         return {end, lock, 0};
     });
 }
@@ -391,6 +394,7 @@ struct Duel {
     uint8_t fastestSeat[2] = {0, 0};
     int firstMoves[2] = {0, 0}; // Player::moves when the Duel was made: the pair it locks next is the next one
     int fastestStates[2] = {0, 0}; // Observation::fastestReadStates
+    int overdue[2] = {0, 0}; // Observation::overdue: the check the seat's landing or chain ends with was due so many frames before the frame it is made in (0 once it is over)
     struct InHand {
         bool known = false;
         PairControl pair;
@@ -434,12 +438,14 @@ struct Duel {
             p.nextPair = s.nextPair;
             p.moves = s.moves;
             p.chain = s.chain;
+            landLate(p.incoming);
             // A phase with `wait` frames left ends in the step of frame + wait - 1.
             const int64_t end = frame + s.wait - 1;
             switch (s.phase) {
             case Phase::Next:
                 // (Observation::busyLeft: the seat's landing or chain ends first, as after a pair put)
-                if (o.busyLeft[i] > 0) p.phase = DuelPhase::Check, p.at = frame + o.busyLeft[i] - 1, p.chain.chains = o.busyChain[i] ? 1 : 0;
+                // (... busy to its pair: garbage falling, after which nothing is looked for and nothing more falls)
+                if (o.busyLeft[i] > 0 && o.busyLeft[i] < s.wait) p.phase = DuelPhase::Check, p.at = frame + o.busyLeft[i] - 1, p.chain.chains = o.busyChain[i] ? 1 : 0;
                 else p.phase = DuelPhase::Spawn, p.at = end;
                 break;
             case Phase::Control: p.phase = DuelPhase::Control; break;
@@ -449,17 +455,118 @@ struct Duel {
             case Phase::Land:
             case Phase::Wave: p.phase = DuelPhase::Check, p.at = end; break;
             case Phase::Decide: p.phase = DuelPhase::Settle, p.at = frame; break; // (not seen between frames of a Round)
-            case Phase::Garbage: p.phase = DuelPhase::Spawn, p.at = end + timing->nextFrames; break;
+            case Phase::Garbage: p.phase = DuelPhase::Spawn, p.at = std::max(frame, end - o.overdue[i] + timing->nextFrames); break;
             case Phase::Dead: p.phase = DuelPhase::Dead; break;
             }
+            if (p.phase == DuelPhase::Check) overdue[i] = o.overdue[i];
+        }
+        if (o.ledgers.on) takeLedgers(o);
+    }
+
+private:
+    // Observation::ledgers: the chains that run and the previews as a Round has them, played on to the first frame (no pair
+    // appears before it).
+    void takeLedgers(const Observation& o) {
+        const int64_t first = frame;
+        for (int i = 0; i < 2; ++i) // (a seat shown with a pair in its hands, its chain over: the frames the buttons take)
+            if (o.ledgers.run[i].on && (player[i].phase == DuelPhase::Control || player[i].phase == DuelPhase::Dead)) return;
+        frame = std::min(first, o.ledgers.frame);
+        for (int i = 0; i < 2; ++i) {
+            DuelPlayer& p = player[i];
+            const Observation::ChainRun& run = o.ledgers.run[i];
+            if (run.on) {
+                p.phase = DuelPhase::Check, p.at = run.check, overdue[i] = 0;
+                p.field = run.field, p.chain = run.chain, p.scoring.pool = run.pool, p.scoring.allClear = false;
+            }
+            if (p.phase == DuelPhase::Check) {
+                const int64_t due = p.at - overdue[i];
+                p.at = std::max(due, frame), overdue[i] = int(p.at - due);
+            }
+            p.incoming = o.ledgers.incoming[i];
+            landLate(p.incoming);
+        }
+        while (frame < first && state == RoundState::Playing) {
+            for (DuelPlayer& p : player)
+                if (p.phase == DuelPhase::Spawn && p.at < first) p.at = first;
+            run(frame + 1);
+        }
+    }
+    // Shown on its way still, an attack due to land before the first frame played lands in that frame; a confirmation due
+    // before it is made. (Neither is left in a Round.)
+    void landLate(Incoming& in) const {
+        for (int k = 0; k < in.flyCount; ++k)
+            if (in.fly[size_t(k)].at < frame) in.fly[size_t(k)].at = int32_t(frame);
+        ledgerLand(in, frame - 1);
+    }
+    // The check of player i in the frame `at`: the next wave, or the end of the chain and the seat settled in that frame.
+    void check(int i, int64_t at) {
+        DuelPlayer& p = player[i];
+        WaveReport w;
+        Incoming& opponent = player[1 - i].incoming;
+        if (waveAt(p, opponent, *rules, *timing, at, p.chain, w)) {
+            if (auto* fire = exchangeTrace ? exchangeTrace->get(i, p.moves) : nullptr) {
+                if (fire->ignition < 0) fire->ignition = at;
+                fire->waves = p.chain.chains;
+                fire->points += w.points;
+                fire->sent += w.sent;
+            }
+            p.at = at + w.frames(*timing);
+        } else {
+            chainEnd(p, opponent, p.chain, true, timing, at);
+            const int64_t confirm = p.chain.confirmAt >= 0 ? p.chain.confirmAt : opponent.confirmAt >= 0 ? opponent.confirmAt : at;
+            const bool ledger = timing->floatingConfirm || timing->earlyConfirm || timing->confirmAfterLanding;
+            p.confirmFrame = ledger && p.chain.chains ? confirm : -1;
+            if (exchangeTrace && p.chain.chains) {
+                if (auto* fire = exchangeTrace->get(i, p.moves)) fire->confirmed = confirmedFrom(p.incoming, opponent, *timing, confirm);
+            }
+            p.phase = DuelPhase::Settle;
+        }
+    }
+    // The garbage sure above player i by the end of the frame `at` of its check falls, and its next pair is on its way.
+    void settle(int i, int64_t at) {
+        DuelPlayer& p = player[i];
+        int heights[W], placed[W];
+        p.field.heights(heights);
+        auto& order = nextGarbageOrder[size_t(i)];
+        if (fullGarbageOrder && p.incoming.confirmed > 0 && rules->maxGarbagePerDrop > 0) {
+            // A paired counterfactual uses the same permutation at each
+            // drop number even when its offsets change the remainder.
+            std::array<uint8_t, W> columns{0, 1, 2, 3, 4, 5};
+            garbageRng[i].partialShuffle(columns.data(), columns.size(), columns.size() - 1);
+            Rng unused = garbageRng[i];
+            p.dropped = dropGarbage(p.field, p.incoming, *rules, unused, placed, order ? &*order : &columns);
+        } else {
+            p.dropped = dropGarbage(p.field, p.incoming, *rules, garbageRng[i], placed, order ? &*order : nullptr);
+        }
+        if (p.dropped > 0) {
+            order.reset();
+            if (firstDrops && !(*firstDrops)[i].amount) (*firstDrops)[i] = {at, p.dropped, p.field};
+        }
+        p.fallen += p.dropped;
+        p.settleFrame = at;
+        p.phase = DuelPhase::Spawn;
+        p.at = at + (p.dropped ? timing->garbageFrames(heights, placed, p.dropped) : 0) + timing->nextFrames;
+    }
+    // The checks that were due before the frame played next (Observation::overdue): made before anything that frame does,
+    // so that what is confirmed in it does not fall after them, and counted from the frames they were due in.
+    void checkOverdue() {
+        for (int i = 0; i < 2; ++i)
+            if (overdue[i] && player[i].phase == DuelPhase::Check) check(i, frame - overdue[i]);
+        ledgerLand(player[0].incoming, frame - 1);
+        ledgerLand(player[1].incoming, frame - 1);
+        for (int i = 0; i < 2; ++i) {
+            if (overdue[i] && player[i].phase == DuelPhase::Settle) settle(i, frame - overdue[i]);
+            overdue[i] = 0;
         }
     }
 
+public:
     // Plays the frames before `until`, but stops after a frame in which a pair
     // appeared: returns the players (bit i) whose pair appeared in frame
     // `frame - 1` and who now need place(). Returns 0 when `until` is reached
     // or the round is over (see state).
     int run(int64_t until) {
+        if (overdue[0] | overdue[1]) checkOverdue();
         while (state == RoundState::Playing && frame < until) {
             int64_t next = until;
             for (const DuelPlayer& p : player)
@@ -497,26 +604,7 @@ struct Duel {
                         spawned |= 1 << i;
                     }
                 } else if (p.phase == DuelPhase::Check) {
-                    WaveReport w;
-                    Incoming& opponent = player[1 - i].incoming;
-                    if (waveAt(p, opponent, *rules, *timing, frame, p.chain, w)) {
-                        if (auto* fire = exchangeTrace ? exchangeTrace->get(i, p.moves) : nullptr) {
-                            if (fire->ignition < 0) fire->ignition = frame;
-                            fire->waves = p.chain.chains;
-                            fire->points += w.points;
-                            fire->sent += w.sent;
-                        }
-                        p.at = frame + w.frames(*timing);
-                    } else {
-                        chainEnd(p, opponent, p.chain, true, timing, frame);
-                        const int64_t confirm = p.chain.confirmAt >= 0 ? p.chain.confirmAt : opponent.confirmAt >= 0 ? opponent.confirmAt : frame;
-                        const bool ledger = timing->floatingConfirm || timing->earlyConfirm || timing->confirmAfterLanding;
-                        p.confirmFrame = ledger && p.chain.chains ? confirm : -1;
-                        if (exchangeTrace && p.chain.chains) {
-                            if (auto* fire = exchangeTrace->get(i, p.moves)) fire->confirmed = confirmedFrom(p.incoming, opponent, *timing, confirm);
-                        }
-                        p.phase = DuelPhase::Settle;
-                    }
+                    check(i, frame);
                 }
             }
             ledgerLand(player[0].incoming, frame);
@@ -527,29 +615,8 @@ struct Duel {
                 if (due[i] >= 0 && player[i].incoming.confirmAt != due[i] && attacker.confirmFrame == due[i]) attacker.confirmFrame = frame;
             }
             for (int i = 0; i < 2; ++i) {
-                DuelPlayer& p = player[i];
-                if (p.phase != DuelPhase::Settle || p.at != frame) continue;
-                int heights[W], placed[W];
-                p.field.heights(heights);
-                auto& order = nextGarbageOrder[size_t(i)];
-                if (fullGarbageOrder && p.incoming.confirmed > 0 && rules->maxGarbagePerDrop > 0) {
-                    // A paired counterfactual uses the same permutation at each
-                    // drop number even when its offsets change the remainder.
-                    std::array<uint8_t, W> columns{0, 1, 2, 3, 4, 5};
-                    garbageRng[i].partialShuffle(columns.data(), columns.size(), columns.size() - 1);
-                    Rng unused = garbageRng[i];
-                    p.dropped = dropGarbage(p.field, p.incoming, *rules, unused, placed, order ? &*order : &columns);
-                } else {
-                    p.dropped = dropGarbage(p.field, p.incoming, *rules, garbageRng[i], placed, order ? &*order : nullptr);
-                }
-                if (p.dropped > 0) {
-                    order.reset();
-                    if (firstDrops && !(*firstDrops)[i].amount) (*firstDrops)[i] = {frame, p.dropped, p.field};
-                }
-                p.fallen += p.dropped;
-                p.settleFrame = frame;
-                p.phase = DuelPhase::Spawn;
-                p.at = frame + (p.dropped ? timing->garbageFrames(heights, placed, p.dropped) : 0) + timing->nextFrames;
+                const DuelPlayer& p = player[i];
+                if (p.phase == DuelPhase::Settle && p.at == frame) settle(i, frame);
             }
             ++frame;
             const bool dead0 = player[0].phase == DuelPhase::Dead, dead1 = player[1].phase == DuelPhase::Dead;
@@ -596,6 +663,9 @@ struct Duel {
         //  fastestSeat.)
         int64_t soonest = -1, soonestLock = -1;
         int soonestSoft = -1;
+        // (the frames the pair has lain at that lock, as what is waited for after it tells them - Timing::landAfterLock -: a
+        //  piece left to fall begins to fall by them, Timing::splitPhase; FASTEST_BOUND: no later than that)
+        int soonestRest = 1;
         bool recorded = false;
         if (fastestSeat[i] || inHand[i].wayTarget >= 0) {
             const bool next = p.moves == firstMoves[i];
@@ -610,10 +680,16 @@ struct Duel {
                 } else if (seen && inHand[i].wayTarget == placementId(target) && inHand[i].wayCheck >= 0) {
                     soonest = inHand[i].wayCheck;
                     recorded = true;
-                    if (inHand[i].wayLock >= 0) soonestLock = inHand[i].wayLock, soonestSoft = inHand[i].waySoft;
+                    if (inHand[i].wayLock >= 0) {
+                        soonestLock = inHand[i].wayLock, soonestSoft = inHand[i].waySoft;
+                        soonestRest = timing->landFrames - int(soonest - soonestLock - timing->checkFrames);
+                    }
                 } else if (next && fastestSeat[i]) {
                     const FastestWay way = fastestEnd(p.field, from, at, target, *timing, rules->speedPercent, fastestStates[i]);
-                    if (way.end > 0) soonest = at + way.end - 1 + timing->checkFrames, soonestLock = at + way.lock - 1, soonestSoft = way.soft;
+                    if (way.end > 0) {
+                        soonest = at + way.end - 1 + timing->checkFrames, soonestLock = at + way.lock - 1, soonestSoft = way.soft;
+                        soonestRest = timing->landFrames - (way.end - way.lock);
+                    }
                 }
             }
         }
@@ -647,7 +723,7 @@ struct Duel {
         // (the soonest way. With a piece left to fall: from its lock, the fall and then the landing - game/player.h;
         //  FastestSearch counts the end of such a way as if nothing fell -, not counted without the lock. With its buttons
         //  known: their lock and their points. FASTEST_BOUND: the lock no later than the check.)
-        if (r.split) soonest = soonestLock >= 0 ? soonestLock + toCheck : -1;
+        if (r.split) soonest = soonestLock >= 0 ? soonestLock + timing->lockToCheck(r.split, r.lockY, soonestRest) : -1;
         if (soonest >= 0 && (recorded || soonest < check)) {
             check = soonest;
             if (soonestSoft >= 0) lockFrame = soonestLock, softDropRows = soonestSoft;

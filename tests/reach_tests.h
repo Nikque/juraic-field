@@ -572,8 +572,9 @@ static void testReachSameFieldFirst() {
 }
 
 // Params::reach for a seat that takes the ways over soonest (Builder::reachFirst, reachFirstFrames in ai/setup_speed.h):
-// the pair in hand counts the frames of its way over soonest, as the choice counts them (fastestEnd), and the straight
-// way's where there is none sooner; without them (not Ex, no cancel) Timing::straightFrames as before.
+// the pair in hand counts the frames of its way over soonest, as the choice counts them (fastestEnd), and of the straight
+// way as it is played where there is none sooner - more than Timing::straightFrames with a column in the way -; without
+// them (not Ex, no cancel) Timing::straightFrames as before.
 // Every column three high: column x of colour 2, the others garbage. The pair (2, 4) upright on column x fires.
 static void testReachFirstFastest() {
     Rules rules;
@@ -596,14 +597,40 @@ static void testReachFirstFastest() {
         const ai::FastestWay way = ai::fastestEnd(field, spawnPair(timing), 0, placement(id), timing, rules.speedPercent);
         return way.end > 0 ? way.end - 1 + timing.checkFrames + timing.nextFrames : 0;
     };
+    // From the pair to the next one in a round, the pair put by the way over soonest.
+    const auto played = [&](const GameField& field, int id) {
+        Round r;
+        r.start(rules, 1, 1);
+        PlayerEvents e[2];
+        uint8_t buttons[2]{};
+        while (r.player[0].wait > 1) r.step(buttons, e);
+        r.player[0].field = field;
+        const PairControl born = spawnPair(timing);
+        ai::InputPlanner planner;
+        ai::InputPath path;
+        check(planner.plan(field, born, placement(id), timing, rules.speedPercent, path), "reach first: the test: no way");
+        ai::FastestSearch search;
+        search.maxStates = ai::FASTEST_READ_STATES;
+        std::vector<uint8_t> sooner;
+        int soft = 0, end = 0;
+        if (search.findSooner(field, born, placement(id), timing, rules.speedPercent,
+                              ai::FastestSearch::ends(field, born, path.buttons, timing, rules.speedPercent), sooner, soft, end))
+            path.buttons = sooner;
+        for (int f = 0; f < 400; ++f) {
+            buttons[0] = f < path.frames() ? path.buttons[size_t(f)] : uint8_t(0);
+            r.step(buttons, e);
+            if (f && e[0].spawned) return f;
+        }
+        return -1;
+    };
     std::array<int, PLACEMENTS> frames;
     std::ostringstream saved;
     for (int x = 0; x < W; ++x) {
         const GameField field = level(x);
         ai::reachFirstFrames(field, pairs[0], timing, rules.speedPercent, 0, frames);
         const int straight = timing.straightFrames(x, 3, 0), fast = fastest(field, x);
-        check(frames[size_t(x)] == fast, "reach first: the frames of the way over soonest, as the choice counts them");
-        const int counted = fast > 0 ? std::min(straight, fast) : straight;
+        const int counted = frames[size_t(x)];
+        check(counted == (fast > 0 ? fast : straight), "reach first: the frames of the way over soonest, as the choice counts them");
         saved << ' ' << straight - counted;
         ai::Builder ex, plain;
         ex.reachFirst = frames.data();
@@ -631,7 +658,45 @@ static void testReachFirstFastest() {
     const int torn = frames[8];
     std::cout << "reach first: saved by the way over soonest, upright on columns 1 to 6:" << saved.str() << "; step " << step
               << ", torn " << torn << '\n';
-    check(step == 0 && torn == 0, "reach first: a step on the way and a torn pair go the straight way");
+    check(fastest(level(5, 3, 4), 5) == 0 && step == timing.straightFrames(5, 3, 0) && torn == timing.straightFrames(2, 3, 2),
+          "reach first: a step on the way and a torn pair go the straight way");
+    // Fields made at random, columns in the way: every placement has the frames a round takes for it.
+    // Where that is longer than the formula, a chain fired there is not within the frames of the formula, but within its own.
+    int longer = 0, all = 0, fired = 0;
+    Rng rng(39, 1);
+    for (int k = 0; k < 200; ++k) {
+        GameField field = level(-1);
+        for (int x = 0; x < W; ++x)
+            for (int y = 3, h = 3 + int(rng.below(x == DEATH_X ? 7u : 10u)); y < h; ++y) field.f.set(x, y, GARBAGE);
+        ai::reachFirstFrames(field, pairs[0], timing, rules.speedPercent, 0, frames);
+        const unsigned legal = legalPlacements(field);
+        for (int id = 0; id < PLACEMENTS; ++id) {
+            if (!(legal >> id & 1)) continue;
+            GameField g = field;
+            const PlaceResult put = juraic::place(g, placement(id), pairs[0]);
+            if (g.dead()) continue;
+            const int formula = timing.straightFrames(placement(id).x, put.lockY, put.split);
+            check(frames[size_t(id)] == played(field, id), "reach first: not the frames a round takes from pair to pair");
+            ++all;
+            if (frames[size_t(id)] <= formula) continue;
+            ++longer;
+            if (placement(id).dir == DOWN || put.split) continue;
+            GameField ready = field; // (the three pieces under the axis of its colour)
+            for (int y = put.lockY - 3; y < put.lockY; ++y) ready.f.set(placement(id).x, y, 2);
+            const auto counted = [&](int within) {
+                ai::Builder ex;
+                ex.reachFirst = frames.data();
+                params.reachFrames = within;
+                return ex.search(ready, pairs, 1, rules, timing, params, 1, 1).sum[id] > 0;
+            };
+            if (!counted(10000)) continue; // (a placement the search leaves out)
+            check(!counted(formula) && !counted(frames[size_t(id)] - 1) && counted(frames[size_t(id)]), "reach first (Ex): a chain with a column in the way is not counted in its frames");
+            ++fired;
+        }
+    }
+    std::cout << "reach first: " << all << " placements in the frames of a round, " << longer << " of them longer than the formula, " << fired
+              << " fired\n";
+    check(longer > all / 20 && fired > 20, "reach first: the test: too few with a column in the way");
     // Not Ex: the observation of a seat that goes the straight way, or a round without the cancel, has none.
     Round r;
     r.start(rules, 1, 1);

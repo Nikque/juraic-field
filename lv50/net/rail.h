@@ -5,6 +5,7 @@
 //   plan   見えている組の先は、色のかたよりの無い8列（reven=1、既定）か、木が使う未来（env::hiddenPair）で続ける。
 //   advise 浅い版（rshal=1、既定）：見えている組だけで決まる節まで。全部の列の和で比べるので、1つの先に合わせた手は出ない。
 //          rail=木の中の自席の節の割合、rroot=根の割合。相手の節・攻防の節には混ぜない（返しは net/beam.h の ans）。
+//   返しの根（rans=）では、時刻・降るおじゃま・相殺を net/reply.h の Race で数え、攻めが降った先は作らない。点の代わりに、作る個数を持つ。
 //
 // 使う物は、根で見えている組・自分の盤・木の未来の種だけ。局の本当の先（World::seen の known より後、根の World::hidden）は読まない。
 // 1つの Planner は1つの Search に付ける。
@@ -18,6 +19,7 @@
 //   道筋を作った未来そのものを歩くので、先を知った分だけ組む側に甘い（1,200個以上に届く見込みで約2.3倍）。教師に使うなら、
 //   歩く未来を別に引いて1手ごとに読み直す形が要る（まだ無い）。
 #include "ai/agents.h"
+#include "net/reply.h"
 #include "net/search.h"
 #include <algorithm>
 #include <array>
@@ -105,13 +107,14 @@ struct Counts {
 inline Counts counts;
 
 class Planner : public tree::Rail {
-    static constexpr int DEEP = 40, LAST_PAIR = 45, PAIR_FRAMES = 45, MAIN = 100;
+    static constexpr int DEEP = 40, PAIR_FRAMES = 45, MAIN = 100;
     struct Node {
         GameField g;
-        int value = 0, lost = 0, frames = 0, order = 0, fat = 0; // fat：骨組みのある盤の、いま1か所に足して撃てる点
+        int value = 0, lost = 0, order = 0, fat = 0; // fat：骨組みのある盤の、いま1か所に足して撃てる点
         int8_t first = -1;
+        reply::Race::Line line; // 返しの時だけ
     };
-    struct Link { // 置き方ごと：次の層の番号（−1：無い）と、その手で起きる連鎖の点
+    struct Link { // 置き方ごと：次の層の番号（−1：無い）と、その手で起きる連鎖の点（返しの時は、そこまでに作る個数。per_ は1）
         std::array<int16_t, PLACEMENTS> child;
         std::array<int, PLACEMENTS> points;
     };
@@ -128,6 +131,7 @@ class Planner : public tree::Rail {
     struct Future {
         std::vector<Layer> layer;
         Pair pairs[DEEP + BAND]{};
+        reply::Race race; // 返しの時だけ
     };
 
 public:
@@ -145,24 +149,17 @@ public:
         futures = std::min(futures, c_.most);
         env::KeyMixer m;
         const ai::DuelPlayer& own = v.pub.player[v.seat];
-        Feat f;
-        makeFeat(v, f);
-        const int coming = f.side[0][side::total];
-        const bool chain = f.glob[glob::opChain] != 0, quiet = !chain && !coming && !f.side[1][side::total];
-        const bool answer = chain && coming >= GAR(c_.least) && !f.side[1][side::total];
+        const reply::Outlook o = reply::outlookOf(v);
+        const bool quiet = !o.chain && !o.coming && !o.sent, answer = o.chain && !o.falls && o.coming >= c_.least && !o.sent;
         if (!quiet && !(answer && c_.answer > 0)) { // 使わない場面（読まない）
             have_ = false, share_ = 0, ++epoch;
             return;
         }
-        int window = 0;
-        double need = 0;
-        if (answer) {
-            const int t2 = f.side[0][side::landT2], t3 = f.side[0][side::landT3];
-            window = std::max(0, std::abs(t2) < 127 ? t2 * 60 / RAW_ONE : t3 * 600 / RAW_ONE) + LAST_PAIR;
-            need = (std::exp2(coming / 11.0) - 1) * 1.3;
-        }
-        m.add(uint64_t(ai::fieldKey(own.field)));
-        m.add(own.nextPair, base.known), m.add(window, futures);
+        const double need = answer ? (o.coming + 1) * 1.3 : 0;
+        need_ = o.coming + 1;
+        env::addField(m, own.field);
+        m.add(own.nextPair, base.known), m.add(int(answer), futures);
+        if (answer) { const Key state = viewKey(v); m.add(state.a), m.add(state.b); }
         m.add(uint64_t(v.S)), m.add(uint64_t(need));
         const bool even = c_.even && c_.shallow && c_.walk <= 0 && c_.judge <= 0 && v.pub.rules->colorsInPlay() == 4;
         for (int k = 0; k < futures && !even; ++k) m.add(hidden[k]);
@@ -172,11 +169,14 @@ public:
         have_ = true, key_ = key, ++epoch;
         const auto t0 = std::chrono::steady_clock::now();
         rules_ = v.pub.rules, timing_ = v.pub.timing, setup_ = v.setup;
-        first_ = own.nextPair - 1, answer_ = answer, window_ = window, coming_ = own.incoming.total();
+        first_ = own.nextPair - 1, answer_ = answer, coming_ = own.incoming.total(), S_ = v.S;
         depth_ = std::min(c_.depth, DEEP - 1);
-        if (answer) depth_ = std::min(depth_, window / 30 + 2);
+        future_.resize(size_t(futures)), this->futures = futures;
+        for (int k = 0; k < futures && answer; ++k) future_[size_t(k)].race.start(v, o.struck(), k);
+        // （攻めが確定した後も、前から確定していた分だけが降る手が続く事がある）
+        if (answer) depth_ = std::min(depth_, future_[0].race.land() / SHORT_WAY + 2 + own.incoming.confirmed / std::max(1, rules_->maxGarbagePerDrop));
         share_ = answer ? c_.answer : c_.root >= 0 ? c_.root : c_.mix;
-        for (int l = 0; l <= depth_; ++l) per_[l] = 1.0 / rules_->rateAt(v.S + int64_t(l) * PAIR_FRAMES), fade_[l] = std::pow(double(c_.decay), l);
+        for (int l = 0; l <= depth_; ++l) per_[l] = answer ? 1.0 : 1.0 / rules_->rateAt(v.S + int64_t(l) * PAIR_FRAMES), fade_[l] = std::pow(double(c_.decay), l);
         goal_[0] = 600, goal_[1] = 1200, goal_[2] = 1e9;
         if (answer) goal_[0] = goal_[1] = goal_[2] = need;
         aims.assign(1, c_.aim);
@@ -184,8 +184,9 @@ public:
             if (k != c_.aim && int(aims.size()) < c_.aims) aims.push_back(k);
         for (int k = 0; k < 3; ++k) tried_[k] = 0, won_[k] = 0;
 
-        future_.resize(size_t(futures)), this->futures = futures;
-        const int shared = shared_ = std::min(base.known - first_, depth_);
+        // （見えない列のおじゃまが降る時は、始めから未来ごとに違う盤になる）
+        const int shared = answer && !future_[0].race.fixed() ? 0 : std::min(base.known - first_, depth_);
+        shared_ = std::max(shared, 1);
         for (int k = 0; k < futures; ++k) {
             Future& u = future_[size_t(k)];
             for (int i = 0; i < DEEP + BAND; ++i) {
@@ -198,19 +199,19 @@ public:
         int h[W];
         own.field.heights(h);
         third_ = (params_.x3ThirdStrict ? h[DEATH_X] > params_.x3ThirdMax : h[DEATH_X] >= params_.x3ThirdMax) ? 12 : params_.x3ThirdMax; // （ai/pace.h の thirdLimit）
-        for (int id = 0; id < PLACEMENTS; ++id) {
-            const Way way = wayOf(own.field, id, *setup_);
-            rootFrames_[id] = way.check > 0 ? way.check + timing_->nextFrames : 0;
-        }
         Future& lead = future_[0];
-        lead.layer[0].node.assign(1, Node{own.field});
+        Node root{own.field};
+        if (answer) root.line = lead.race.root(v);
+        lead.layer[0].node.assign(1, root);
         for (int l = 0; l < shared; ++l) grow(lead, l);
-        for (int k = 1; k < futures; ++k)
+        for (int k = 1; k < futures; ++k) {
+            if (shared) future_[size_t(k)].race = lead.race;
             for (int l = 0; l <= shared; ++l) {
                 Layer &to = future_[size_t(k)].layer[size_t(l)], &from = lead.layer[size_t(l)];
                 to.node = from.node;
                 if (l < shared) to.link = from.link;
             }
+        }
         for (Future& u : future_) {
             for (int l = shared; l < depth_; ++l) grow(u, l);
             finish(u);
@@ -230,16 +231,16 @@ public:
         if (!have_ || l < 0 || l >= depth_ || !open) return false;
         const ai::DuelPlayer& op = v.pub.player[1 - v.seat];
         if (!answer_ && (own.incoming.total() || op.incoming.total() || (op.phase == ai::DuelPhase::Check && op.chain.chains > 0))) return false;
-        const uint64_t key = ai::fieldKey(own.field);
+        const uint64_t key = keyOf(own);
         const bool twins = v.band[0].axis == v.band[0].child;
-        if (c_.shallow || l == 0) return l < shared_ && total(l, key, twins, open, g);
+        if (c_.shallow || l == 0) return l < shared_ && total(l, own.field, key, twins, open, g);
         double sum[PLACEMENTS]{};
         int used = 0;
         for (const Future& u : future_) {
             bool same = true;
             for (int i = 0; i < v.bandCount && same; ++i) same = u.pairs[l + i].axis == v.band[i].axis && u.pairs[l + i].child == v.band[i].child;
             if (!same) continue;
-            const int at = find(u.layer[size_t(l)], key);
+            const int at = find(u.layer[size_t(l)], own.field, key);
             if (at < 0) continue;
             double w[PLACEMENTS], top = 0, total = 0;
             for (int id = 0; id < PLACEMENTS; ++id) {
@@ -263,10 +264,10 @@ public:
     }
 
     // 見えている組だけで決まる節：全部の未来の和（Lv39Ex のビームが列の和で比べるのと同じ）で、手の割合を作る。
-    bool total(int l, uint64_t key, bool twins, uint32_t open, float (&g)[PLACEMENTS]) {
+    bool total(int l, const GameField& field, uint64_t key, bool twins, uint32_t open, float (&g)[PLACEMENTS]) {
         double w[PLACEMENTS]{}, top = 0, all = 0;
         for (const Future& u : future_) {
-            const int at = find(u.layer[size_t(l)], key);
+            const int at = find(u.layer[size_t(l)], field, key);
             if (at < 0) return false; // （この層までは、どの未来も同じ盤を持つ）
             for (int id = 0; id < PLACEMENTS; ++id)
                 if (open >> id & 1) w[id] += c_.chance ? chanceOf(u, l, at, twins && id >= PLACEMENTS / 2 ? id - PLACEMENTS / 2 : id) : worth(u, l, at, twins && id >= PLACEMENTS / 2 ? id - PLACEMENTS / 2 : id, c_.aim);
@@ -283,7 +284,7 @@ public:
         int best = int(std::max_element(g, g + PLACEMENTS) - g);
         if (twins && best >= PLACEMENTS / 2) best -= PLACEMENTS / 2;
         double s = 0;
-        for (const Future& u : future_) s += chanceOf(u, l, find(u.layer[size_t(l)], key), best);
+        for (const Future& u : future_) s += chanceOf(u, l, find(u.layer[size_t(l)], field, key), best);
         promise = float(s / double(future_.size()));
         return ++counts.found, true;
     }
@@ -296,7 +297,7 @@ public:
         if (!answer_ && (own.incoming.total() > coming_ || (op.phase == ai::DuelPhase::Check && op.chain.chains > 0))) return -1;
         const Future& u = future_[size_t(future)];
         const Layer& layer = u.layer[size_t(l)];
-        const int at = find(layer, ai::fieldKey(own.field));
+        const int at = find(layer, own.field, keyOf(own));
         if (at < 0) return -1;
         const Curve& c = layer.curve[size_t(at)];
         int best = -1;
@@ -328,19 +329,22 @@ public:
         const int l = own.nextPair - 1 - first_;
         if (l < 0 || l >= depth_ || future >= int(future_.size())) return -1;
         const Future& u = future_[size_t(future)];
-        const int at = find(u.layer[size_t(l)], ai::fieldKey(own.field));
+        const int at = find(u.layer[size_t(l)], own.field, ai::fieldKey(own.field));
         if (at < 0) return -1;
-        Feat f;
-        makeFeat(v, f);
-        const double total = std::exp2(f.side[0][side::total] / 11.0) - 1;
-        const int t2 = f.side[0][side::landT2], t3 = f.side[0][side::landT3];
-        const int land = std::max(0, std::abs(t2) < 127 ? t2 * 60 / RAW_ONE : t3 * 600 / RAW_ONE);
+        const reply::Outlook o = reply::outlookOf(v);
+        const int total = o.coming;
+        reply::Race race;
+        race.start(v, o.struck(), future);
         const Curve& c = u.layer[size_t(l)].curve[size_t(at)];
         int best = -1;
         double high = 0;
-        for (int k = 0; l + k < depth_ && k * PAIR_FRAMES <= land; ++k)
-            if (const double x = std::min(c.points[size_t(k)] * per_[l + k], 1.5 * total) * fade_[k]; x > high) high = x, best = k;
-        if (best < 0 || c.points[size_t(best)] * per_[l + best] < total) return -1;
+        for (int k = 0; l + k < depth_; ++k) {
+            if (!c.points[size_t(k)]) continue;
+            const int made = shoots(race, race.root(v), u, l, at, k);
+            if (made < total) continue;
+            if (const double x = std::min<double>(made, 1.5 * total) * fade_[k]; x > high) high = x, best = k;
+        }
+        if (best < 0) return -1;
         const int id = way(own.field, u, l, c.id[size_t(best)]);
         fire = id >= 0 && best == 0;
         if (fire) shot_ = int(c.points[0] * per_[l]);
@@ -442,7 +446,7 @@ public:
                         else {
                             // 静かな時の相手の手は、相手の盤・組・未来だけで覚える（こちらの盤の細かい違いでは変えない）。
                             env::KeyMixer m;
-                            m.add(uint64_t(ai::fieldKey(op.field))), m.add(op.nextPair, x.future * 4 + int(op.scoring.allClear) * 2 + int(own.scoring.allClear));
+                            env::addField(m, op.field), m.add(op.nextPair, x.future * 4 + int(op.scoring.allClear) * 2 + int(own.scoring.allClear));
                             key = m.done();
                         }
                         const auto it = policy_.find(key);
@@ -507,7 +511,35 @@ public:
     int64_t made() const { return made_; }
 
 private:
-    static int GAR(int n) { return int(std::floor(11 * std::log2(1.0 + n))); } // 特徴の目盛り（net/types.h）
+    static constexpr int SHORT_WAY = 28; // 1組の時間は、ふつうこれより長い
+    // 層を引く鍵。返しの時は、同じ盤でも、組の出るフレームと端数の点が違えば別の節にする。
+    uint64_t keyOf(const GameField& g, int frames, int pool) const {
+        uint64_t s = uint64_t(uint32_t(frames)) << 32 | uint32_t(pool);
+        return uint64_t(ai::fieldKey(g)) ^ (answer_ ? splitmix64(s) : 0);
+    }
+    uint64_t keyOf(const ai::DuelPlayer& own) const { return keyOf(own.field, int(own.spawnFrame - S_), own.scoring.pool); }
+    // 層 l の節 at から、曲線のとおりに k 組置いて、その次の組で撃つ：攻めが降るまでに作れる個数（−1：間に合わない・盤が変わる）。
+    int shoots(reply::Race& race, reply::Race::Line line, const Future& u, int l, int at, int k) const {
+        for (;; --k, ++l) {
+            const Layer& layer = u.layer[size_t(l)];
+            const GameField& before = layer.node[size_t(at)].g;
+            const Pair pair = u.pairs[l];
+            const int id = way(before, u, l, layer.curve[size_t(at)].id[size_t(k)]);
+            if (id < 0) return -1;
+            GameField after = before, board;
+            juraic::place(after, placement(id), pair);
+            ai::Trial chain;
+            ai::resolveBuildChild(after.f, *rules_, *timing_, chain, true);
+            const Way road = wayOf(before, id, *setup_);
+            reply::Race::Step s = race.step(line, before, pair, id, road, after, chain, board, k ? reply::NEVER : 0);
+            if (!k) return s.made + line.taken;
+            if (s.deep && s.end == reply::Race::End::Next) s = race.follow(line, before, pair, id, road, s.made - line.made, board);
+            if (s.end != reply::Race::End::Next || s.fell) return -1;
+            const int child = layer.link[size_t(at)].child[size_t(id >= PLACEMENTS / 2 && pair.axis == pair.child ? id - PLACEMENTS / 2 : id)];
+            if (child < 0) return -1;
+            line = s.to, at = child;
+        }
+    }
     double score(int l, int points, int aim) const { return std::min(points * per_[l], goal_[aim]) * fade_[l]; }
     // 層 l の節 at で、手 id から先の一番の点。
     double worth(const Future& u, int l, int at, int id, int aim) const {
@@ -530,9 +562,11 @@ private:
         }
         return x;
     }
-    static int find(const Layer& layer, uint64_t key) {
-        const auto it = std::lower_bound(layer.index.begin(), layer.index.end(), std::pair<uint64_t, int>{key, -1});
-        return it != layer.index.end() && it->first == key ? it->second : -1;
+    // 鍵が同じでも違う盤の事があるので、盤そのものも見比べる（insert も同じ）。
+    static int find(const Layer& layer, const GameField& field, uint64_t key) {
+        for (auto it = std::lower_bound(layer.index.begin(), layer.index.end(), std::pair<uint64_t, int>{key, -1}); it != layer.index.end() && it->first == key; ++it)
+            if (layer.node[size_t(it->second)].g == field) return it->second;
+        return -1;
     }
     bool clears(const GameField& field, int id, Pair pair) const {
         GameField g = field;
@@ -545,6 +579,7 @@ private:
         Layer &layer = u.layer[size_t(l)], &below = u.layer[size_t(l + 1)];
         const Pair pair = u.pairs[l];
         const bool last = l + 1 >= depth_;
+        WaysHere ways(*setup_);
         next_.clear();
         ++stamp_;
         layer.link.resize(layer.node.size());
@@ -554,7 +589,9 @@ private:
             link.child.fill(-1), link.points.fill(0);
             int h[W];
             n.g.heights(h);
-            unsigned legal = ai::differentFields(legalPlacements(n.g, h), pair);
+            if (answer_) ways.look(n.g);
+            const unsigned every = legalPlacements(n.g, h);
+            unsigned legal = ai::differentFields(every, pair);
             for (int id = 0; legal; ++id, legal >>= 1) {
                 if (!(legal & 1)) continue;
                 ++made_;
@@ -567,19 +604,31 @@ private:
                 if (c.g.dead()) continue;
                 if (third_ < 12 && detail::countBits(c.g.f.occupied().column(DEATH_X)) > third_) continue;
                 if (answer_) {
-                    const int straight = timing_->straightFrames(target.x, placed.lockY, placed.split);
-                    const int fired = n.frames + (l == 0 && rootFrames_[id] > 0 ? std::min(straight, rootFrames_[id]) : straight);
-                    if (fired > window_) continue;
-                    c.frames = fired + chain.frames;
-                }
-                if (chain.chains >= rules_->chainRequirement)
+                    // ぞろ目は、早い方（同じなら、下入力の点の多い方）の向きで置く
+                    Way way = ways.of(id, placed);
+                    int put = id;
+                    if (const int twin = id + PLACEMENTS / 2; pair.axis == pair.child && (every >> twin & 1)) {
+                        const Placement t = placement(twin);
+                        GameField same = n.g;
+                        const Way other = ways.of(twin, placeAtHeights(same, t, pair, h[t.x], h[t.childX()]));
+                        if (other.check > 0 && (way.check <= 0 || other.check < way.check || (other.check == way.check && other.soft > way.soft))) way = other, put = twin;
+                    }
+                    if (way.check <= 0) continue;
+                    GameField board;
+                    reply::Race::Step s = u.race.step(n.line, n.g, pair, put, way, c.g, chain, board, last || chain.points >= params_.beamEndPoints ? 0 : need_);
+                    if (chain.chains) link.points[size_t(id)] = reply::Race::told(s.made, n.line.taken, need_);
+                    if (s.deep && s.end == reply::Race::End::Next) s = u.race.follow(n.line, n.g, pair, put, way, s.made - n.line.made, board);
+                    if (s.end != reply::Race::End::Next) continue;
+                    if (s.fell) c.g = board;
+                    c.line = s.to;
+                } else if (chain.chains >= rules_->chainRequirement)
                     link.points[size_t(id)] = std::max(1, chain.points - int(c_.wave * float(std::max(0, chain.chains - c_.bones)) / per_[l]));
                 if (last || chain.points >= params_.beamEndPoints) continue; // （大きい連鎖は、そこで終わり）
                 c.first = l ? n.first : int8_t(id);
                 c.lost = n.lost + params_.evWaste * chain.chains;
                 if (placed.split) c.lost += params_.evTearFrame * timing_->splitFrames(placed.split, placed.lockY);
                 c.order = int(next_.size());
-                const int at = insert(ai::fieldKey(c.g), c.order);
+                const int at = insert(keyOf(c.g, c.line.frames, c.line.pool), c);
                 link.child[size_t(id)] = int16_t(at < 0 ? c.order : at);
                 if (at < 0) next_.push_back(c);
             }
@@ -659,7 +708,7 @@ private:
                     for (int n = 0; l + 1 + n < depth_; ++n)
                         if (after.points[size_t(n)] > c.points[size_t(n + 1)]) c.points[size_t(n + 1)] = after.points[size_t(n)], c.id[size_t(n + 1)] = int8_t(id);
                 }
-                layer.index.emplace_back(ai::fieldKey(layer.node[i].g), int(i));
+                layer.index.emplace_back(keyOf(layer.node[i].g, layer.node[i].line.frames, layer.node[i].line.pool), int(i));
             }
             std::sort(layer.index.begin(), layer.index.end());
             counts.nodes += int64_t(layer.node.size());
@@ -670,12 +719,12 @@ private:
         uint32_t stamp;
         int at;
     };
-    int insert(uint64_t key, int index) {
+    int insert(uint64_t key, const Node& c) {
         const size_t mask = slots_ - 1;
         for (size_t i = size_t(key >> 20) & mask;; i = (i + 1) & mask) {
             Slot& s = seen_[i];
-            if (s.stamp != stamp_) return s = {key, stamp_, index}, -1;
-            if (s.key == key) return s.at;
+            if (s.stamp != stamp_) return s = {key, stamp_, c.order}, -1;
+            if (s.key == key && next_[size_t(s.at)].g == c.g) return s.at;
         }
     }
     struct KeyHash {
@@ -690,9 +739,10 @@ private:
     Key key_;
     bool have_ = false, answer_ = false;
     int shot_ = 0; // 直前の next が撃つ本線の個数
-    int first_ = 0, shared_ = 0, depth_ = 0, window_ = 0, third_ = 12, coming_ = 0;
+    int first_ = 0, shared_ = 0, depth_ = 0, third_ = 12, coming_ = 0;
+    int64_t S_ = 0; // 根のフレーム
+    int need_ = 0;  // 返し：これだけ作れば、上回って返せる
     float share_ = 0;
-    int rootFrames_[PLACEMENTS]{};
     double per_[DEEP]{}, fade_[DEEP]{}, goal_[3]{}, won_[3]{};
     int tried_[3]{};
     std::vector<Future> future_;

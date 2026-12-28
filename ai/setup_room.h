@@ -30,7 +30,9 @@ inline std::optional<Landing> quietLanding(const Observation& o, Pair pair, int 
     if (field.dead() || anyClear(field.f, o.rules)) return {};
     if (recorded) {
         const auto& hand = current.inHand[o.me];
-        const auto check = placed.split ? hand.wayLock + o.timing.lockToCheck(placed.split, placed.lockY) : hand.wayCheck;
+        // (the frames the pair will have lain at that lock: what is not waited for of the landing after it)
+        const int rested = o.timing.landFrames - int(hand.wayCheck - hand.wayLock - o.timing.checkFrames);
+        const auto check = placed.split ? hand.wayLock + o.timing.lockToCheck(placed.split, placed.lockY, rested) : hand.wayCheck;
         return Landing{field, int(hand.wayLock - o.frame + 1), int(check - o.frame + 1),
                        o.rules.softDropBonus ? hand.waySoft : 0};
     }

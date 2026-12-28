@@ -344,6 +344,7 @@ private:
         watchFitted(f);
         watchWindow(t);
         watchOther(t);
+        watchStop(t);
         if (stoppedFor == pairsSeen && otherMovedAt == t.frame) stoppedFor = -1; // (the game goes on: the pair begun again is played on)
         if (!t.side[me].clear) unclearAt = now;
         if constexpr (REASONS) watchLight(t);
@@ -361,6 +362,7 @@ private:
             }
         }
         if (!active && overdue(f)) resume(f, now);
+        if (!active && stoppedInHand(f, now)) resumeAsStopped(f, now);
 #if JURAIC_REALGAME_MEMORY
         if(!active && nativeProjectionCalibrated_ && nativeControlEnabled())correctMemoryPose(f);
         if(!active && nativeContradictionAt_>=0)recoverNativeControl(f,now,64);
@@ -411,6 +413,7 @@ private:
         lockedPair = -1;
         liftedFor = shownAt = doubtAt = -1;
         windowReadAt = windowPauseAt = -1;
+        stillFrom = stopEnd = -1, stopPair = unfitFor = -1;
         own = juraic::Player{};
         past.clear();
         lockedHigh = -1;
@@ -525,6 +528,7 @@ private:
         const bool unseenInAir = unshown() && !(side.clear && side.loose == 0 && !restingAsBegun);
         // (the game stopped: it takes no button, and the down button held on went on to the pair as it appeared)
         if (stoppedFor == pairsSeen) return press(now, held = sendable(now, tapToEnd(now, 0)));
+        if (stoppedAstray(t)) return press(now, held = sendable(now, tapToEnd(now, 0)));
         // (a clear picture shows the pair in the air long after the engine put it: the game stood still, and the pair is
         //  taken up again from the next such picture (overdue). Nothing is pressed for it before that: held down as the
         //  screen was read again, the real game, which took no button for ten frames more, took the down button as it
@@ -759,6 +763,17 @@ private:
     int lockedPair = -1;                 // the number (from 0) of the pair the engine locked last in the round (-1: none),
     juraic::Placement lockedPlacement{}; // ... and where (told to Follower: tick)
     int lockedHigh = -1;                 // the pair (as pairsSeen) the engine locked with a piece in the 12th row or above (earlyDue)
+    // watchStop: the own side as it stands still: its last reading looked at, the reading it stands as, the frame of the first
+    // that showed it so, with a light over it or not, the pair begun last then, and the engine's own side in that frame;
+    int64_t stillRead = -1, stillFrom = -1;
+    SideRead still;
+    bool stillLit = false;
+    int stillPair = -1;
+    juraic::Player stillOwn;
+    // ... the first reading after it stood still for STOP_FRAMES frames (-1: none), and the engine's own side as it began to.
+    int64_t stopEnd = -1;
+    juraic::Player stopOwn;
+    int stopPair = -1; // ... and the pair begun last then
     int64_t airSeenAt = -1; // overdue: the last clear picture that showed the pair put in the air,
     int airHeight = 0;      // ... the half cells of its axis then
     int liftedFor = -1; // the pair held down again as a clear picture showed pieces of a colour in the air after it was put
@@ -775,6 +790,11 @@ private:
     juraic::Player startOwn;
     int64_t startNext = 0;
     std::vector<Shot> shots;
+    // The pair taken up after the game stopped (takeUp, resumeAsStopped): no picture of it is fitted. The game may take no
+    // button for some frames after its pictures are clear again (confirmRetaken), and the pictures of the pair then fit a
+    // lag as much longer: taken for the pad's, 9 frames for 3, the pairs after it went elsewhere than the AI chose in rounds
+    // drawn so.
+    int unfitFor = -1;
     std::deque<std::pair<int64_t, uint8_t>> pads;
     using FitTable = std::array<std::array<int, 2>, 2 * FIT_REACH + 1>; // [lag - driver's + FIT_REACH][turns the other way]
     std::deque<std::pair<int, FitTable>> fits; // (each with the driver's lag it was measured at)
@@ -1665,9 +1685,104 @@ private:
     // agent chose for it is planned again from there (held down where it was, the pair went down elsewhere than the AI
     // chose, 6 of 24 pairs in rounds drawn so).
     void resume(const Follower& f, int64_t now) {
+        if (shownAsStopped(f)) {
+            resumeAsStopped(f, now);
+            retaking = active, retakes = 0, retakeTapAt = -1, retakeUnseen = 0;
+            return;
+        }
         const std::string line = std::string(seatName()) + " pair " + std::to_string(pairsSeen) + " taken up again: the engine put it in frame " + std::to_string(lockedAt) + ", the picture shows " +
                                  controlText(f.tracker.side[me].pair.at);
         if (takeUp(f, now, line)) retaking = active, retakes = 0, retakeTapAt = -1, retakeUnseen = 0;
+    }
+    // The readings of the own side as it stands still: from `stillFrom` on they show the same field and window, points under
+    // a light left out - a light that comes over the side begins anew (the game that stops draws one over the field) and
+    // its end is an end. Stood still so for STOP_FRAMES frames, the game may have stopped: the engine's own side in the
+    // frame it stood still from, and the first reading after it, are kept (stoppedInHand).
+    void watchStop(const Tracker& t) {
+        if (t.frame == stillRead) return;
+        stillRead = t.frame;
+        const SideRead& now = t.last.side[me];
+        const bool lit = !t.side[me].clear;
+        if (stillFrom >= 0 && lit == stillLit && sameUnderLight(now, still)) return;
+        if (stillFrom >= 0 && t.frame - stillFrom >= STOP_FRAMES && stillPair == pairsSeen && stillOwn.phase == juraic::Phase::Control)
+            stopEnd = t.frame, stopOwn = stillOwn, stopPair = pairsSeen;
+        still = now, stillFrom = t.frame, stillLit = lit, stillPair = pairsSeen;
+        const size_t i = pastIndex(t.frame);
+        stillOwn = i < past.size() ? past[i].state : juraic::Player{};
+    }
+    static bool sameUnderLight(const SideRead& a, const SideRead& b) {
+        const auto same = [](juraic::Pair p, juraic::Pair q) { return p.axis == q.axis && p.child == q.child; };
+        for (int n = 0; n < 2; ++n)
+            if (a.nextRead[n] != b.nextRead[n] || (a.nextRead[n] && !same(a.next[n], b.next[n]))) return false;
+        for (int x = 0; x < juraic::W; ++x)
+            for (int k = 0; k < POINTS; ++k)
+                if (a.point[x][k] != b.point[x][k] && a.point[x][k] != UNSURE && b.point[x][k] != UNSURE) return false;
+        return true;
+    }
+    // The game stopped with the pair in play in hand, and has gone on: the own side stood still for STOP_FRAMES frames or
+    // more (watchStop), the engine meanwhile put the pair and foresaw the next one BLIND_SLACK frames ago or more, but the
+    // window stands as it stood when the pair was begun - it moves on only after the pair is put. So the pair is where the
+    // engine had it as the game stopped, whether a picture shows it there or not (in the 13th row, or lying on the pieces:
+    // one shown in the air is taken from the picture, overdue).
+    bool stoppedInHand(const Follower& f, int64_t now) const {
+        const SideTrack& side = f.tracker.side[me];
+        if (stopEnd < 0 || stillPair != pairsSeen || !following || unshown() || side.pairs != pairsSeen || !side.clear || shownInAir(f) || !windowWaits(side)) return false;
+#if JURAIC_REALGAME_MEMORY
+        if (nativeControlEnabled()) return false;
+#endif
+        // (one in the air that the screen can show - not read just then, on its way to another column -: from a picture, if
+        //  the next two show it)
+        const juraic::PairControl& at = stopOwn.pair;
+        if (!at.grounded && std::min(int(at.y), at.childY()) < 12 && f.tracker.frame - stopEnd < 2) return false;
+        if (f.tracker.frame - stopEnd > RESUME_WITHIN) return false;
+        // (or the engine still runs a chain of it, RESUME_AFTER frames after it put the pair: the pieces that were to go in
+        //  it are there)
+        if (own.phase != juraic::Phase::Next)
+            return f.tracker.frame - lockedAt > RESUME_AFTER && contains(side.resting, side.under) && side.resting.f.count() <= side.under.f.count() + 2;
+        return own.wait <= 2 && now >= next + own.wait - 2 + BLIND_SLACK;
+    }
+    // The game stands stopped as far as the pictures tell - the own side and the other stand still for STOP_FRAMES frames -
+    // with the pair elsewhere than it is to go: the down button is not held on for it (holdDown), to put it there as the
+    // game goes on. (Held on through a stop, the engine running a chain the pair was to make, it did so in a round drawn.)
+    bool stoppedAstray(const Tracker& t) const {
+        if (stillPair != pairsSeen || stillOwn.phase != juraic::Phase::Control || t.frame - stillFrom < STOP_FRAMES || t.frame - otherMovedAt < STOP_FRAMES || putAim < 0) return false;
+        const juraic::Placement want = juraic::placement(putAim);
+        return !(stillOwn.pair.x == int(want.x) && stillOwn.pair.dir == want.dir);
+    }
+    static constexpr int RESUME_WITHIN = 8; // the frames after the first reading of the game going on in which that is told
+    // The picture shows the pair where the engine has it from where it was as the game stopped (a pair of one colour: either
+    // way round): the engine's own side of then is taken up with all it counts, which no picture tells - the fall since the
+    // last half cell, the frames on the ground. (Begun again at nothing, the way over a column twelve high was missed after a
+    // stop in a round drawn with the cancels.)
+    bool shownAsStopped(const Follower& f) const {
+        const Tracker& t = f.tracker;
+        if (stopEnd < 0 || stopPair != pairsSeen || t.frame - stopEnd > RESUME_WITHIN) return false;
+        juraic::Player p = stopOwn;
+        juraic::Incoming nobody;
+        for (int64_t g = stopEnd + 1; g <= t.frame && p.phase == juraic::Phase::Control; ++g)
+            juraic::advancePlayer(p, nobody, givenAt(g - lag), tsumo, rules, ownTiming(t), t.roundFrame(g));
+        if (p.phase != juraic::Phase::Control) return false;
+        const auto as = [&](const juraic::PairControl& q) { return q.x == p.pair.x && q.y == p.pair.y && q.upper == p.pair.upper && q.dir == p.pair.dir; };
+        const juraic::PairControl& seen = t.side[me].pair.at;
+        return as(seen) || (p.colors.axis == p.colors.child && as(swappedAxis(seen)));
+    }
+    // ... the engine has the pair there again, and the way to the placement chosen for it is planned from there. (Let go as
+    // put, it was left as it lay: on its way over columns twelve high it locked beside its column or turned otherwise, 11
+    // times in 1153 stops of rounds drawn, and where it was to go, 12 times, later than it could.)
+    void resumeAsStopped(const Follower& f, int64_t now) {
+        const std::string line = std::string(seatName()) + " pair " + std::to_string(pairsSeen) + " taken up as the game stopped: the engine put it in frame " + std::to_string(lockedAt) +
+                                 ", the game stopped with it at " + controlText(stopOwn.pair);
+        own = stopOwn;
+        next = stopEnd + 1, stopEnd = -1;
+        shots.clear(), unfitFor = pairsSeen;
+        airSeenAt = -1;
+        if (auto* placing = placer()) {
+            juraic::ai::Observation o;
+            observe(f, own, next, o);
+            tellHeld();
+            placing->resume(o);
+        }
+        start(f, now + lag, line);
     }
     // The engine takes the pair in play from the last picture, on the field it has, the placement chosen for it kept.
     bool takeUp(const Follower& f, int64_t now, const std::string& line) {
@@ -1676,13 +1791,20 @@ private:
         while (i > 0 && past[i - 1].state.phase != juraic::Phase::Control) --i;
         if (i == 0) return false;
         juraic::Player again = past[i - 1].state;
-        const juraic::PairControl& seen = t.side[me].pair.at;
+        // (a pair of one colour: which piece is its axis no picture tells - the one it was as the game stopped, where the
+        //  picture shows it there still: taken the other way round, pairs went a column aside or turned otherwise after 10 of
+        //  566 stops of rounds drawn)
+        juraic::PairControl seen = t.side[me].pair.at;
+        if (stopPair == pairsSeen && again.colors.axis == again.colors.child) {
+            const juraic::PairControl other = swappedAxis(seen);
+            if (other.x == stopOwn.pair.x && other.dir == stopOwn.pair.dir && other.y == stopOwn.pair.y) seen = other;
+        }
         juraic::PairControl& p = again.pair;
         p = juraic::PairControl{};
         p.x = seen.x, p.y = seen.y, p.dir = seen.dir, p.upper = seen.upper;
         own = again;
         next = t.frame + 1;
-        shots.clear(); // (not fitted: its engine is not begun as it appeared)
+        shots.clear(), unfitFor = pairsSeen;
         airSeenAt = -1;
         if (auto* placing = placer()) {
             juraic::ai::Observation o;
@@ -1778,6 +1900,7 @@ private:
 #endif
         const SideTrack& s = f.tracker.side[me];
         if (pairsSeen <= 0 || s.pairs != pairsSeen || !s.inHand || !s.pair.seen || !s.clear) return;
+        if (unfitFor == pairsSeen) return;
         if (!shots.empty() && shots.back().frame >= f.tracker.frame) return;
         // (not a picture up to TURN_LATEST frames after a turn that changed the column or the row of the engine's pair: a
         //  kick or a lift is shown late, and such pictures took the lag to 8 frames for a pad 5 late in rounds drawn so)
@@ -2157,10 +2280,10 @@ private:
         const bool vertical=had.y!=sample.at.y || had.upper!=sample.at.upper;
         had.x=sample.at.x;had.y=sample.at.y;had.upper=sample.at.upper;had.dir=sample.at.dir;
         had.moveWait=0;
-        if(vertical)had.gain=0,had.groundFrames=0;
+        if(vertical)had.gain=0,had.groundFrames=0,had.unrested=0;
         const juraic::detail::Cells cells(anchor.field);
         had.grounded=!had.upper && !cells.canStepDown(had);
-        if(!had.grounded)had.groundFrames=0;
+        if(!had.grounded)had.groundFrames=0,had.unrested=0;
         auto projected=anchor;
         std::vector<juraic::Player> projectedStates;projectedStates.reserve(past.size()-i-1);
         // Reuse only the buttons actually sent (including the output gate).

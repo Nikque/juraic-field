@@ -11,8 +11,8 @@
 //   pskip フレームは足さない。時計を使わないので、結果は種と設定だけで決まる（deadline=0 の時）。
 //
 // 規則はキャンセル有りだけ（道の表がその時計の物）。入力は Ex と同じ「固定まで最速」。
-// 違い：探索の状態数は道の表と同じ 4,000（Ex の対戦器の既定は 50,000）。ぞろ目の向きの入れ替え（exFlip）は使わない
-// （同じ盤になる2つの置き方のどちらを使うかも、時刻の違う手として木が選ぶ）。
+// 出る瞬間の道は、道の表の操作の列をそのまま打つ。空中の引き直しだけ、4,000手順までの探索（Ex の対戦器の既定は 50,000）。表に無い盤は net/world_impl.h の openWay。
+// ぞろ目の向きの入れ替え（exFlip）は使わない（同じ盤になる2つの置き方は、木が早い方だけを手に持つ）。
 //
 // 毎回、前の決定で予測した「固定のフレームと盤・次の出現のフレームと盤」を実際の観測と比べて数える。
 #include "ai/agents.h"
@@ -199,7 +199,7 @@ public:
         search_.params = config_.params;
         search_.params.seed = seed;
         for (Seat& s : seats_) s = Seat{};
-        rivalViewAt_ = -1;
+        rivalViewAt_ = -1, late_ = {};
         predicted_ = Predicted{};
     }
 
@@ -343,6 +343,8 @@ private:
             root.rivalInAir = true;
             root.rivalKnown = rivalViewAt_ >= 0 && rivalViewAt_ == q.spawnFrame;
             if (root.rivalKnown) root.rivalView = rivalView_;
+            root.rivalDelay = late_.most(), root.rivalPairs = late_.pairs();
+            root.rivalBehind = int(std::min<int64_t>(0, w.d.frame - 1 - shownAt_));
         }
         return root;
     }
@@ -373,7 +375,7 @@ private:
         if (own) { // 決めた手を置いた後の World から読み始める
             const ai::DuelPlayer& d = w.d.player[me];
             if (d.phase != ai::DuelPhase::Control) return;
-            const Way way = envWayOf(d.field, chosen_, *setup_, true);
+            const Way way = wayOf(d.field, chosen_, *setup_);
             if (way.check <= 0) return;
             putWay(w, me, chosen_, env::notBefore(way, d.spawnFrame, w.d.frame - 1));
         }
@@ -423,6 +425,7 @@ private:
             s.lastScore = p.scoring.score;
             s.seen = true;
         }
+        late_.see(o, other, *setup_), shownAt_ = o.frame;
         // 相手の新しい手の連鎖（予測に入っていない物）
         const Player& q = o.player[other];
         if (predicted_.spawn && q.moves > predicted_.opMoves && (q.phase == Phase::Wave || q.chain.chains > 0)) predicted_.attacked = true;
@@ -443,13 +446,26 @@ private:
         }
     }
 
-    // 盤に浮いた駒がある時は、木の時刻の表が浮いた駒を見ていないので、選んだ手に本当に道があるかを探して確かめる。
+#if JURAIC_NET_SEAT
+    // 出る瞬間の組は、道の表の操作の列をそのまま打つ（木の時刻と同じ道）。
+    bool sureWayTo(const ai::Observation& o, const PairControl& pose, int id, ai::InputPath& path) override {
+        if (o.self().phase != Phase::Control && setup_ && tableWay(o.self().field, id, *setup_, pose, path.buttons)) {
+            PairControl p = pose;
+            path.softDropRows = 0;
+            for (const uint8_t b : path.buttons) path.softDropRows += stepPair(p, o.self().field, b, o.timing, o.rules.speedPercent).dropBonus;
+            if (p.locked && p.x == placement(id).x && p.dir == placement(id).dir) return true;
+        }
+        return PlacementAgent::sureWayTo(o, pose, id, path);
+    }
+#endif
+
+    // 盤に浮いた駒がある時は、選んだ手に道があるかを確かめる。
     // 無ければ、次に訪問の多い手（同数は番号の小さい方）。どの手にも無ければ、選んだ手のまま。
     int reachable(const GameField& field, const Decision& d, unsigned legal) const {
         if (d.id < 0 || !env::floatingColumns(field)) return d.id;
         ++agentStats.floating;
         const auto open = [&](int id) {
-            return env::hasWay(env::wayClock(setup_->timing, setup_->rules.speedPercent), field, id); // （ai::heldPlacementInput）
+            return env::hasWay(env::wayClock(setup_->timing, setup_->rules.speedPercent), field, id);
         };
         if (open(d.id)) return d.id;
         ++agentStats.noWay;
@@ -467,8 +483,7 @@ private:
         predicted_ = Predicted{};
         const int me = o.me;
         const ai::DuelPlayer& p = from.d.player[me];
-        // 選んだ手の時刻は、14段目の浮いた駒も含む盤で求める。
-        const Way way = envWayOf(p.field, id, *setup_, true);
+        const Way way = wayOf(p.field, id, *setup_);
         if (way.check <= 0) return;
         World w = from;
         predicted_.moves = p.moves, predicted_.nextPair = p.nextPair;
@@ -563,6 +578,8 @@ private:
     Seat seats_[2];
     View rivalView_;
     int64_t rivalViewAt_ = -1;
+    env::Lateness late_;  // 相手の手の遅れ（slack がある設定だけで使う）
+    int64_t shownAt_ = 0; // 最後に見た観測のフレーム
     Predicted predicted_;
     int me_ = 0;
     uint64_t seed_ = 0;

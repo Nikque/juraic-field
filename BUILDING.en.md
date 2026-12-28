@@ -52,14 +52,24 @@ finds the same moves by its search (and takes longer to decide).
 ### The weights and the input table of Lv50 (`lv50/`)
 
 `lv50/net.lbin` (the weights of the network, about 5.7 MB) and `lv50/ways.bin` (the inputs that place a pair,
-about 1 MB) are in git. A build copies them into the folder `lv50` next to the game (macOS: inside the application;
+about 5.6 MB) are in git. A build copies them into the folder `lv50` next to the game (macOS: inside the application;
 Android: inside the APK).
 
 - The network (`lv50/net/lnet.h`, `lnet_body.h`) runs on x64 and arm64. On x64 it picks the fastest of SSE4.1, AVX2,
   AVX-VNNI and AVX-512 that the processor has, as the game starts (SSE4.1 only when built with Clang). Build without Lv50
   with `-DJURAIC_NET_SEAT=OFF`.
-- `ways.bin` is made from `fastest-recorded.jrt` and `straight-recorded.jrt` of `route-tables`; rows that are the same are stored once:
-  `lv50_ways_gen <folder of the tables> <file to write>`. It then compares every placement of every field with the two.
+- `ways.bin` has, for every field (the heights of its columns) and every placement, the inputs that bring the next pair soonest, searched
+  to the end: the soonest of all, those that let the down button go and the quick turns that take the child below included; of those as
+  soon, the ones that hold the down button all along. It has them for two clocks, that of a match in the game and that of the real game.
+  It holds the inputs themselves, not only their frames, and Lv50 plays them as they are.
+  - `lv50_ways_gen <work folder> <threads> <file to write>` makes it (about five hours with 4 threads). Stopped anywhere,
+    the same command goes on from there (delete the file ending in `.taken` of the part it was at). With the number of a first part (0 to 43)
+    as the last word, several runs can share the work.
+  - `lv50_ways_gen check <ways.bin> <threads> <count> <seed>` searches fields and placements drawn at random again, one by one, and
+    compares them with the table. With `plain` as the last word they are also compared with every input played frame by frame, without
+    any estimate (seconds for each).
+  - The fields with a piece left in the 14th row over an empty cell after a chain are in the table as well. Such a piece changes the inputs
+    only of a pair with its axis in the 13th row, so most of these fields have the inputs of the field without it; the others are searched.
 - `--check-lv50-match <report>` checks Lv50 without a window: three rounds that are the same on every machine, and 20
   seconds at the speed of a match. The three rounds are also played with each of the other instruction sets the processor
   has, and must be the same. The PGO training runs this check too, so that all of them are trained.
@@ -113,6 +123,7 @@ On Linux the build also copies the font (`media/fonts`) to `fonts`.
 | `net_match_over_a_line` | over a fake line inside the program that delays, loses and reorders, the two ends play the same match; refusing another version, leaving, disconnecting, a rematch; handling data that breaks the rules (the next opponent after one that cannot join, too many frames sent ahead, a delay out of range, values impossible as times) |
 | `net_udp_on_this_machine` | real UDP sockets used only inside this PC (`::1`): datagrams that are too long are skipped, the next opponent can join after one that cannot join or after unrelated data, datagrams from other senders have no effect during a match, the number of datagrams read per frame is limited |
 | `lv50_level` | the rules Lv50 plays, and the number of the level in the settings |
+| `lv50_reply` | the frames, the garbage and the offsets Lv50 counts on when it reads its answers to a chain, against the rounds of the engine (skipped without a `ways.bin` of the right version) |
 | `replay_files` | reading replay files: what the game wrote reads back as it is; network replays with no delay or a delay out of range, and cut-off files, are refused |
 | `ai`, `ai_match_same_result`, `ai_toko_same_result`, `ai_tune_same_result` | the versus AI (search, reading, decisions, clock, levels, setting switches) and self-tests of the AI tools |
 | `all_chain_lengths` | generates the 228 settings of 1-19 chains × 3/4/5 colours × extra pieces (none, one, the largest number, a range up to it) and verifies every board independently |

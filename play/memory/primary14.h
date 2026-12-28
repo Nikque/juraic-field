@@ -396,7 +396,8 @@ inline std::array<uint8_t, juraic::W> primaryGarbageOrder14(uint32_t state, uint
     }
     return order;
 }
-inline constexpr size_t LISTED14 = 8; // pairs read beyond the window's three
+inline constexpr size_t LISTED14 = 125; // pairs read beyond the window's three: with them the whole list (128 pairs, over which it goes round)
+inline constexpr size_t LISTED_SHOWN14 = 8; // ... those of them the levels below it are shown
 // The pairs `from` .. `from + LISTED14 - 1` of the round. The window object of the player holds, 0x30 from its head, the
 // object of the lists (its mark: the image + 0x2aa128): 0x24 into it five colours, one for each number of a list, then
 // three lists of 256 pieces. Normal pairs take two colours; the accessor uses the low eight bits of

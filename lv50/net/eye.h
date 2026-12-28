@@ -155,12 +155,14 @@ private:
     };
     static bool better(const Node& a, const Node& b) { return a.value != b.value ? a.value > b.value : a.order < b.order; }
 
-    bool insert(uint64_t key) {
-        key |= 1;
+    // 次の層に無い盤（全消しの権利も含めて）なら真。鍵が同じでも違う盤の事があるので、盤そのものも見比べる。
+    bool insert(const GameField& g, bool bonus) {
+        const uint64_t key = (uint64_t(ai::fieldKey(g)) ^ (bonus ? 0x9E3779B97F4A7C15ull : 0)) | 1;
         const size_t mask = seen_.size() - 1;
         for (size_t i = size_t(key >> 20) & mask;; i = (i + 1) & mask) {
-            if (seen_[i] == key) return false;
-            if (!seen_[i]) return seen_[i] = key, used_.push_back(uint32_t(i)), true;
+            if (seen_[i] == key)
+                if (const Node& n = next_[size_t(seenAt_[i])]; n.g == g && n.bonus == bonus) return false;
+            if (!seen_[i]) return seen_[i] = key, seenAt_[i] = int(next_.size()), used_.push_back(uint32_t(i)), true;
         }
     }
     void step(int depth, Pair pair, unsigned open, bool last, const Rules& rules, const Timing& timing, const ai::Params& p, const Shape& shape) {
@@ -169,7 +171,7 @@ private:
         next_.clear();
         size_t slots = 1024;
         while (slots < layer_.size() * PLACEMENTS * 2) slots *= 2;
-        if (seen_.size() < slots) seen_.assign(slots, 0);
+        if (seen_.size() < slots) seen_.assign(slots, 0), seenAt_.resize(slots);
         const bool twins = pair.axis == pair.child;
         for (const Node& n : layer_) {
             int h[W];
@@ -198,7 +200,7 @@ private:
                     c.bonus = c.g.f.empty();
                 }
                 if (last) continue;
-                if (!insert(ai::fieldKey(c.g) ^ (c.bonus ? 0x9E3779B97F4A7C15ull : 0))) continue;
+                if (!insert(c.g, c.bonus)) continue;
                 c.lost = n.lost + p.evWaste * chain.chains;
                 if (placed.split) c.lost += p.evTearFrame * timing.splitFrames(placed.split, placed.lockY);
                 c.order = int(next_.size());
@@ -270,6 +272,7 @@ private:
     ai::BuildTrials scratch_;
     std::vector<Node> layer_, next_, common_;
     std::vector<uint64_t> seen_;
+    std::vector<int> seenAt_; // seen_ の鍵の盤の、next_ での番号
     std::vector<uint32_t> used_;
     std::vector<int> top_, topOf_[PLACEMENTS];
     int best_[PLACEMENTS][MAX_DEPTH]{}, commonBest_[PLACEMENTS][MAX_DEPTH]{};

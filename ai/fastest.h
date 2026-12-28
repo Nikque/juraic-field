@@ -77,9 +77,28 @@ class FastestSearch {
 public:
 #if JURAIC_NET_SEAT
     bool downOnPath = false;
+    // Every way there is: the down button let go in any frame, and the quick turns that take the child from above to below
+    // as well (what is left out above). Only a frame with no button at all is not among them while the pair can fall. The ends
+    // are compared as over() has them. (lv50/net/way_search.h)
+    bool everyWay = false;
+    bool downAlways = false; // with everyWay: the down button held in every frame
+    // A further estimate (null: none): the frames a pair still needs at least before its landing animation is over.
+    struct Bound {
+        virtual int operator()(const PairControl& p) const = 0;
+    };
+    const Bound* bound = nullptr;
     // この時刻を過ぎたら止め、それまでに着いた道のうち一番早い物を返す（無ければ偽）。初めの値は切。
     std::chrono::steady_clock::time_point until{};
     bool timedOut = false; // 前の探索は until で止めた
+#endif
+#ifdef JURAIC_WAYS_GEN
+    // tools/lv50_ways_gen.cpp: a column that is not `known` counts in the estimates as whatever height makes them least, so
+    // that they hold for every height of it.
+    bool known[W] = {true, true, true, true, true, true};
+    // With `tops` they hold as well whatever lies in the 14th row over the columns up to twelve high.
+    bool tops = false;
+#else
+    static constexpr bool known[W] = {true, true, true, true, true, true}, tops = false;
 #endif
     int maxStates = 50000; // states taken from the queue before the search gives up
     int states = 0;  // states the last search took from the queue
@@ -87,13 +106,23 @@ public:
     // Set from another thread, the search gives up at once (a search made ahead whose pair is no longer the one to come).
     const std::atomic<bool>* stop = nullptr;
 
+    // The ways are compared as if a pair gained nothing by lying longer than this before its lock (restedFrames), though the
+    // game waits a frame less after such a lock (Timing::lockWait): the tables of ai/route_table.h are made so, and a search
+    // that counts that frame goes through more states and gives up more often. over() has the frames as they are played.
+    static constexpr int MOST_REST = 14;
+    // The frames waited for at least after a lock, as the ways are compared.
+    static int leastWait(const Timing& timing) { return timing.landAfterLock(MOST_REST); }
+    // The frames of the landing animation left when `p` has locked (game/player.h), as the ways are compared.
+    static int after(const PairControl& p, const Timing& timing) { return timing.landAfterLock(std::min(restedFrames(p, timing), MOST_REST)); }
+
     // What a search from `from` counts on at least: no way it finds ends sooner (InputPlanner::prepareFastest begins no
     // search when the straight way ends no later; the tests: how far below the end of the way it finds).
-    // lock: what it counts on at least for the frames to the lock.
+    // lock: what it counts on at least for the frames to the lock. played: as over() counts the end, not as ends().
     int estimate(const GameField& field, const PairControl& from, Placement target, const Timing& timing, int speedPercent,
-                 int* lock = nullptr) {
+                 int* lock = nullptr, bool played = false) {
         haveLevelLoss = false;
         setUp(field, target, timing, speedPercent);
+        if (played) lockWait = timing.lockWait;
         const int frames = least(from);
         if (lock) *lock = frames;
         return ahead(from, frames);
@@ -106,6 +135,12 @@ public:
             stepPair(p, field, b, timing, speedPercent);
         }
         return p.locked ? int(buttons.size()) + after(p, timing) : 0;
+    }
+    // The same as the game plays them (after() for the ways as they are compared).
+    static int over(const GameField& field, PairControl p, const std::vector<uint8_t>& buttons, const Timing& timing, int speedPercent) {
+        if (!ends(field, p, buttons, timing, speedPercent)) return 0;
+        for (const uint8_t b : buttons) stepPair(p, field, b, timing, speedPercent);
+        return int(buttons.size()) + timing.landAfterLock(restedFrames(p, timing));
     }
 
     // A way from `from` (PairControl::held = the buttons of the frame before) that locks the pair at `target` and whose
@@ -146,17 +181,28 @@ public:
         best.clear();
         open.clear();
         const auto stateKey = [&](const PairControl& p, uint8_t changed) {
-            Key k = key(p);
+            Key k = key(whole() ? plain(p) : p);
             if constexpr (picture) k.b |= uint64_t(changed) << 48;
             return k;
         };
         const auto push = [&](const PairControl& p, int parent, int frames, int taps, uint8_t held, bool goal, uint8_t changed) {
             // (the frame of the lock: that of a way found, else what the state needs at least)
             const int lockLeft = goal ? 0 : least(p);
-            const int total = frames + (goal ? after(p, timing) : ahead(p, lockLeft));
+            int total = frames + (goal ? left(p, timing) : ahead(p, lockLeft));
             if (total > limit) return;
+#if JURAIC_NET_SEAT
+            if (bound && !goal && (total = std::max(total, frames + (*bound)(p))) > limit) return;
+#endif
             const int lock = frames + lockLeft;
             if (!goal) {
+#if JURAIC_NET_SEAT
+                // (the same with the button of the frame before let go can do all that this can)
+                if (everyWay && (p.held & (BTN_LEFT | BTN_RIGHT | BTN_CW | BTN_CCW))) {
+                    PairControl free = p;
+                    free.held = 0;
+                    if (const int at = best.find(stateKey(free, changed)); at >= 0 && nodes[size_t(at)].frames <= frames) return;
+                }
+#endif
                 int& at = best.node(stateKey(p, changed));
                 if (at >= 0) {
                     Node& old = nodes[size_t(at)];
@@ -201,7 +247,7 @@ public:
                 int soonest = 0;
                 for (size_t k = 0; !picture && k < nodes.size(); ++k) {
                     if (!nodes[k].goal) continue;
-                    const int total = nodes[k].frames + after(nodes[k].p, timing);
+                    const int total = nodes[k].frames + left(nodes[k].p, timing);
                     if (found < 0 || total < soonest) found = int(k), soonest = total;
                 }
                 break;
@@ -228,12 +274,19 @@ public:
                             if (down && downAtTarget && (node.p.x != target.x || node.p.dir != target.dir)) continue;
                         } else if (!down && !node.p.grounded && !hover) continue;
 #if JURAIC_NET_SEAT
-                        if (!down && downOnPath) continue;
+                        if (!down && (downOnPath || downAlways)) continue;
+                        if (everyWay && !(side | turn | down) && cells.canStepDown(node.p)) continue;
 #endif
                         const uint8_t b = uint8_t(side | turn | down);
                         PairControl q = node.p;
                         const ControlEvents e = stepPair(q, cells, b, timing, speedPercent);
-                        if (noRise && e.quickTurned && q.dir == DOWN) continue;
+                        if (noRise && e.quickTurned && q.dir == DOWN && !standsAtTarget(node.p, q, target, cells)) continue;
+#if JURAIC_NET_SEAT
+                        // (a press that does nothing, beside another button or where nothing has to be pressed)
+                        if (everyWay && ((side && !e.moved && (turn || down || !cells.canStepDown(node.p))) ||
+                                         (turn && !e.rotated && q.quickWindow <= node.p.quickWindow && (side || down || !cells.canStepDown(node.p))))) continue;
+                        if (downOnPath && node.p.quickLock && node.p.dir == DOWN && b != BTN_DOWN && !cells.canStepDown(node.p)) continue; // (nothing more after that turn)
+#endif
                         const int taps = node.taps + (side && side != oldSide) + (turn && turn != oldTurn);
                         if (!q.locked) push(q, n, node.frames + 1, taps, b, false, changed);
                         else if (q.x == target.x && q.dir == target.dir && !(changed & b))
@@ -251,11 +304,37 @@ public:
             if (p.locked) return false;
             softDropRows += stepPair(p, field, b, timing, speedPercent).dropBonus;
         }
-        end = int(buttons.size()) + after(p, timing);
+        end = int(buttons.size()) + left(p, timing);
         return p.locked && p.x == target.x && p.dir == target.dir;
     }
 
 private:
+    // With downOnPath or everyWay the ways are compared as the game plays them (over()).
+    bool asPlayed() const {
+#if JURAIC_NET_SEAT
+        return downOnPath || everyWay;
+#else
+        return false;
+#endif
+    }
+    bool whole() const {
+#if JURAIC_NET_SEAT
+        return everyWay;
+#else
+        return false;
+#endif
+    }
+    int left(const PairControl& p, const Timing& timing) const { return asPlayed() ? timing.landAfterLock(restedFrames(p, timing)) : after(p, timing); }
+    // With downOnPath: a quick turn that has a pair that lies stand on its child where it is to lock, as the last of the way
+    // (Timing::riseKeepsRest).
+    bool standsAtTarget([[maybe_unused]] const PairControl& before, [[maybe_unused]] const PairControl& p, [[maybe_unused]] Placement target,
+                        [[maybe_unused]] const detail::Cells& cells) const {
+#if JURAIC_NET_SEAT
+        return downOnPath && target.dir == DOWN && p.x == target.x && before.owned && p.owned && !cells.canStepDown(p);
+#else
+        return false;
+#endif
+    }
     static constexpr uint8_t SIDES[3] = {0, BTN_LEFT, BTN_RIGHT};
     static constexpr uint8_t TURNS[3] = {0, BTN_CW, BTN_CCW};
     static constexpr uint8_t DOWNS[2] = {BTN_DOWN, 0};
@@ -277,6 +356,10 @@ private:
     class BestNodes {
     public:
         void clear() {
+#ifdef JURAIC_WAYS_GEN
+            // (a table grown by a long search would have every short one after it read all over the memory)
+            while (slots.size() > 1024 && used < slots.size() / 8) slots.resize(slots.size() / 2);
+#endif
             used = 0;
             if (++stamp == 0) {
                 for (auto& slot : slots) slot.stamp = 0;
@@ -296,6 +379,12 @@ private:
                 return insert(lookup(key), key);
             }
             return insert(slot, key);
+        }
+
+        int find(Key key) const {
+            if (slots.empty()) return -1;
+            const Slot& slot = slots[position(key)];
+            return slot.stamp == stamp ? slot.node : -1;
         }
 
     private:
@@ -339,6 +428,7 @@ private:
     bool noRise = false;    // no quick turn that takes the child from above to below (Timing::quickRise)
     bool landLock = false;  // Timing::landThenLock
     int maxLandings = 8;    // Timing::maxLandings
+    int lockGain = 0;       // Timing::lockGain
     bool slowDownTurn = false;
     int quickFall = 0;      // Timing::quickFall
     uint8_t goalDir = UP;   // the direction of the target
@@ -346,9 +436,6 @@ private:
     bool nearby[W] = {};      // ... from where the ground steps down to the target, so that a clock begun there can run on to the lock
     bool run[W] = {};         // `level`: the columns of the axis from which the pair, turned as at the target, slides to it on level ground
     int moveLoss[W][W] = {}; // [from][to]: frames lost to moves that cannot be made by turning
-
-    // The frames of the landing animation left when `p` has locked (game/player.h).
-    static int after(const PairControl& p, const Timing& timing) { return timing.landAfterLock(restedFrames(p, timing)); }
 
     // (every field of a pair on the way that what follows depends on: `queued` and `repeat` are 0 from the second frame
     //  on - a direction is never held -, the down button of the frame before changes nothing, and with
@@ -362,7 +449,17 @@ private:
         add(p.held & (BTN_LEFT | BTN_RIGHT | BTN_CW | BTN_CCW), 6);
         add(p.turnWait, 3), add(p.quickFast, 4), add(p.owned, 1), add(p.ownFrames, 8);
         return {k, uint64_t(p.lifted) | uint64_t(p.rise) << 1 | uint64_t(p.restless) << 9 | uint64_t(p.liftFall) << 10 | uint64_t(p.locking) << 18 |
-                   uint64_t(p.quickLock) << 19};
+                   uint64_t(p.quickLock) << 19 | uint64_t(p.unrested) << 27};
+    }
+
+    // With everyWay: `p` with what makes no difference to the ways that follow it set to one value. The frames it lay count
+    // only while it lies, by the step of its fall that came due meanwhile (detail::dueOn) - and for a lock by itself after
+    // more than thirty of them, as the floor kicks do after the eighth: no way that ends soonest comes to either from half of it.
+    PairControl plain(PairControl p) const {
+        if (p.grounded) p.gain = detail::dueOn(p, natural);
+        if (!p.grounded || p.groundFrames < 16) p.groundFrames = 0;
+        if (p.landings < 4) p.landings = 0;
+        return p;
     }
 
     void setUp(const GameField& field, Placement target, const Timing& timing, int speedPercent) {
@@ -374,47 +471,53 @@ private:
         restY = target.dir == UP ? h[x] : target.dir == DOWN ? h[x] + 1 : std::max(h[x], h[cx]);
         natural = timing.fallPerFrame * speedPercent / 100;
         groundCount = timing.fallOnGround != 0;
-        landFrames = timing.landFrames, lockWait = timing.lockWait;
+        landFrames = timing.landFrames, lockWait = asPlayed() ? timing.lockWait : leastWait(timing);
         firstOwn = timing.firstOwnLanding;
         floorLimited = timing.floorKickLimit != 0;
-        hover = !timing.landThenLock;
+        hover = !timing.landThenLock || whole();
         turnLock = timing.turnLockFrames;
         goalDir = target.dir;
         // (Timing::readyOnGround: a pair moved off a ledge steps in the frame of the move)
         moveLost = timing.readyOnGround ? 1 : 2;
-        const auto wall = [&](int c, int over) { return c < 0 || c >= W || h[c] > over || field.row14[size_t(c)]; };
+        const auto topped = [&](int c) { return field.row14[size_t(c)] || (tops && h[c] < ROW_14); };
+        const auto wall = [&](int c, int over) { return c < 0 || c >= W || !known[c] || h[c] > over || topped(c); };
         for (int c = 0; c < W; ++c) {
             for (int k = c + 1; k < W; ++k)
-                moveLoss[c][k] = moveLoss[c][k - 1] + (wall(k - 2, h[k - 1]) ? 0 : moveLost);
+                moveLoss[c][k] = moveLoss[c][k - 1] + (!known[k - 1] || wall(k - 2, h[k - 1]) ? 0 : moveLost);
             for (int k = c - 1; k >= 0; --k)
-                moveLoss[c][k] = moveLoss[c][k + 1] + (wall(k + 2, h[k + 1]) ? 0 : moveLost);
+                moveLoss[c][k] = moveLoss[c][k + 1] + (!known[k + 1] || wall(k + 2, h[k + 1]) ? 0 : moveLost);
         }
         // (Timing::quickFirstEndsTurn: an upright pair with both sides of its axis closed ends the wait of its last turn
         //  with the first press of a quick turn. A pair that can lock upright at the target only between columns that close
         //  both sides of the row its axis rests in - and so of every row above it - may do so there.)
         turnClears = timing.quickFirstEndsTurn && (target.dir == UP || target.dir == DOWN) && wall(x - 1, restY) && wall(x + 1, restY);
         ceiling = false;
-        for (int c = 0; c < W; ++c) ceiling = ceiling || field.row14[size_t(c)];
+        for (int c = 0; c < W; ++c) ceiling = ceiling || !known[c] || topped(c);
         // The half steps quick turns can take the axis down, beyond its fall, in column c above the row `rest`: only
         // in a groove there, and no more than the groove is deep. One quick turn: three, and what its faster fall adds
-        // (Timing::quickFall); a turn back and another one: three more in eight frames at the soonest.
+        // (Timing::quickFall); a turn back and another one: three more in eight frames at the soonest - one more with the turns
+        // of the frame tables, which take the pair up two at least as it is turned back.
         const bool other = timing.quickTurnFlip || timing.quickFallFrames > 0;
         const int faster = timing.quickFallFrames > 0 ? timing.quickFall * timing.quickFallFrames / HALF_STEP : 0;
-        const auto top = [&](int n) { return n < 0 || n >= W || field.row14[size_t(n)] ? ROW_14 + 1 : h[n]; };
-        const auto quick = [&](int c, int rest) {
+        const auto top = [&](int n) { return n < 0 || n >= W || !known[n] || topped(n) ? ROW_14 + 1 : h[n]; };
+        const auto quick = [&](int c, int rest, int once = 3) {
             const int depth = 2 * (std::min(top(c - 1), top(c + 1)) - rest);
-            return depth <= 0 ? 0 : std::min(depth, 3 + faster + (other ? 3 * (depth / 8) : 0));
+            return depth <= 0 ? 0 : std::min(depth, once + faster + (other ? 3 : 1) * (depth / 8));
         };
-        sunk = target.dir == UP ? quick(x, restY) : target.dir == DOWN ? (other ? quick(x, restY) : std::min(1, quick(x, restY))) : 0;
+        sunk = target.dir == UP ? quick(x, restY) : target.dir == DOWN ? quick(x, restY, other ? 3 : 1) : 0;
         // (Timing::firstOwnLanding: where the pair can lie over its own column - with its child below it at the highest;
         //  a quick turn in a groove, made on the way down, has it lie there two frames sooner at the most -, and whether
         //  the clock that starts there can run on to the target: the pair must stay within half a step of lying all the
         //  way and a turn that changes how it lies drops the clock, so from column to column the ground may go down one
         //  row at the most, and not up)
+        int most[W] = {}; // (a column not known: the highest it can be with the ground going down to the target)
+        for (int c = goalX; c < W; ++c) most[c] = known[c] ? h[c] : std::min(int(ROW_14), most[c - 1] + 1);
+        for (int c = goalX - 1; c >= 0; --c) most[c] = known[c] ? h[c] : std::min(int(ROW_14), most[c + 1] + 1);
         for (int c = 0; c < W; ++c) {
-            ownTop[c] = 2 * (h[c] + 1) + std::min(2, quick(c, h[c]));
+            ownTop[c] = 2 * (most[c] + 1) + (known[c] ? std::min(2, quick(c, h[c])) : 2);
             nearby[c] = true;
             for (int k = c; k != goalX; k += k < goalX ? 1 : -1) {
+                if (!known[k]) continue;
                 const int drop = h[k] - h[k < goalX ? k + 1 : k - 1];
                 if (drop > 1 || drop < 0) nearby[c] = false;
             }
@@ -429,16 +532,17 @@ private:
             const int side = cx - x; // (0: upright)
             const auto lies = [&](int c) {
                 if (c < 0 || c >= W || c + side < 0 || c + side >= W) return false;
-                return h[c] == h[x] && h[c + side] == h[cx] && !field.row14[size_t(c)] && !field.row14[size_t(c + side)];
+                return (!known[c] || (h[c] == h[x] && (tops || !field.row14[size_t(c)]))) &&
+                       (!known[c + side] || (h[c + side] == h[cx] && (tops || !field.row14[size_t(c + side)])));
             };
             for (int c = 0; c < W; ++c) run[c] = false;
             for (int c = x; lies(c); ++c) run[c] = true;
             for (int c = x; lies(c); --c) run[c] = true;
             run[x] = true;
         }
-        noRise = timing.quickRise > 0;
+        noRise = timing.quickRise > 0 && !whole();
         landLock = timing.landThenLock;
-        maxLandings = timing.maxLandings;
+        maxLandings = timing.maxLandings, lockGain = timing.lockGain;
         slowDownTurn = timing.quickDownDrag != 0;
         quickFall = timing.quickFallFrames > 0 ? timing.quickFall : 0;
     }
@@ -468,6 +572,12 @@ private:
         // (Timing::landThenLock: a pair still above where it rests lands in one frame and locks in a later one - but for
         //  the landing that locks it at once, Timing::maxLandings)
         if (landLock && raw > 0 && int(p.landings) + 1 < maxLandings) ++frames;
+        // (Timing::maxLandings: the last landing locks the pair at once, also in the first frame of a move, in which the down
+        //  button does nothing. The landings before it that cost no frame: one with each move, one by the pair's own fall and
+        //  one with each row a floor kick takes the pair up. Timing::lockGain: so does the lock of a pair left lying.)
+        if (!floorLimited && moveLoss[p.x][goalX] > 0 &&
+            (int(p.landings) + std::abs(p.x - goalX) + std::max(0, (1 - raw) / 2) + 2 >= maxLandings ||
+             (p.grounded && p.gain + (int(p.groundFrames) + frames) * natural >= lockGain))) --frames;
         frames = std::max(1, frames);
         // (Timing::turnLockFrames: no lock while a turn's animation runs - of the turn made, and of the one still to
         //  make when the pair is not turned as at the target; not where the first press of a quick turn ends it: turnClears)
@@ -567,9 +677,10 @@ private:
             //  column that is still to come, in such a column.)
             landing = p.owned && nearby[p.x] ? landFrames - int(p.ownFrames) : landFrames - 1 + soonest(p);
         } else {
-            // (from the last landing, which finds the axis in the row it rests in at the target)
-            const bool lies = p.grounded && !p.upper && p.y == restY;
-            landing = lies ? landFrames - int(p.groundFrames) : landFrames - 1 + std::max(1, above(p));
+            // (from the last landing, which finds the axis in the row it rests in at the target; a pair that lies a row above
+            //  it goes on lying through a quick turn in a groove, which takes the axis down)
+            const bool lies = p.grounded && !p.upper && (p.y == restY || (sunk > 0 && goalDir == UP && p.y == restY + 1));
+            landing = lies ? landFrames - (int(p.groundFrames) - int(p.unrested)) : landFrames + std::max(1, above(p));
         }
         return std::max(lock + lockWait, landing);
     }

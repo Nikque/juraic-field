@@ -82,8 +82,18 @@ namespace play {
 //  17: the rules of 5 to 16, and a match of two machines keeps the preview of the garbage as a round on one machine
 //     does, seen `delay` frames late (game/link.h). A replay of a match of two machines of version 16 or before is
 //     played with this; a game of version 16 or before is refused as the other side of a match over a network.
+//  18: the rules of 5 to 17, and the frames from a lock to the next pair as the real game has them: the next pair can be
+//     moved 11 frames after the check that finds nothing or the end of a fall of garbage (Timing::nextFrames), and 1 frame
+//     of the landing at least is waited for after a lock (LOCK_WAIT_FLOOR). With the cancel (Rules::cancel) the next pair
+//     comes a frame later than before. Without it a pair that fell to where it lies and is not torn takes as long as
+//     before, and its chain starts a frame sooner; after one that was moved or turned onto the ground and lay there before
+//     its lock the next pair comes a frame later (PairControl::unrested), after one that lay where it was kicked up from the
+//     floor as many frames later as it lay there (Timing::liftEndsRest), after one that fell and lay before a quick drop a
+//     frame sooner, and after a torn one a frame later, two when it locked in the frame it landed in (Timing::lockLag). A replay
+//     of version 17 or before is played with these; a game of version 17 or before is refused as the other side of a match
+//     over a network.
 // Replays of the versions before 5 are refused, and so is a file that begins with another first word.
-constexpr int TIMING_VERSION = 17;
+constexpr int TIMING_VERSION = 18;
 constexpr int OLDEST_VERSION = 5; // the oldest version that is read
 
 // One choice of an AI seat, and the AI of a seat in a round (name empty = a person, or a replay without AI lines).

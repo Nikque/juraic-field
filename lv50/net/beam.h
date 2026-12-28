@@ -3,25 +3,32 @@
 //
 // ビームは手を決めない。根の方策に割合 share で混ぜるだけで、手は木の訪問で決まる（net/search_impl.h の tree::Guide）。
 //   静か（beam=）：お互いに向かう物が無く、相手が連鎖中でない時。深さ16までに撃てる最大の点（8列の合計）の大きい手。
-//   返し（ans=） ：相手が連鎖中で amin 個以上（既定6）が向かい、こちらはまだ撃っていない時。おじゃまが確定するまでに撃てる点の大きい手。
-//     相殺しきる点の CAP 倍で頭打ちにして8列で足す（1列だけの大当たりより、多くの列で間に合う手を上に）。
-//     幅・深さ・列は同じで、撃つのが間に合う連鎖だけを数える窓（Params::reachFrames）を付ける。
-//     aexact=N：N 個以上の本線が来る時は、来る個数と確定のフレームを Duel を最後まで進めて数え、手ごとの「上回って返せる列の割合」を
-//     over() で木へ渡す（木は fover の重みで根の値に足す）。afull=M なら、M 個未満の時は割合を半分に数える。N 個未満と、静かな時は変わらない。
+//     時刻は、いまの組だけを道の表で数え、2組目からは、まっすぐの道の時間（game/timing.h の表）で数える。
+//   返し（ans=） ：相手が連鎖中で amin 個以上（既定6）が向かい、こちらはまだ撃っていない時。その攻めが降るまでに撃てる個数の大きい手。
+//     相殺しきる個数の CAP 倍で頭打ちにして8列で足す（1列だけの大当たりより、多くの列で間に合う手を上に）。
+//     幅・深さ・列は同じで、時刻・降るおじゃま・相殺を対局の決まりどおりに数える（net/reply.h・net/reply_beam.h）。
+//     aexact=N：N 個以上の本線が来る時は、手ごとの「上回って返せる列の割合」を over() で木へ渡す（木は fover の重みで根の値に足す）。
+//     afull=M なら、M 個未満の時は割合を半分に数える。N 個未満と、静かな時は渡さない。
 // どちらも、その時に見える物（View）だけを使う。1つの Guide は1つの Search に付ける。
 //
-// 時間：1回 約0.28秒の CPU（1スレッド）。根の1回だけで、自分の盤・見える組・窓が同じなら使い回す。
+// 時間（1スレッド）：静かな時は1回 約0.3秒。返しは、多くは数ミリ秒、平均 0.01〜0.05秒、長い局面（要る個数がとても大きい時）で 0.5秒ほど。根の1回だけで、読みに効く物（keyOf）が同じなら使い回す。
 //   bwait=1（既定）：読み終わるまで待つ（時計の止まっている対局器用。答えは何回流しても同じ）。
 //   bwait=0        ：裏のスレッドで読み、終わるまでは混ぜない。木は束の切れ目ごとに late() を見て聞き直す（実時間用）。
 //     3組が見える前（出現の10F前より前）の根では始めない。bknown=2 なら見える2組だけで読むので、前の組の手を決めた直後
 //     （early。つなぎが、次の組の出る姿の見込みを渡す）から始められる。bthreads=本数で、1回の読みを分ける。
 //     裏の読みで例外が出た時（メモリーが足りないなど）は、その局面では混ぜずに進む（late も偽）。failed に数えるので、つなぎが見て合図にする。
+//   bmore=1        ：返しで、窓の先の組が分かっている時（bsee）、答えを渡した後も、別のスレッドで同じ局面を読み続ける（further を始めた時だけ）。
+//     先に、攻めが降るまで（分かっている組の限り）深く。次に、幅を2倍ずつ広げて。読み残しが無くなるか、次の頼みが来るか、木が休むまで。
+//     前の組の続きの読みで残った盤は、幅の外でも残す（reply::Kept）ので、打った手の先を、前に読んだ所から広げる。
+//     手ごとに、見つかった一番多い個数を残し、増えた時だけ渡す（木は fresher() を見て聞き直す）。初めの読みは待たせない。
 #include "ai/agents.h"
+#include "net/reply_beam.h"
 #include "net/search.h"
 #include "net/thread.h"
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <functional>
 #include <memory>
 #include <mutex>
 
@@ -37,7 +44,8 @@ struct Mix {
     int threads = 1;             // ビームのスレッドの数（答えは何本でも同じ）
     int known = BAND;            // ビームに見せる組の数の上限（今の組も数える）
     bool ahead = false;          // bsee：窓の先の組が分かっている時（View::aheadCount）、ビームにも全部見せる
-    int exact = 0;               // aexact：これだけ以上の個数が向かう時、来る個数・こちらの抜け・確定のフレームを、相手の連鎖を最後まで進めて数える（0：切）
+    int exact = 0;               // aexact：これだけ以上の個数が向かう時、上回って返せる見込み（over）を木へ渡す（0：切）
+    bool more = false;           // bmore：返しの答えを渡した後も、次の頼みが来るまで、深く・広く読み続ける
     int full = 0;                // afull：aexact の時、来る個数がこれより少なければ、over() の見込みを半分に数える（少ない量は、返し切れなくても負けとは限らない。0：いつもそのまま）
     bool on() const { return quiet > 0 || answer > 0; }
     // 設定の「名前=値」。自分の名前なら入れて真。
@@ -46,6 +54,7 @@ struct Mix {
         else if (name == "ans") answer = float(x);
         else if (name == "tau") tau = float(x);
         else if (name == "bsee") ahead = x != 0;
+        else if (name == "bmore") more = x != 0;
         else if (name == "bval") chance = x != 0;
         else if (name == "aval") partial = float(x);
         else if (name == "amin") least = int(x);
@@ -66,30 +75,56 @@ struct Counts {
     std::atomic<int64_t> early{0}, earlyHit{0}, earlyMiss{0}; // 先読み（early）を頼んだ数、うち次の自分の根で読む局面が同じだった数・違ったか要らなかった数
     std::atomic<int64_t> earlyDropped{0}; // 先読みのうち、次の自分の根で使う前に、別の先読みに替わった数（捨てた先読み）
     std::atomic<int64_t> failed{0}; // 裏の読みが例外で終わった数
+    std::atomic<int64_t> further{0}, furtherMicros{0}, better{0}, reached{0}, cut{0}; // bmore：続きの読みをした根の数と時間、差し替えた数、読み残しが無くなった根の数、例外でやめた数
 };
 inline Counts counts;
 
 class Guide : public tree::Guide {
-    static constexpr double CAP = 1.3;   // 相殺しきる点の何倍で頭打ちにするか
-    static constexpr int FIRE_AHEAD = 480; // 個数に直す時のレート：平均して約11組先に撃つと見る
-    static constexpr int LAST_PAIR = 45; // 確定の瞬間に手にある組が、まだ撃てる分（ふつうの1手の長さ）
+    static constexpr double CAP = 1.3;   // 相殺しきる個数の何倍で頭打ちにするか
+    static constexpr int WIDEST = 16000;   // 続きの読みの幅の上限（メモリーの限り）
+    static constexpr int FIRE_AHEAD = 480; // 静かな時の点を個数に直すレート：平均して約11組先に撃つと見る
 public:
-    static int GAR(int n) { return int(std::floor(11 * std::log2(1.0 + n))); } // 特徴の目盛り（net/types.h）
+    // どちらの場面か。share 0：使わない。
+    struct Look {
+        float share = 0;
+        bool quiet = true;
+        bool struck = false; // 返し：根で確定している分のほかに、向かって来る物が無い（最初の手の終わりに降る。net/reply.h の Outlook）
+        int need = 0;        // 返し：これだけ作れば、上回って返せる
+        bool exact = false;  // 返し：over を木へ渡す
+    };
     explicit Guide(const Mix& m) : mix_(m), params_(ai::agentParams("lv39ex", ai::Params{})) { params_.beamLastValues = 0; }
 
     Guide(const Guide&) = delete;
     Guide& operator=(const Guide&) = delete;
     ~Guide() override {
-        if (!thread_.joinable()) return;
-        {
-            std::lock_guard<std::mutex> g(lock_);
-            quit_ = true;
+        if (thread_.joinable()) {
+            {
+                std::lock_guard<std::mutex> g(lock_);
+                quit_ = true;
+            }
+            wake_.notify_all();
+            thread_.join();
         }
-        wake_.notify_all();
-        thread_.join();
+        if (further_.joinable()) { // （頼む側のスレッドが終わってから）
+            closing_ = true, ++turn_, ++bell_;
+            bell_.notify_all();
+            further_.join();
+        }
+        delete next_.exchange(nullptr);
     }
     Counts mine; // この Guide の分（どのスレッドから読んでもよい）
     bool late() const override { return late_; }
+    bool fresher() const override { return mix_.more && made_.load(std::memory_order_acquire) != taken_; }
+    void rest() override { asked_.store(false), ++turn_, ++bell_, bell_.notify_one(); }
+    // 続きの読みのスレッドを始める（bwait=0・bmore=1 の時だけ。優先度と置き場は、呼んだ側が付ける）。
+    // lower：そのスレッドの優先度を下げる（真）・戻す（偽）。下げるのは計算の間だけで、受け渡しとメモリーの確保・返しは戻してする（net/thread.h の
+    // Lowered）。始める前に入れる。空：いつも同じ優先度。
+    std::function<void(bool)> lower;
+    bool goesOn() const { return mix_.more && !mix_.wait && mix_.answer > 0; }
+    Thread& further() {
+        if (!further_.joinable()) further_ = Thread([this] { goOn(); });
+        return further_;
+    }
     bool enough(const View& v) const { return beyond(v) || pairs(v) >= mix_.known; }
     bool busy() const override { return running_.load(std::memory_order_acquire); }
     float promise() const override { return promise_; }
@@ -98,21 +133,24 @@ public:
     enum : int { Unused, Reading, Mixed };
     int state() const { return state_.load(std::memory_order_relaxed); }
 
-    // window：この組が出てから window フレームまでに置き終えて撃つ連鎖だけを数える（0：Lv39Ex の窓）。
-    ai::BuildResult read(const View& v, int window = 0) {
+    // 静かな時は、手ごとの本線の点（Lv39Ex のビーム）。返しの時は、手ごとの、攻めが降るまでに作れる個数（net/reply_beam.h の search）。
+    ai::BuildResult read(const View& v, const Look& look) { return read(v, look, params_, reply_); }
+    ai::BuildResult read(const View& v, const Look& look, ai::Params q, reply::Beam& reply) {
         const ai::DuelPlayer& own = v.pub.player[v.seat];
-        ai::Params q = params_;
+        const int known = std::min(pairs(v), q.depth());
         int h[W];
         own.field.heights(h);
         q.beamThirdMax = (q.x3ThirdStrict ? h[DEATH_X] > q.x3ThirdMax : h[DEATH_X] >= q.x3ThirdMax) ? 12 : q.x3ThirdMax; // （ai/pace.h の thirdLimit）
         q.reachClearHeld = q.reach && q.reachClear > 0 && own.scoring.allClear;
-        q.reachFrames = window;
-        // いまの組の時刻は道の表から（ai/setup_speed.h の reachFirstFrames と同じ数え方。まっすぐの方が早ければビームがそちらを使う）。
+        if (!look.quiet) {
+            return reply.search(v, look.need, look.struck, seen(v), known, q, mix_.threads, plenty(look)); // （mix は、CAP 倍から先を同じに数える）
+        }
+        // いまの組の時刻は道の表から（ai/setup_speed.h の reachFirstFrames と同じ数え方）。
         std::array<int, PLACEMENTS> first{};
         for (int id = 0; id < PLACEMENTS; ++id)
             if (const Way way = wayOf(own.field, id, *v.setup); way.check > 0) first[size_t(id)] = way.check + v.setup->timing.nextFrames;
         builder_.reachFirst = first.data();
-        ai::BuildResult r = builder_.search(own.field, seen(v), pairs(v), v.setup->rules, v.setup->timing, q, 1, mix_.threads);
+        ai::BuildResult r = builder_.search(own.field, seen(v), known, v.setup->rules, v.setup->timing, q, 1, mix_.threads);
         builder_.reachFirst = nullptr;
         return r;
     }
@@ -131,27 +169,27 @@ public:
     }
 
     float mix(const View& v, uint32_t open, float (&g)[PLACEMENTS]) override {
-        late_ = false, promise_ = 0;
+        late_ = false, promise_ = 0, asked_.store(true, std::memory_order_relaxed), taken_ = made_.load(std::memory_order_acquire);
         std::fill(std::begin(over_), std::end(over_), 0.0f);
         const Look look = lookAt(v);
         const bool use = look.share > 0 && (!look.quiet || quietOk);
-        const Key key = use ? keyOf(v, look.window) : Key{};
+        const Key key = use ? keyOf(v, look) : Key{};
         if (early_) early_ = false, tick(use && key == earlyKey_ ? &Counts::earlyHit : &Counts::earlyMiss);
-        if (!use) return state_.store(Unused, std::memory_order_relaxed), 0.0f;
-        const Got got = ask(key, v, look.quiet, look.window);
+        if (!use) return ++turn_, state_.store(Unused, std::memory_order_relaxed), 0.0f;
+        const Got got = ask(key, v, look);
         state_.store(got == Got::Ready ? Mixed : Reading, std::memory_order_relaxed);
         late_ = got == Got::Reading;
         if (got != Got::Ready) return 0;
         const bool quiet = look.quiet;
         const ai::BuildResult& r = last_;
-        const double goal = double(look.need) * v.pub.rules->rateAt(v.S + look.land); // 上回るのに要る点（整数どうしの積なので、丸めが無い）
-        const double cap = CAP * look.need * v.pub.rules->rateAt(v.S + look.land), rate = v.pub.rules->rateAt(v.S + FIRE_AHEAD);
+        const double cap = CAP * look.need, rate = v.pub.rules->rateAt(v.S + FIRE_AHEAD);
         const bool twins = v.band[0].axis == v.band[0].child;
-        const uint32_t slower = twins && look.window > 0 ? slowerTwins(v) : 0;
+        const uint32_t slower = twins && !quiet ? slowerTwins(v) : 0;
         const auto beaten = [&](int id) { return (slower >> id & 1) && (open >> tree::twinOf(id) & 1); }; // 同じ盤の速い向きが候補にある
-        // （ぞろ目はビームが番号 0〜10 だけを読む。木が残した方へ渡し、両方残っていれば、同じ速さなら半分ずつ、違えば速い方だけ）
+        // （ぞろ目：静かなビームは番号 0〜10 だけを読むので、木が残した方へ渡す。返しは、向きごとに読んである。
+        //   両方残っていれば、同じ速さなら半分ずつ、返しで速さが違えば速い方だけ）
         const auto worth = [&](int id) -> double {
-            const int k = twins && id >= PLACEMENTS / 2 ? id - PLACEMENTS / 2 : id;
+            const int k = twins && quiet && id >= PLACEMENTS / 2 ? id - PLACEMENTS / 2 : id;
             if (!(open >> id & 1) || !(r.alive >> k & 1)) return -1;
             if (quiet && mix_.chance) {
                 double s = 0;
@@ -162,8 +200,8 @@ public:
             if (beaten(id)) return -1;
             double s = 0;
             for (int q = 0; q < r.told; ++q) {
-                const double points = std::max(0, r.each[q][k]);
-                s += points < goal ? points * mix_.partial : std::min(cap, points);
+                const int made = std::max(0, r.each[q][id]);
+                s += made < look.need ? made * double(mix_.partial) : std::min(cap, double(made));
             }
             return s;
         };
@@ -182,7 +220,7 @@ public:
             for (int id = 0; id < PLACEMENTS; ++id) {
                 if (!(open >> id & 1) || beaten(id)) continue;
                 int n = 0;
-                for (int q = 0; q < r.told; ++q) n += r.each[q][twins && id >= PLACEMENTS / 2 ? id - PLACEMENTS / 2 : id] >= goal;
+                for (int q = 0; q < r.told; ++q) n += r.each[q][id] >= look.need;
                 over_[id] = float(n) / float(r.told) * (look.need <= mix_.full ? 0.5f : 1.0f);
             }
         if (quiet) {
@@ -199,8 +237,9 @@ public:
     void early(const View& v) override {
         if (mix_.wait) return;
         const Look look = lookAt(v);
-        if (!(look.share > 0) || (look.quiet && !quietOk)) return;
-        const Key key = keyOf(v, look.window);
+        if (!(look.share > 0) || (look.quiet && !quietOk)) return void(++turn_);
+        asked_.store(true, std::memory_order_relaxed);
+        const Key key = keyOf(v, look);
         if (!(early_ && key == earlyKey_)) { // （同じ見込みを続けて渡された時は、1回と数える）
             tick(&Counts::early);
             if (early_) tick(&Counts::earlyDropped);
@@ -208,61 +247,36 @@ public:
         early_ = true, earlyKey_ = key;
         if (have_ && key == key_) return;
         std::lock_guard<std::mutex> g(lock_);
-        if (!(ready_ && key == readyKey_)) order(key, v, look.quiet, look.window); // （出来ている物は、使う時に mix が受け取る）
+        if (!(ready_ && key == readyKey_)) order(key, v, look); // （出来ている物は、使う時に mix が受け取る）
     }
 
 private:
-    // どちらの場面か。share 0：使わない。
-    struct Look {
-        float share = 0;
-        bool quiet = true;
-        int land = 0, window = 0; // 向かって来る合計が最初に降り得る（確定する）フレーム（S からの差）、撃つのが間に合う窓
-        double need = 0;          // 向かって来る個数
-        bool exact = false;       // 最後まで進めて数えた
-    };
-    // 新しい手を誰も打たずに、相手の連鎖を最後まで進めて数える。相手の盤に残っている小さい予告は、相手の連鎖が相殺するので「こちらの抜け」に入れない。
-    bool lookExact(const View& v, Look& k) const {
-        const int me = v.seat, him = 1 - me;
-        if (v.pub.player[him].phase != ai::DuelPhase::Check) return false;
-        ai::Duel d = v.pub;
-        const int already = d.player[me].incoming.confirmed;
-        int64_t land = -1, end = v.S + 3000;
-        for (bool done = false; d.state == RoundState::Playing && d.frame < end; d.run(d.frame + 1)) {
-            if (land < 0 && d.player[me].incoming.confirmed > already) land = d.frame - 1;
-            if (!done && d.player[him].phase == ai::DuelPhase::Control) done = true, end = d.frame + 90;
-        }
-        const int coming = d.player[me].incoming.total();
-        if (already * 2 > coming) return false; // （もう大半が確定していて、次の手で降る。前の読みに任せる）
-        if (coming < mix_.exact || d.player[him].incoming.total() > 0 || !d.player[him].chain.chains) return false;
-        k.quiet = false, k.exact = true, k.need = coming + 1;
-        k.land = land >= 0 ? int(land - v.S) : 0, k.window = k.land + LAST_PAIR, k.share = mix_.answer;
-        return true;
-    }
+    static int plenty(const Look& look) { return int(std::ceil(CAP * look.need)); }
     Look lookAt(const View& v) const {
-        if (Look k; mix_.exact > 0 && mix_.answer > 0 && lookExact(v, k)) return k;
-        Feat f;
-        makeFeat(v, f);
+        const reply::Outlook o = reply::outlookOf(v);
         Look k;
-        const int coming = f.side[0][side::total], sent = f.side[1][side::total];
-        const bool chain = f.glob[glob::opChain] != 0;
-        k.quiet = !chain && !coming && !sent;
+        k.quiet = !o.chain && !o.coming && !o.sent;
         if (k.quiet) return k.share = mix_.quiet, k;
-        if (!chain || coming < GAR(mix_.least) || sent > 0) return k;
-        const int t2 = f.side[0][side::landT2], t3 = f.side[0][side::landT3];
-        k.land = std::max(0, std::abs(t2) < 127 ? t2 * 60 / RAW_ONE : t3 * 600 / RAW_ONE);
-        k.share = mix_.answer, k.window = k.land + LAST_PAIR, k.need = std::exp2(coming / 11.0) - 1;
-        return k;
+        if (!o.chain || o.falls) return k;
+        // 本線：相手の上に残っている小さい予告は、相手の連鎖が相殺するので、全部終わった後の個数で見る。
+        k.struck = o.struck();
+        k.exact = mix_.exact > 0 && o.left >= mix_.exact && !o.onHim && o.confirmed * 2 <= o.left;
+        if (!k.exact && (o.coming < mix_.least || o.sent > 0)) return k;
+        k.need = (k.exact ? o.left : o.coming) + 1;
+        return k.share = mix_.answer, k;
     }
     bool beyond(const View& v) const { return mix_.ahead && v.aheadCount > 0; }
     int pairs(const View& v) const { return beyond(v) ? v.aheadCount : std::min(v.bandCount, mix_.known); }
     const Pair* seen(const View& v) const { return beyond(v) ? v.ahead : v.band; }
-    // 読みに要る物（自分の盤・見える組・全消しの権利・窓）だけの要約
-    Key keyOf(const View& v, int window) const {
+    // 読みに要る物だけの要約。静かな時は、自分の盤・見える組・全消しの権利。返しの時は、そのほかに、両席の帳簿と相手の連鎖・端数の点・
+    // レート・降る列の順（根のフレームからの差で入れるので、同じ局面なら同じ鍵）。
+    Key keyOf(const View& v, const Look& look) const {
         env::KeyMixer m;
         const ai::DuelPlayer& own = v.pub.player[v.seat];
-        m.add(uint64_t(ai::fieldKey(own.field)));
-        const int n = pairs(v);
-        m.add(window, n * 2 + int(own.scoring.allClear));
+        env::addField(m, own.field);
+        const int n = goesOn() && !look.quiet ? pairs(v) : std::min(pairs(v), params_.depth()); // （続きの読みは、分かっている組を全部使う）
+        m.add(int(look.quiet) << 1 | int(look.struck), n * 2 + int(own.scoring.allClear));
+        m.add(uint64_t(look.need));
         const Pair* p = seen(v);
         uint64_t word = 0;
         for (int k = 0; k < n; ++k) {
@@ -270,12 +284,26 @@ private:
             if (k % 10 == 9) m.add(word), word = 0; // （64ビットに入るのは10組まで）
         }
         m.add(word);
+        if (!look.quiet) {
+            View bare = v; // （組は上で入れた。先読みの姿と本当の根で、相手の見える組の数は違い得る）
+            std::fill(std::begin(bare.band), std::end(bare.band), Pair{EMPTY, EMPTY});
+            std::fill(std::begin(bare.opPairs), std::end(bare.opPairs), Pair{EMPTY, EMPTY});
+            const Key state = viewKey(bare);
+            m.add(state.a), m.add(state.b);
+            uint64_t columns = 1;
+            if (v.order && (own.incoming.confirmed > 0 || reply::mayDie(v)))
+                for (const uint8_t x : *v.order) columns = columns << 3 | x;
+            m.add(columns), columns = 1;
+            if (v.opOrder)
+                for (const uint8_t x : *v.opOrder) columns = columns << 3 | x;
+            m.add(columns);
+        }
         return m.done();
     }
-    void timed(const View& v, bool quiet, int window, ai::BuildResult& out) {
+    void timed(const View& v, const Look& look, ai::BuildResult& out) {
         const auto t0 = std::chrono::steady_clock::now();
-        out = read(v, window);
-        ++(quiet ? counts.quiet : counts.answer);
+        out = read(v, look);
+        ++(look.quiet ? counts.quiet : counts.answer);
         const int64_t us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
         counts.micros += us;
         for (int64_t m = counts.maxMicros.load(); us > m && !counts.maxMicros.compare_exchange_weak(m, us);) {}
@@ -283,23 +311,24 @@ private:
     void tick(std::atomic<int64_t> Counts::*what) { ++(counts.*what), ++(mine.*what); }
     // Ready：last_ がこの局面の答えになった。Reading：裏で読んでいる。Broken：この局面の読みは例外で終わった（もう頼まない）。
     enum class Got { Ready, Reading, Broken };
-    Got ask(const Key& key, const View& v, bool quiet, int window) {
-        if (have_ && key == key_) return ++counts.reused, Got::Ready;
+    Got ask(const Key& key, const View& v, const Look& look) {
+        if (have_ && key == key_) return improve(), ++counts.reused, Got::Ready;
         if (mix_.wait) {
             have_ = false; // （読みの途中で例外が出た時に、前の答えをこの局面の物にしない）
-            timed(v, quiet, window, last_);
+            timed(v, look, last_);
             return key_ = key, have_ = true, Got::Ready;
         }
         std::lock_guard<std::mutex> g(lock_);
-        if (ready_ && key == readyKey_) return last_ = result_, key_ = key, have_ = true, tick(&Counts::arrived), Got::Ready;
+        if (ready_ && key == readyKey_) return last_ = result_, key_ = key, have_ = true, got_ = 0, improve(), tick(&Counts::arrived), Got::Ready;
         if (broken_ && key == brokenKey_) return Got::Broken;
-        order(key, v, quiet, window);
+        order(key, v, look);
         return Got::Reading;
     }
     // 裏のスレッドに頼む（lock_ を持って呼ぶ）。読んでいる物・待っている物と同じなら何もしない。
-    void order(const Key& key, const View& v, bool quiet, int window) {
+    void order(const Key& key, const View& v, const Look& look) {
         if ((busy_ && key == busyKey_) || (want_ && key == want_->key) || (broken_ && key == brokenKey_)) return;
-        auto job = std::make_unique<Job>(Job{key, v, *v.setup, quiet, window});
+        ++turn_; // （続きの読みは、もう要らない）
+        auto job = std::make_unique<Job>(Job{key, v, *v.setup, look});
         if (!thread_.joinable()) thread_ = Thread([this] { work(); });
         if (want_) tick(&Counts::dropped);
         want_ = std::move(job);
@@ -319,12 +348,18 @@ private:
             job->view.setup = &job->setup, job->view.pub.rules = &job->setup.rules, job->view.pub.timing = &job->setup.timing;
             ai::BuildResult r;
             bool done = false;
+            const bool on = goesOn() && !job->look.quiet && beyond(job->view); // （続きの読みに渡す）
             try {
-                timed(job->view, job->quiet, job->window, r), done = true;
+                if (on) job->kept = reply::Kept(job->view.pub.player[job->view.seat].nextPair - 1);
+                reply_.leaves = on ? &job->kept : nullptr;
+                timed(job->view, job->look, r), done = true;
             } catch (...) { // （外へ抜けると、ゲームごと落ちる）
             }
             g.lock();
-            if (done) result_ = r, readyKey_ = job->key, ready_ = true;
+            if (done) {
+                result_ = r, readyKey_ = job->key, ready_ = true;
+                if (on && !want_ && further_.joinable() && asked_) handOver(*job, r);
+            }
             else brokenKey_ = job->key, broken_ = true, tick(&Counts::failed);
             busy_ = false; // （失敗した時も必ず下ろす。残すと、木の手伝いの1本が休んだままになる）
             running_.store(want_ != nullptr, std::memory_order_release);
@@ -334,13 +369,110 @@ private:
         Key key;
         View view;
         Setup setup;
-        bool quiet;
-        int window;
+        Look look;
+        // 続きの読みに渡す時だけ：初めの答えと、残った盤、読み残し、番号（turn_ がこの番号の間だけ読む）
+        ai::BuildResult first{};
+        reply::Kept kept{};
+        bool deeper = false, wider = false;
+        uint32_t turn = 0;
     };
+
+    // ---- 続きの読み（bmore）
+    // 初めの読みのスレッドが、答えを渡した後に頼む（lock_ を持って呼ぶ）。
+    void handOver(const Job& from, const ai::BuildResult& r) {
+        if (!reply_.deeper && !reply_.wider) return tick(&Counts::reached);
+        try {
+            auto job = std::make_unique<Job>(from);
+            job->first = r, job->deeper = reply_.deeper, job->wider = reply_.wider, job->turn = ++turn_;
+            delete next_.exchange(job.release());
+            ++bell_, bell_.notify_one();
+        } catch (...) {
+            tick(&Counts::cut);
+        }
+    }
+    void goOn() {
+        if (lower) lowerThread = &lower;
+        for (;;) {
+            const uint32_t seen = bell_.load();
+            if (closing_) return;
+            const std::unique_ptr<Job> job(next_.exchange(nullptr));
+            if (!job) {
+                if (!asked_) deep_.release(), kept_ = reply::Kept(), now_ = reply::Kept(); // （木が休む時だけ、置き場を返す。局の間は使い回す）
+                bell_.wait(seen);
+                continue;
+            }
+            tick(&Counts::further);
+            const auto t0 = std::chrono::steady_clock::now();
+            try {
+                if (deepen(*job)) tick(&Counts::reached);
+            } catch (...) { // （メモリーが足りない時など。初めの答えはもう渡してあるので、続きをやめるだけ）
+                tick(&Counts::cut);
+            }
+            const int64_t us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
+            counts.furtherMicros += us, mine.furtherMicros += us;
+        }
+    }
+    // どの手も、どの見本でも、木に渡る値がもう変わらない所（plenty）に届いた。
+    static bool whole(const ai::BuildResult& r, const Look& look) {
+        for (int q = 0; q < r.told; ++q)
+            for (int id = 0; id < PLACEMENTS; ++id)
+                if (r.each[q][id] >= 0 && r.each[q][id] < plenty(look)) return false;
+        return true;
+    }
+    // 真：読み残しが無くなった。
+    bool deepen(Job& job) {
+        job.view.setup = &job.setup, job.view.pub.rules = &job.setup.rules, job.view.pub.timing = &job.setup.timing;
+        deep_.turn = &turn_, deep_.mine = job.turn, deep_.held = &kept_; // （控えを使うのは1段目だけ：見つけた物は best に入り、後の段は幅で広がる）
+        const int root = job.view.pub.player[job.view.seat].nextPair - 1;
+        if (root < kept_.first) kept_.begin(root); // （次の局）
+        kept_.add(job.kept);
+        if (whole(job.first, job.look)) return true;
+        ai::Params q = params_;
+        q.beamDepth = std::max(params_.depth(), pairs(job.view));
+        ai::BuildResult best = job.first;
+        bool wider = job.wider, deeper = job.deeper;
+        for (bool same = deeper && q.depth() > params_.depth();; same = false) { // same：幅はそのままで、深くするだけ
+            if (!same && !wider) return !deeper;
+            if (!same && (q.beamWidth *= 2) > WIDEST) return false;
+            if (deep_.held) now_.begin(root);
+            deep_.leaves = deep_.held ? &now_ : &kept_;
+            ai::BuildResult r;
+            {
+                const Lowered low;
+                r = read(job.view, job.look, q, deep_);
+            }
+            if (deep_.halted) return false;
+            if (deep_.held) std::swap(kept_, now_), deep_.held = nullptr, q.beamWidth = std::clamp(deep_.most / 2, q.beamWidth, WIDEST); // （次の段は、残した盤より広く）
+            wider = deep_.wider, deeper = deep_.deeper;
+            if (!add(best, r, plenty(job.look))) continue;
+            if (whole(best, job.look)) wider = deeper = false;
+            {
+                std::lock_guard<std::mutex> g(bestLock_);
+                best_ = best, bestKey_ = job.key, bestNo_ = made_.load(std::memory_order_relaxed) + 1;
+            }
+            made_.store(bestNo_, std::memory_order_release);
+        }
+    }
+    // 手ごと・見本ごとに、多い方を残す（どの読みで見つけた並びも、同じ列で本当に撃てる）。cap から先は同じと見る。真：増えた物がある。
+    static bool add(ai::BuildResult& to, const ai::BuildResult& r, int cap) {
+        bool more = false;
+        for (int q = 0; q < r.told; ++q)
+            for (int id = 0; id < PLACEMENTS; ++id)
+                if (r.each[q][id] > to.each[q][id] && to.each[q][id] < cap) to.sum[id] += r.each[q][id] - std::max(0, to.each[q][id]), to.each[q][id] = r.each[q][id], more = true;
+        return more;
+    }
+    // last_ の局面の、続きの読みで増えた答えがあれば、差し替える。
+    void improve() {
+        if (!mix_.more) return;
+        std::unique_lock<std::mutex> g(bestLock_, std::try_to_lock);
+        if (!g) return void(--taken_); // （待たない。次の試行の合間に、もう一度聞かれる）
+        if (bestNo_ != got_ && bestKey_ == key_) last_ = best_, got_ = bestNo_, tick(&Counts::better);
+    }
 
     Mix mix_;
     ai::Params params_;
     ai::Builder builder_;
+    reply::Beam reply_;
     ai::BuildResult last_;
     Key key_;
     bool have_ = false, late_ = false;
@@ -358,6 +490,19 @@ private:
     bool ready_ = false, busy_ = false, broken_ = false, quit_ = false;
     std::atomic<bool> running_{false}; // 裏の読みが残っているか（want_ か busy_）。錠を取らずに見るための写し
     Thread thread_;
+    // 続きの読み。taken_・got_ は木の持ち主だけが触る。best_・bestKey_・bestNo_ は、続きのスレッドだけが書き、
+    // bestLock_ で守る（木は、取れなければ待たない）。
+    reply::Beam deep_;  // 続きの読み（kept_ と同じく、続きのスレッドだけが触る）
+    reply::Kept kept_, now_; // 続きの読みで残った盤の控え（now_ は、読んでいる間の書く所）
+    std::atomic<Job*> next_{nullptr};
+    std::atomic<uint32_t> turn_{0}, bell_{0}, made_{0}; // 続きを読んでよい番号、頼みが来た合図、出来た答えの番号
+    std::atomic<bool> closing_{false}, asked_{false};   // asked_：木が動いていて、差し替えを受け取れる
+    uint32_t taken_ = 0, got_ = 0; // 直前の mix の時に見た made_、last_ に入れた答えの番号（0：初めの答え）
+    uint32_t bestNo_ = 0;
+    std::mutex bestLock_;
+    ai::BuildResult best_;
+    Key bestKey_;
+    Thread further_;
 };
 
 // 設定が使う物なら、木の設定に付ける（Search を作る直前に呼ぶ）。

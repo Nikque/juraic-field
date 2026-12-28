@@ -2,6 +2,7 @@
 // Lv50 の本体を読み込む部分。lv50_engine.cpp（アプリの中の対戦）と lv50_seat.cpp（実機モード）だけが使う。
 #include "../ai/agents.h"
 #include "lv50.h"
+#include "lv50_lend.h"
 #include "net/net_agent.h"
 #include <algorithm>
 #include <charconv>
@@ -25,10 +26,18 @@ namespace fs = std::filesystem;
 struct Prepared {
     seat::Config config;
     std::string settings, about;
+    std::shared_ptr<Lender> lender; // 評価器の大きい置き場（スレッドごとの置き場と、共有の覚え）を貸し出す
 };
+inline constexpr std::chrono::seconds KEEP{30}; // どの席にも貸していない間がこれだけ続いたら、大きい置き場を返す
 // tables：道の表の置き場。settings：席の設定。
 std::shared_ptr<const Prepared> load(const fs::path& tables, const fs::path& weight, const std::string& settings);
 std::shared_ptr<const Prepared> prepared();
+// 席に渡す設定：評価器は、席が（考えるスレッドまで全部）無くなるまでの札を兼ねる。
+inline seat::Config seatConfig(const Prepared& p) {
+    seat::Config config = p.config;
+    if (p.lender) config.room.evaluator = std::shared_ptr<net::Evaluator>(p.lender->lend(), p.config.room.evaluator.get());
+    return config;
+}
 
 inline void configure(Prepared& p, const fs::path& weight) {
     // 木を分ける本数（threads=）と置き場の希望（cpus=0:2:4）は、設定の作り手の外で渡す。

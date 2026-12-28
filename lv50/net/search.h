@@ -51,6 +51,12 @@ struct Decision {
     int64_t evals = 0, batches = 0, collisions = 0, terminal = 0, deadMoves = 0, hitMax = 0, depthSum = 0, nodes = 0;
 };
 
+// 相手の空中の組の、いま見えている姿から分かる事（net/rival_reach.h）。
+struct RivalNow {
+    std::array<int64_t, PLACEMENTS> check{}; // 置き方ごとの、一番早い確かめのフレーム（絶対の番号。0：置けない）
+    std::array<float, PLACEMENTS> share{};   // 置き方ごとの、割合の倍率
+};
+
 // 根の相手が組を操作中の時、その組が出た瞬間の相手の View（分かっていれば）。相手の置き先は、その節の統計で引く。
 struct Root {
     World world;           // seat の組がちょうど出た所
@@ -58,6 +64,17 @@ struct Root {
     bool rivalInAir = false;
     View rivalView;        // rivalInAir の時だけ
     bool rivalKnown = false; // false：操作中だが、出た瞬間の姿を知らない（今の View から近い物を作る）
+    // 相手の組が操作中の時の、相手の手の時刻（木が slack で読む時だけ使う）。
+    // 相手が道の表より何フレームまで遅れて打ったか（env::Lateness。-1：まだ分からない）と、それを測れた組の数。
+    // 置き先は1つも外さず、今までのどの組よりも遅くないと打てない置き方の割合を、1 /（組の数 + 1）倍に下げる（次の1組が、今までで一番遅くなる見込み）
+    int rivalDelay = 0, rivalPairs = 0;
+    // 相手の組が最後に手元に見えていたのは、World の今（d.frame − 1）の何フレーム前か：それより前には固定していない。-1：今の次のフレームまで見えている
+    int rivalBehind = 0;
+    // rivalBehind が env::HELD_LAST 以上の時（今までに、もう確かめが過ぎた手があり得る時）に要る：相手の組が最後に見えていたフレームの前まで済ませた姿
+    // （d.frame ＝ 今 − rivalBehind）。自席が今までに置いた手は、置いてある
+    std::optional<World> past;
+    // 実機モードの「相手の入力の読み取り」が入の時だけ：手の時刻をこれより早くは数えず、割合は rivalDelay の決まりの代わりに、これで下げる。空：今までどおり
+    std::optional<RivalNow> rivalNow;
 };
 
 class Search {

@@ -270,7 +270,7 @@ struct Versus {
         if (live && s.aiThreads > 0) params.searchThreads = s.aiThreads;
         // On a slower machine the searches are cut short rather than the pair kept waiting: they stop
         // 180 ms after the choice was begun at the latest, and early enough for the choice to be made before
-        // the frame its pair appears in (ai/params.h thinkSpare; the choice begins in the first of the 10 frames
+        // the frame its pair appears in (ai/params.h thinkSpare; the choice begins in the first of the 11 frames
         // before the pair). (Not in a self-test: there the buttons must not depend on the machine.)
         // (with aiLead: what is left 20 ms before the pair, if that is less)
         if (live) params.thinkBudget = liveThinkBudget(s.aiLead, s.aiBudget);
@@ -320,6 +320,12 @@ struct Versus {
             }
         }
 #endif
+    }
+    // The match is left: Lv50 is let go of, with the large memory it thinks in (another AI stays until the next match
+    // seats its own).
+    void leave() {
+        for (int i = 0; i < 2; ++i)
+            if (chance[i]) agent[i].reset(), chance[i].reset();
     }
     void startMatch(const Settings& s, uint64_t seed) {
         seeds = Rng(seed);

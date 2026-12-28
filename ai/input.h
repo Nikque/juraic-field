@@ -401,11 +401,12 @@ public:
                 if (boardRejections) ++*boardRejections;
                 continue;
             }
-            // (the search counts to the end of the landing; with a split, to the lock and lockWait after it)
+            // (the search counts to the end of the landing; with a split, to the lock and lockWait after it, a frame more for a
+            //  pair that locks as it comes to rest: Timing::lockLag)
             const bool split = placed.split > 0;
             Timing objective = timing;
-            if (split) objective.landFrames = timing.lockWait;
-            const int fixedTime = split ? timing.lockToCheck(placed.split, placed.lockY) - timing.lockWait : timing.checkFrames;
+            if (split) objective.landFrames = timing.lockWait + timing.lockLag(0);
+            const int fixedTime = split ? timing.lockToCheck(placed.split, placed.lockY, 1) - timing.lockWait : timing.checkFrames;
             const int limit = best - fixedTime - 1;
             if (limit <= 0 || quickest.estimate(field, from, where, objective, rules.speedPercent) > limit) continue;
             quickest.maxStates = stateLimit;
@@ -602,7 +603,7 @@ private:
     }
 
     struct PathTiming {
-        int check = 0; // Frames through the landing animation, before checking for a chain.
+        int check = 0; // Frames through the landing animation, before checking for a chain (as the ways are compared: FastestSearch::after).
         int soft = 0;
     };
     static PathTiming pathTiming(const GameField& field, PairControl control, Placement target, const PlaceResult& drop,
@@ -615,7 +616,7 @@ private:
         }
         if (!control.locked || control.x != target.x || control.dir != target.dir) return {};
         // The same settled field has the same waves and next-pair delay.
-        return {path.frames() + timing.lockToCheck(drop.split, drop.lockY, restedFrames(control, timing)), soft};
+        return {path.frames() + (drop.split ? timing.lockToCheck(drop.split, drop.lockY, restedFrames(control, timing)) : FastestSearch::after(control, timing) + timing.checkFrames), soft};
     }
 
     static constexpr int MAX_FRAMES = 600;

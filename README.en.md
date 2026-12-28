@@ -178,7 +178,7 @@ During a match, the number won is shown between the two fields: up to five as a 
 - During a match, the win chance as Lv50 reads it is shown between the two fields.
   - The number is the win chance from the side of Lv50 when it last chose a placement. Below it is the number of searches made for that move.
   - The graph is the win chance through the round. Above the middle line Lv50 is ahead; below it the opponent is ahead.
-- It thinks all the time during a match. It uses one CPU thread fewer than the number of physical cores, up to about 12 (on Android, up to half the number of cores). With more cores it reads deeper. It uses about 0.7 to 1.3 GB of memory, more with more threads, until the game is closed.
+- It thinks all the time during a match. It uses one CPU thread fewer than the number of physical cores, up to about 12 (on Android, up to half the number of cores). With more cores it reads deeper. It uses more memory with more threads, about 0.6 GB with 2 and about 1.7 GB with 12, and gives it back about 30 seconds after the match is left.
 - On Windows and Linux it needs the folder `lv50` next to the executable. Without it Lv39Ex plays instead. On macOS and Android it is inside the application.
 
 ## Juraic playing 2P of the real game (Windows, a trial)
@@ -190,10 +190,11 @@ During a match, the number won is shown between the two fields: up to five as a 
 - With keys as the input, the real game's window is brought to the front when Juraic sends the keys for its pair.
 - During a round, the window of Juraic Field takes no key but Esc. Pressing Esc twice within two seconds stops the mode.
 - 盤面の取得方法 defaults to メモリ読み取り（キャンセルなし）. Choosing Ex in the default memory mode switches to メモリ読み取り（キャンセルあり）. Screen capture also supports Ex. Screen capture holds each tap for two frames and accepts a faster route only if a one-frame input delay still lands the pair at the same position and orientation.
+- On the real game's screen of the characters, the character of 2P is picked and confirmed automatically, always the same one; when the cursor cannot be read, it stays with the character of that moment.
 - 入力方式 defaults to キー（スキャンコード）. Assign a keyboard to the 2P side in the real game.
 - The kind and the level of the AI can be changed on that screen. Each time it opens, they start from those of the 2P side in the settings.
 - You can choose Lv50 as well. It plays with メモリ読み取り（キャンセルあり）, and the screen shows the win chance as [Lv50](#lv50) reads it. When you change to Lv50 after the play has begun, Lv50 plays from the next time you begin.
-- 先の組の読み取り, 乱数の種の読み取り and 相手の入力の読み取り are オフ (off) by default. When they are on, the AI also uses what the real game does not show on its screen.
+- 先の組の読み取り, 乱数の種の読み取り and 相手の入力の読み取り are オフ (off) by default. When they are on, the AI also uses what the real game does not show on its screen. Only Lv50 uses 相手の入力の読み取り.
 - Install the [ViGEmBus driver](#installing-the-virtual-pad-driver-vigembus) if you select 仮想パッド (virtual pad). In Steam, set Steam Input to disabled for the real game (Properties → Controller): more of the inputs then reach its next frame.
 - The following parts for investigating bugs are built only with `JURAIC_REALGAME_DEBUG=ON` in CMake. The released packages do not have them.
   - The record of each reading, written to `realgame\<date and time>` next to the executable. It can exceed 2 GB in one session.

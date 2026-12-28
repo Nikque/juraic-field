@@ -46,6 +46,9 @@
 //   見えている組が、ビームに見せる数（bknown）に足りない時も渡さない（次の根の読みと必ず違い、外れた読みが本当の読みを待たせる）。
 //   空中で足りる数が見えたら、その時に根を替える所（aim）で、今の姿から作って渡す。
 //   手を決めた後に相手が新しく置いた（撃った）時も、同じ所で今の姿から作り直す（againAhead）。
+// 相手の窒息がもう決まっている組（設定の calmend=1。real/last_moves.h）：何も消えない手だけから、いつもの順で選ぶ（calm）。自分へおじゃまが向かっている時と、
+//   見えている組を消さずに打ち続けられない時は、ふつうに選ぶ。答えの勝率が calmLine 以上の組だけ、1回判じる（下回る組は判じない）。
+//   空中で手を替える所も、その組の間は同じ手の中から選ぶ。
 // World の作り方は WorldSource で差し替える（実機は別のヘッダー、対戦器は DuelWorldSource）。
 //
 // Lv39Ex へ戻す合図：fallback()。戻す配線はしない（呼ぶ側の仕事）。戻す時は suspend() で考える糸を止める。
@@ -58,6 +61,7 @@
 #include "ai/agents.h"
 #include "button_plan.h"
 #include "net/net_agent.h" // （NetAgent そのものは使わない。評価器の名前と道の表を同じ物にする）
+#include "real/last_moves.h"
 #include "real/think_room.h"
 #include <cerrno>
 #include <chrono>
@@ -85,8 +89,13 @@ struct WorldSource {
     virtual void watch(const ai::Observation& /*o*/, const Setup& /*setup*/) {}
     // o の時点の World。pairs は World が指す組の写し（World より長く持つのは呼ぶ側）。false：作れない。
     virtual bool world(const ai::Observation& o, const Setup& setup, std::vector<Pair>& pairs, World& out) = 0;
-    // root.world と root.seat を埋めた後に、相手が空中の時の見え方を足す。
+    // root.world と root.seat を埋めた後に、相手が空中の時の見え方と、相手の手の時刻（Root::rivalDelay・rivalPairs・rivalBehind・past）を足す。
     virtual void rival(Root& /*root*/) {}
+    // いま見えている相手の組が、席のフレーム（観測の frame）の何フレーム前の姿か。組が出る所まで先へ進めた根は、作った時より2フレーム以上増えたら渡し直す
+    // （1フレームの分は、rival が見込んである）。
+    virtual int behind() const { return 0; }
+    // 最後に作った根の相手の空中の組の、いま見えている姿から分かる事（実機モードの「相手の入力の読み取り」が入の時だけ。偽：無い）。
+    virtual bool rivalNow(RivalNow& /*now*/) { return false; }
     // 標本で動く席の作り手（実機）：最後に届いた標本の通し番号（-1：標本は無い）と、その自席の時計。
     struct Fed {
         int64_t serial = -1, tick = 0;
@@ -102,7 +111,7 @@ public:
     void startRound(int seat, uint64_t seed) override {
         me_ = seat, seed_ = seed;
         for (Seat& s : seats_) s = Seat{};
-        rivalViewAt_ = -1;
+        rivalViewAt_ = -1, late_ = {};
     }
     void watch(const ai::Observation& o, const Setup& setup) override {
         for (int i = 0; i < 2; ++i) {
@@ -118,6 +127,7 @@ public:
         }
         // 相手の組がこのフレームに出る：その時の相手から見える姿を控える。
         const int other = 1 - o.me;
+        late_.see(o, other, setup), frame_ = o.frame;
         const Player& q = o.player[other];
         if (q.phase == Phase::Next && q.wait == 1 && !q.field.dead() && o.tsumo.known(q.nextPair)) {
             std::vector<Pair> pairs;
@@ -159,6 +169,8 @@ public:
         root.rivalInAir = true;
         root.rivalKnown = rivalViewAt_ >= 0 && rivalViewAt_ == q.spawnFrame;
         if (root.rivalKnown) root.rivalView = rivalView_;
+        // （組が出る所まで先へ進めた根は、そこまで相手の固定が見えなかった時の物。まだ進めていない根では、今のフレームの分も見えている）
+        root.rivalDelay = late_.most(), root.rivalPairs = late_.pairs(), root.rivalBehind = int(std::min<int64_t>(0, root.world.d.frame - 1 - frame_));
     }
 
 private:
@@ -170,7 +182,8 @@ private:
     };
     Seat seats_[2];
     View rivalView_;
-    int64_t rivalViewAt_ = -1;
+    int64_t rivalViewAt_ = -1, frame_ = 0;
+    env::Lateness late_;
     int me_ = 0;
     uint64_t seed_ = 0;
 };
@@ -213,6 +226,7 @@ struct PairLog {
     int32_t restMillis = 0, roots = 0, frames = 0; // frames：間のフレーム
     int32_t earlyDropped = 0; // 前の組の決定からの間に捨てた先読み（別の先読みに替わった）
     int32_t beam = 0;         // 決めた時の返しのビーム：0 使わない場面、1 まだ読んでいた、2 混ざっていた、3 決める時は読んでいたが、空中の読み足しの間に混ざった
+    int32_t calm = 0;         // 相手の窒息が決まっていて、何も消えない手だけから選んだ（1：いつもの手と同じ、2：違う手）
 };
 
 struct Stats {
@@ -242,6 +256,8 @@ struct Stats {
     int64_t steers = 0, steerCut = 0, steerNone = 0, steerMicros = 0, steerFilled = 0;
     int64_t earlyHit = 0, earlyMiss = 0, earlyDropped = 0; // 返しの先読み：次の組の根で使えた、外れた、使う前に捨てた（別の先読みに替わった）
     int64_t spawnChecks = 0, spawnRemade = 0, spawnTrued = 0; // 出る前の照らし合わせ：比べた数、違ったので根を渡し直した数、World の自席の盤を見えている盤に合わせた数
+    // 相手の窒息が決まっているか（calmend）：判じた組、決まっていた組、うち消えない手だけから選んだ組、いつもと違う手になった組、上限で打ち切った組、判じに使った時間の合計と最大
+    int64_t calmAsked = 0, calmCertain = 0, calmUsed = 0, calmTurned = 0, calmCut = 0, calmMicros = 0, maxCalmMicros = 0;
     int64_t aheadAgain = 0; // 相手が新しく置いた後や、先に読む根で、先読みの姿を今の姿から作り直して付けられた数
     // 予測との比べ：[0] 比べた数、[1] 違った数
     int64_t lockFrame[2]{}, lockBoard[2]{}, spawnFrame[2]{}, spawnBoard[2]{}, attackedFrame[2]{}, attackedBoard[2]{}, randomColumns[2]{};
@@ -271,6 +287,10 @@ struct Config {
     float airCost = 0.001f;  // 失う1フレームの損（勝率。同じ手を遅らせて読んだ値の差から）
     int airStates = 600;     // 替える手への道を探す上限（操作の糸の中なので、手を決める時の states より小さくする）
     int64_t steerMicros = -1; // 空中の引き直しの道探しを、探し始めから何マイクロ秒で打ち切るか（1つの標本ごと。0：しない。負：実時間の席は STEER_MICROS、時計を止めた試験は0）
+    bool calmEnd = false;    // 相手の窒息が決まっている間は、何も消えない手だけから選ぶ（文字列の calmend）
+    float calmLine = 0.99f;  // 答えの勝率がこれより低い組は、判じない
+    int calmSteps = 12000;   // その判じで、相手の手を進めてみる数の上限（1組ごと）
+    int64_t calmMicros = 4000; // 同じく、時間の上限（時計を止めた試験では使わない）
     int64_t slowMicros = 12000;
     int states = ai::FASTEST_READ_STATES;
     beam::Mix mix;             // 返しのビーム（ans・aexact ほか）。room.extra.guide は入れない（席が作る）
@@ -329,16 +349,17 @@ constexpr int WHOLE_WAIT = 2000000;
         // ビーム
         {"beam", false, 0, 1}, {"ans", false, 0, 1}, {"tau", false, 1e-6, ANY}, {"bval", true, 0, 1}, {"aval", false, 0, ANY}, {"amin", true, 0, 100000},
         {"aexact", true, 0, 100000}, {"afull", true, 0, 100000}, {"bwait", true, 0, 1}, {"bthreads", true, 1, 1}, // （2本目からのスレッドには優先度を付けられない）
-        {"bknown", true, 1, BAND}, {"bsee", true, 0, 1},
+        {"bknown", true, 1, BAND}, {"bsee", true, 0, 1}, {"bmore", true, 0, 1},
         // 席だけの物（木とビームの作り手には渡さない）：空中の読み足し
         {"see", true, 0, 1}, {"air", true, 0, 30}, {"airline", true, 1, 100000000}, {"airgap", false, 0, 1}, {"aircost", false, 0, 1}, {"airstates", true, 1, 10000000},
+        {"calmend", true, 0, 1}, // 席だけの物：相手の窒息が決まっている間の手選び
     };
     const auto no = [&](const std::string& why) { return error = why, false; };
     std::set<std::string> given;
     size_t at = text.find(',');
     const std::string evaluator = text.substr(0, at);
     std::string rest = evaluator; // 木とビームの作り手に渡す分
-    Config air;                   // （air… の5つだけを使う）
+    Config air;                   // （席だけの物の置き場）
     if (evaluator.rfind("pool:", 0) == 0) return no("席では pool: を使わない（葉の本数は Config::room.threads。pool: のスレッドには優先度と置き場が付かない）");
     while (at != std::string::npos) {
         const size_t comma = text.find(',', at + 1);
@@ -362,6 +383,7 @@ constexpr int WHOLE_WAIT = 2000000;
             (!known->whole && v != 0 && float(v) == 0))
             return no("範囲の外の値（黙って丸められる）：" + part);
         if (name == "see") air.see = v != 0;
+        else if (name == "calmend") air.calmEnd = v != 0;
         else if (name == "air") air.airRead = int(v);
         else if (name == "airline") air.airLine = int(v);
         else if (name == "airgap") air.airGap = float(v);
@@ -381,7 +403,7 @@ constexpr int WHOLE_WAIT = 2000000;
     };
     if (!needs({"tau", "bwait", "bthreads", "bknown"}, m.on(), "beam か ans") || !needs({"amin", "aexact", "aval"}, m.answer > 0, "ans") ||
         !needs({"afull"}, m.answer > 0 && m.exact > 0 && x.over > 0, "ans と aexact と fover") ||
-        !needs({"bval"}, m.quiet > 0, "beam") ||
+        !needs({"bval"}, m.quiet > 0, "beam") || !needs({"bmore"}, m.answer > 0 && m.ahead, "ans と bsee") ||
         !needs({"fover"}, m.answer > 0 && m.exact > 0, "ans と aexact") ||
         !needs({"fbonus"}, x.final == 3 && (m.quiet > 0 || (m.answer > 0 && x.back < 0)), "final=3 と、fbonus が使われるビーム") ||
         !needs({"fease"}, x.final == 3 && m.on() && x.lcb > 0, "final=3 とビームと lcb > 0") ||
@@ -398,6 +420,7 @@ constexpr int WHOLE_WAIT = 2000000;
     config.room.cap = given.count("pcap") ? parsed.ponderCap : WHOLE_WAIT; // （書いてなければ、時間いっぱい読む）
     config.states = parsed.states;
     config.mix = parsed.mix;
+    config.calmEnd = air.calmEnd;
     config.see = air.see, config.airRead = air.airRead, config.airLine = air.airLine, config.airGap = air.airGap, config.airCost = air.airCost, config.airStates = air.airStates;
     config.parsed_ = true;
     error.clear();
@@ -423,11 +446,16 @@ template struct WorkMember<&beam::Guide::work>;
 } // namespace peek
 
 // スレッドに、木と同じ優先度と、木の置き場（希望。並び全部）を付ける。priority は付いた後に読み返した値。
+#if defined(_WIN32)
+inline int threadLevel(room::Priority level) {
+    static constexpr int LEVEL[] = {THREAD_PRIORITY_IDLE, THREAD_PRIORITY_LOWEST, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL, THREAD_PRIORITY_ABOVE_NORMAL};
+    return LEVEL[int(level)];
+}
+#endif
 inline bool placeThread(Thread& thread, room::Priority level, const std::vector<int>& cpus, int& priority) {
 #if defined(_WIN32)
-    static constexpr int LEVEL[] = {THREAD_PRIORITY_IDLE, THREAD_PRIORITY_LOWEST, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL, THREAD_PRIORITY_ABOVE_NORMAL};
     const HANDLE h = static_cast<HANDLE>(thread.native_handle());
-    bool ok = SetThreadPriority(h, LEVEL[int(level)]) != 0;
+    bool ok = SetThreadPriority(h, threadLevel(level)) != 0;
     if (!cpus.empty()) {
         std::vector<ULONG> ids;
         ULONG bytes = 0;
@@ -445,7 +473,7 @@ inline bool placeThread(Thread& thread, room::Priority level, const std::vector<
         ok = ids.size() == cpus.size() && SetThreadSelectedCpuSets(h, ids.data(), ULONG(ids.size())) != 0 && ok;
     }
     priority = GetThreadPriority(h);
-    return ok && priority == LEVEL[int(level)];
+    return ok && priority == threadLevel(level);
 #else
     (void)thread, (void)level, (void)cpus, (void)priority; // （Windows 以外では付けない）
     return true;
@@ -454,7 +482,7 @@ inline bool placeThread(Thread& thread, room::Priority level, const std::vector<
 
 // 仕事がまだ無い間にビームの糸を起こし、優先度を付けてから木に渡す。
 // Guide は自分の糸を再利用し、破棄時は起こして join する。
-inline void startBeam(beam::Guide& guide, const room::Config& config, Stats& stats) {
+inline void startBeam(beam::Guide& guide, const room::Config& config, Stats& stats, bool further) {
     Thread& thread = beamThread(peek::BeamThread{}, guide);
     thread = Thread([&guide] { beamWork(peek::BeamWork{}, guide); });
     int priority = 0;
@@ -465,6 +493,12 @@ inline void startBeam(beam::Guide& guide, const room::Config& config, Stats& sta
         stats.beamPriority = priority;
     }
     if (!ok) throw std::runtime_error("ビームに木と同じ優先度・置き場を付けられない");
+    // 続きの読みは、計算の間だけ、木の手伝いと同じく1段低くする（Idle までは下げない）。時計を止める試験では使わない。
+    if (!further || !guide.goesOn()) return;
+#if defined(_WIN32)
+    guide.lower = [level = threadLevel(room::Priority(std::max(1, int(config.priority) - 1)))](bool low) { SetThreadPriority(GetCurrentThread(), low ? level : THREAD_PRIORITY_NORMAL); };
+#endif
+    if (!placeThread(guide.further(), config.priority, config.cpus, priority)) throw std::runtime_error("返しの続きの読みに優先度・置き場を付けられない");
 }
 
 // ---- 失敗を返す置き方（net/world_impl.h の putWay は、置けない手で終了する） ---------------------------------------
@@ -472,7 +506,7 @@ inline void startBeam(beam::Guide& guide, const room::Config& config, Stats& sta
 inline bool putChecked(World& w, int seatIndex, int id) {
     const ai::DuelPlayer& p = w.d.player[seatIndex];
     if (id < 0 || id >= PLACEMENTS || p.phase != ai::DuelPhase::Control || p.spawnFrame < 0) return false;
-    const Way way = envWayOf(p.field, id, *w.setup, true);
+    const Way way = wayOf(p.field, id, *w.setup);
     if (way.check <= 0) return false;
     putWay(w, seatIndex, id, env::notBefore(way, p.spawnFrame, w.d.frame - 1));
     return true;
@@ -601,7 +635,7 @@ public:
         room::Config rc = config_.room;
         rc.extra = beam::attach(rc.extra, config_.mix); // （席ごとに1つ。1つの Guide は1つの Search に付ける）
         beam_ = std::static_pointer_cast<beam::Guide>(rc.extra.guide);
-        if (beam_ && !config_.mix.wait) startBeam(*beam_, rc, *config_.stats);
+        if (beam_ && !config_.mix.wait) startBeam(*beam_, rc, *config_.stats, !config_.stoppedClock);
         room_ = std::make_unique<room::ThinkRoom>(std::move(rc));
     }
     ~NetSeat() override { finish(); }
@@ -612,7 +646,7 @@ public:
         ++game_;
         room_->clear();
         room_->resume();
-        chosen_ = chosenPair_ = -1;
+        chosen_ = chosenPair_ = calmPair_ = -1;
         choiceWorldValid_ = false;
         lv39_.reset();
         roundSeed_ = seed;
@@ -631,7 +665,7 @@ public:
         missed_ = 0, recovered_ = metPair_ = nextFor_ = -1, waited_ = 0, nextAt_ = -1, airPair_ = -1, airLeft_ = 0, wayPair_ = -1, checked_ = 0;
         loosePair_ = -1, nextCount_ = 0, airWay_ = AirWay{}, aheadValid_ = aheadShort_ = aheadAgain_ = false;
         reading_ = false, try_ = AirTry{}, steer_ = Steer{}, shown_ = Shown{};
-        olderTicket_ = 0, olderIncoming_ = 0, olderStale_ = false;
+        olderTicket_ = 0, olderIncoming_ = 0, olderStale_ = false, postedBehind_ = 0, postedAhead_ = false, postedRival_.reset(), postedAt_ = 0;
         foreseen_ = postedMark_ = room::Mark{}, foreseenIncoming_ = 0, comparedPair_ = -1, comparedStage_ = 0;
         if (beam_) beamFailed_ = beam_->mine.failed, beamSeen_ = beamCounts();
         uint64_t mixed = seed * 0x9E3779B97F4A7C15ull + uint64_t(seatIndex);
@@ -728,6 +762,7 @@ protected:
         int id = -1;
         From from = From::Lowest;
         choiceWorldValid_ = false;
+        calmPair_ = -1, calmMark_ = 0;
         nextCount_ = 0, readOut_ = false, answerTicket_ = 0;
         int32_t trials = 0, carried = 0;
         bool rooted = false;
@@ -753,6 +788,8 @@ protected:
                     chosenMark = mark;
                     read();
                     id = pickAnswer(mark, w.d.player[me].field, legal, from, trials, carried);
+                    if (config_.calmEnd && id >= 0 && answerValue_ >= config_.calmLine) calm(w, me, legal);
+                    if (calmPair_ >= 0) id = calmChoice(id, mark, w.d.player[me].field, pair, from, trials, carried);
                 }
             }
         } catch (const std::exception& e) {
@@ -763,7 +800,7 @@ protected:
         if (id < 0 && from != From::Lv39 && !refused_ && setup_) { // 根が無い、またはその盤の控えが無い：見えている盤と組が同じ控えで答える
             try {
                 read();
-                id = pickAnswer(markSeen(o), o.self().field, legal, from, trials, carried);
+                id = pickAnswer(markSeen(o), o.self().field, openMoves(o.self(), legal), from, trials, carried);
                 heldOnly = id >= 0;
             } catch (const std::exception& e) {
                 caught(e.what());
@@ -774,8 +811,16 @@ protected:
             from = From::Lowest, readOut_ = false, answerTicket_ = 0;
             if (rooted && config_.airRead > 0 && !postedMark_.samePlace(chosenMark)) post(root); // （渡してある根は、違う盤の物。空中の読み足しで、この盤を読む）
             const Timing& t = setup_ ? setup_->timing : o.timing;
+            legal = openMoves(o.self(), legal);
             const unsigned reachable = reachableMoves(o.self().field, legal, t, o.rules.speedPercent);
             id = lowestMove(o.self().field, pair, reachable ? reachable : legal, o.rules);
+            // （ぞろ目：同じ盤になるもう1つの向きの方が早ければ、そちら）
+            if (setup_ && id >= 0 && pair.axis != EMPTY && pair.axis == pair.child && ((reachable ? reachable : legal) >> tree::twinOf(id) & 1)) {
+                const int twin = tree::twinOf(id);
+                const Way now = wayOf(o.self().field, id, *setup_), other = wayOf(o.self().field, twin, *setup_);
+                const auto rank = [](const Way& w, int at) { return std::array<int, 3>{w.check, w.lock, at}; }; // （木と同じ順）
+                if (other.check > 0 && (now.check <= 0 || rank(other, twin) < rank(now, id))) id = twin;
+            }
         }
         chosen_ = id, chosenPair_ = o.self().phase == Phase::Control ? o.self().nextPair - 1 : o.self().nextPair;
         if (rooted && id >= 0) choiceWorld_ = w, choiceWorldValid_ = true;
@@ -814,6 +859,7 @@ protected:
             const room::Counts used = room_->counts(); // （局の頭からの差。1組目は局の始まりから）
             if (s.log.size() < 20000) {
                 s.log.push_back({game_, uint32_t(chosenPair_), from, trials, carried, id, o.frame, thirdPair_ == chosenPair_ && thirdAt_ >= 0 ? o.frame - thirdAt_ : -1});
+                s.log.back().calm = calmMark_;
                 s.log.back().read = int64_t(used.trials - used_.trials), s.log.back().restMillis = int32_t(std::max<int64_t>(0, int64_t(used.restMicros) - int64_t(used_.restMicros)) / 1000);
                 s.log.back().roots = int32_t(used.posts - used_.posts), s.log.back().frames = int32_t(o.frame - usedAt_);
                 if (beam_) {
@@ -838,6 +884,13 @@ protected:
             rememberWay(o, pose, id, path, plan::Kind::Down);
             return true;
         }
+        // （列の分からないおじゃまの上では、親が早い道を切る：PlacementAgent::fastestWays）
+        if (fastestWays && o.self().phase != Phase::Control && setup_ && tableWay(o.self().field, id, *setup_, pose, path.buttons)) {
+            if (const plan::Kind kind = playsAsIs(o, pose, id, path); kind != plan::Kind::None) {
+                rememberWay(o, pose, id, path, kind);
+                return true;
+            }
+        }
         if (plan::Deadline* limit = steerLimit(o)) {
             if (o.self().phase != Phase::Control) { // 出るフレームが抜けていた組：この道は送られないので、軽い探し方で済めばそれを使う
                 if (steer_.filled && lightWay(o, pose, id, path)) return true;
@@ -845,7 +898,7 @@ protected:
                 // （後から埋めたフレーム・使い切った後・まだ決めていない組（親が、前の組の手への道を頼む）では、探さない）
                 if (steer_.filled || limit->cut || chosenPair_ != steer_.pair) return holdDown(path);
                 const auto from = Clock::now();
-                const plan::Kind kind = plan::timedWay(o.self().field, pose, id, o.timing, o.rules.speedPercent, config_.states, ways(), *limit, steer_.none, path);
+                const plan::Kind kind = plan::timedWay(o.self().field, pose, id, clockOf(o), o.rules.speedPercent, config_.states, ways(), *limit, steer_.none, path);
                 steered(from, kind != plan::Kind::None);
                 if (kind == plan::Kind::None) return limit->cut && holdDown(path);
                 rememberWay(o, pose, id, path, kind);
@@ -853,7 +906,7 @@ protected:
             }
         }
         if (!PlacementAgent::sureWayTo(o, pose, id, path)) path.buttons.clear(), path.softDropRows = 0;
-        const plan::Kind kind = plan::ownWay(o.self().field, pose, id, o.timing, o.rules.speedPercent, config_.states, path);
+        const plan::Kind kind = plan::ownWay(o.self().field, pose, id, clockOf(o), o.rules.speedPercent, config_.states, path);
         if (kind == plan::Kind::None) return false;
         rememberWay(o, pose, id, path, kind);
         return true;
@@ -866,7 +919,14 @@ protected:
         const Pair two = o.mine().known(pair) ? o.mine().pair(pair) : Pair{EMPTY, EMPTY};
         plan::Deadline* limit = p.phase == Phase::Control ? steerLimit(o) : nullptr;
         const auto from = Clock::now();
-        const plan::Other got = plan::otherWay(p.field, pose, id, two, o.timing, o.rules.speedPercent, config_.states, next_, pair == chosenPair_ ? nextCount_ : 0, path, limit, limit ? &steer_.none : nullptr);
+        int order[2 * PLACEMENTS + 1], count = 0;
+        if (two.axis != EMPTY && two.axis == two.child) order[count++] = tree::twinOf(id); // （ぞろ目：同じ盤になるもう1つの向きを先に試す）
+        const unsigned calmed = openMoves(p, 0); // （相手の窒息が決まっている組：何も消えない手を、先に全部試す）
+        for (int k = 0; calmed && k < nextCount_; ++k)
+            if (calmed >> next_[k] & 1) order[count++] = next_[k];
+        for (unsigned left = calmed; left; left &= left - 1) order[count++] = std::countr_zero(left);
+        for (int k = 0; k < (pair == chosenPair_ && !calmed ? nextCount_ : 0); ++k) order[count++] = next_[k];
+        const plan::Other got = plan::otherWay(p.field, pose, id, two, clockOf(o), o.rules.speedPercent, config_.states, order, count, path, limit, limit ? &steer_.none : nullptr);
         if (limit) steered(from, got.id >= 0);
         if (got.id < 0 && limit && limit->cut) return holdDown(path), id;
         if (got.id >= 0) rememberWay(o, pose, got.id, path, got.kind);
@@ -922,7 +982,7 @@ private:
     }
     // 出る姿から、全部下の道を軽く探す（空中で引いてみる時と同じ上限）。
     bool lightWay(const ai::Observation& o, const PairControl& pose, int id, ai::InputPath& path) {
-        if (!plan::waits::quickestDown(o.self().field, pose, placement(id), o.timing, o.rules.speedPercent, std::min(config_.airStates, config_.states), path)) return false;
+        if (!plan::waits::quickestDown(o.self().field, pose, placement(id), clockOf(o), o.rules.speedPercent, std::min(config_.airStates, config_.states), path)) return false;
         rememberWay(o, pose, id, path, plan::Kind::Down);
         return true;
     }
@@ -944,6 +1004,20 @@ private:
 
     static int pairOf(const Player& p) { return p.phase == Phase::Control ? p.nextPair - 1 : p.nextPair; }
 
+    // 道を数える時計：渡された時計の、着地の残りの最短だけを、木と同じ値（実機の1フレーム）にした物。
+    Timing clockOf(const ai::Observation& o) const {
+        Timing t = o.timing;
+        if (setup_) t.lockWait = setup_->timing.lockWait;
+        return t;
+    }
+    // path.buttons が、今の姿から手 id へそのまま届くか（Down：全フレームで下を押す、Loose：下を離すフレームがある、None：届かないか、何も押さないフレームがある）。
+    // 届けば、下入力の点も入れる。
+    plan::Kind playsAsIs(const ai::Observation& o, const PairControl& pose, int id, ai::InputPath& path) const {
+        const auto played = plan::waits::run(o.self().field, pose, placement(id), clockOf(o), o.rules.speedPercent, path.buttons);
+        path.softDropRows = played.soft;
+        return !played.ok || played.idle || played.locked ? plan::Kind::None : played.downless ? plan::Kind::Loose : plan::Kind::Down;
+    }
+
     // 使うと決まった道を控える。
     void rememberWay(const ai::Observation& o, const PairControl& pose, int id, const ai::InputPath& path, plan::Kind kind) {
         const Player& p = o.self();
@@ -959,7 +1033,7 @@ private:
                 (air ? row.airWay : row.way) = int32_t(kind), row.placed = id == row.move ? -1 : id;
             }
         }
-        const auto played = plan::waits::run(p.field, pose, placement(id), o.timing, o.rules.speedPercent, path.buttons);
+        const auto played = plan::waits::run(p.field, pose, placement(id), clockOf(o), o.rules.speedPercent, path.buttons);
         if (choiceWorldValid_ && !o.ownAir && p.phase == Phase::Next && p.nextPair == chosenPair_) {
             chosen_ = id;
             const Way way{int16_t(played.check), int16_t(played.lock), int16_t(played.soft)};
@@ -1123,7 +1197,7 @@ private:
             ++config_.stats->shallowCurrent;
         }
         if (!use) return -1;
-        trials = use->trials, carried = use->carried, answerTicket_ = use->ticket;
+        trials = use->trials, carried = use->carried, answerTicket_ = use->ticket, answerValue_ = use->value;
         const bool byPrior = depthOf(*use) <= 0;
         const int id = moveOf(*use, field, legal, byPrior);
         if (id < 0) return from = From::Lowest, -1;
@@ -1141,6 +1215,41 @@ private:
         return id;
     }
 
+    // ---- 相手の窒息が決まっている組（calmend。real/last_moves.h） ----
+    // 出た所の世界 w で判じ、決まっていれば、何も消えない手（calmMoves_）を控える。
+    void calm(const World& w, int me, unsigned legal) {
+        const ai::DuelPlayer& p = w.d.player[me];
+        const auto begin = Clock::now();
+        const bool sure = last_.certain(w, me, config_.calmSteps, config_.stoppedClock ? 0 : config_.calmMicros);
+        unsigned moves = 0;
+        if (sure) {
+            Pair pairs[3];
+            int count = 0;
+            for (const int first = p.nextPair - 1; count < 3 && first + count < w.known; ++count) pairs[count] = pairAt(w, first + count);
+            if (count) moves = plainMoves(p.field, quietMoves(p.field, pairs, count, reachableMoves(p.field, legal, setup_->timing, setup_->rules.speedPercent)));
+        }
+        if (moves) calmPair_ = p.nextPair - 1, calmMoves_ = moves, calmField_ = p.field, calmMark_ = 1;
+        const int64_t us = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - begin).count();
+        std::lock_guard<std::mutex> g(config_.stats->lock);
+        Stats& s = *config_.stats;
+        s.calmAsked += last_.steps > 0, s.calmCertain += sure, s.calmUsed += moves != 0, s.calmCut += last_.cut;
+        s.calmMicros += us, s.maxCalmMicros = std::max(s.maxCalmMicros, us);
+    }
+    // いつもの手 id が消える手なら、同じ控えの、何も消えない手の中から選び直す。控えにその手が無ければ、低く置ける手。
+    int calmChoice(int id, const room::Mark& mark, const GameField& field, Pair pair, From from, int32_t& trials, int32_t& carried) {
+        if (id < 0 || (calmMoves_ >> id & 1)) return id;
+        int other = pickAnswer(mark, field, calmMoves_, from, trials, carried);
+        if (other < 0) other = lowestMove(field, pair, calmMoves_, setup_->rules);
+        calmMark_ = 2;
+        std::lock_guard<std::mutex> g(config_.stats->lock);
+        ++config_.stats->calmTurned;
+        return other;
+    }
+    // p のいまの組に使ってよい手：消えない手だけから選ぶ組ならその手、ほかは usual のまま。
+    unsigned openMoves(const Player& p, unsigned usual) const {
+        return calmPair_ >= 0 && calmPair_ == pairOf(p) && p.field == calmField_ ? calmMoves_ : usual;
+    }
+
     // 同じ標本からの作り直しを1回だけ許す。例外は戻す合図に残し、壊れた途中結果は渡さない。
     bool readWorld(const ai::Observation& o, std::vector<Pair>& pairs, World& w) {
         bool made = false;
@@ -1154,13 +1263,21 @@ private:
         return made;
     }
     // 追加の読み取りが入の時だけ観測に入っている物を World に渡す。
-    // 先の組は、窓より FAR_LEAST 組以上多い時だけ使う（読み取りは8組まとめて来る。標本の1〜2フレームのずれを、先の組と取り違えない）。
+    // 先の組は、窓より FAR_LEAST 組以上多い時だけ使う（読み取りは、一度に何組も来る。標本の1〜2フレームのずれを、先の組と取り違えない）。
     static constexpr int FAR_LEAST = 4;
     void seeMore(const ai::Observation& o, const std::vector<Pair>& pairs, World& w) const {
-        if (!config_.see) return;
+        if (!config_.see) {
+            for (int i = 0; i < 2; ++i)
+                if (w.order[i]) w.order[i].reset(), w.d.nextGarbageOrder[size_t(i)].reset();
+            return;
+        }
         if (int(pairs.size()) >= windowKnown(w.d) + FAR_LEAST) w.known = int(pairs.size()), w.beyond = true;
-        for (int i = 0; i < 2; ++i)
-            if (o.nextGarbageOrder[size_t(i)]) w.order[i] = o.nextGarbageOrder[size_t(i)], w.d.nextGarbageOrder[size_t(i)] = w.order[i];
+        for (int i = 0; i < 2; ++i) {
+            const ai::DuelPlayer& p = w.d.player[i];
+            // （観測がまだ降る前の姿で、World ではもう降っている：観測の順は、その降りの物）
+            if (!o.nextGarbageOrder[size_t(i)] || w.order[i] || (p.phase == ai::DuelPhase::Spawn && p.dropped > 0 && p.settleFrame >= o.frame - 1)) continue;
+            w.order[i] = o.nextGarbageOrder[size_t(i)], w.d.nextGarbageOrder[size_t(i)] = w.order[i];
+        }
     }
 
     // 自席の盤が静かか（着地・連鎖・降りが済んで、次の組を待つだけ）。この後は、組が出るまで盤は変わらない。
@@ -1235,12 +1352,22 @@ private:
         const View* ahead = more && !own && aheadValid_ && (!predicted_.attacked || aheadAgain_) && p.nextPair == ahead_.pub.player[root.seat].nextPair - 1 ? &ahead_ : nullptr;
         postedMark_ = room::markOf(root, game_, uint32_t(own ? p.nextPair - 1 : p.nextPair));
         ticket_ = room_->post(root, postedMark_, ahead);
+        postedBehind_ = config_.source->behind(), postedAhead_ = raw_ && root.world.d.frame - 1 > raw_->frame;
+        postedRival_ = root.rivalNow, postedAt_ = raw_ ? raw_->frame : 0;
         std::lock_guard<std::mutex> g(config_.stats->lock);
         ++config_.stats->posts;
         config_.stats->aheadPosts += ahead != nullptr;
         if (!own) ++config_.stats->thinkOnly;
     }
 
+    // 相手の空中の組の動きで、渡してある根の、相手の置き先の割合のどれかが、倍か半分を超えて変わった。間は、木が相手の時刻をまとめる幅（slack フレーム）の半分より空ける。
+    bool rivalMoved(const ai::Observation& o) {
+        RivalNow now;
+        if (o.frame - postedAt_ < config_.room.extra.slack / 2 || !config_.source->rivalNow(now)) return false;
+        for (int id = 0; id < PLACEMENTS; ++id)
+            if (const float a = now.share[size_t(id)], b = postedRival_ ? postedRival_->share[size_t(id)] : 1.0f; a > 2 * b || b > 2 * a) return true;
+        return false;
+    }
     // 出来事（置いた・撃った・降る物が変わった・新しい組が見えた・自分が手を決めた）のたびに、根を入れ替える。
     void aim(const ai::Observation& o) {
         const int me = o.me;
@@ -1265,7 +1392,9 @@ private:
         mix(counted(o.tsumo.count())), mix(counted(o.tsumo1.count())), mix(chosenPair_), mix(chosen_), mix(airPair_), mix(early);
         sign |= 1;
         bool blind = early && olderSign_ == sign && olderHeld(); // 先に読む根へ移れるか
-        if (sign == signature_ && blind == blind_) {
+        // （先へ進めていない根は、作った時に見えていた事だけの物なので、相手の時計の遅れが後で変わっても正しいまま。遅れが減った分は、相手を早く見る
+        //  だけなので、次の出来事まで待つ）
+        if (sign == signature_ && blind == blind_ && !(postedAhead_ && config_.source->behind() > postedBehind_ + 1) && !rivalMoved(o)) {
             if (!misread(o)) return;
             blind = false, olderIncoming_ = -1; // （控えも、作り直した根の答えが深くなるまで、古い物と見る）
         }
@@ -1416,9 +1545,9 @@ private:
         const Player& p = o.self();
         try_ = AirTry{};
         try_.id = id, try_.frame = o.frame, try_.pose = p.pair;
-        if (!plan::waits::quickestDown(p.field, p.pair, placement(id), o.timing, o.rules.speedPercent, std::min(config_.airStates, config_.states), try_.path)) return false;
-        const plan::waits::Result played = plan::waits::run(p.field, p.pair, placement(id), o.timing, o.rules.speedPercent, try_.path.buttons);
-        const Way direct = envWayOf(p.field, id, *setup_, true);
+        if (!plan::waits::quickestDown(p.field, p.pair, placement(id), clockOf(o), o.rules.speedPercent, std::min(config_.airStates, config_.states), try_.path)) return false;
+        const plan::waits::Result played = plan::waits::run(p.field, p.pair, placement(id), clockOf(o), o.rules.speedPercent, try_.path.buttons);
+        const Way direct = wayOf(p.field, id, *setup_);
         if (!played.ok || played.downless || direct.check <= 0) return false;
         try_.lost = std::max(0, int(o.frame - airSince_) + played.check - direct.check); // （表の道より早く着ける事もある。その時は0）
         return try_.ok = true;
@@ -1443,7 +1572,7 @@ private:
         bool turned = false;
         if (mine && a.trials >= config_.minTrials && depthOf(a) >= config_.minDepth) dead_ = 0; // （遅れただけで、この組の答えは来た）
         if (inHand && !struckNow && mine && a.trials >= config_.minTrials && depthOf(a) >= airFrom_) {
-            const int id = moveOf(a, p.field, legalPlacements(p.field), false);
+            const int id = moveOf(a, p.field, openMoves(p, legalPlacements(p.field)), false);
             const auto moveAt = [&](int want) -> const room::RankedMove* {
                 for (int k = 0; k < a.count; ++k)
                     if (a.move[k].id == want && a.move[k].visits > 0) return &a.move[k];
@@ -1514,7 +1643,7 @@ private:
             }
             return;
         }
-        const unsigned legal = legalPlacements(p.field);
+        const unsigned legal = openMoves(p, legalPlacements(p.field));
         const int id = moveOf(a, p.field, legal, false);
         const bool differs = id >= 0 && id != chosen_;
         {
@@ -1534,7 +1663,8 @@ private:
         ai::InputPlanner trial;
         static_cast<ai::InputSettings&>(trial) = ways();
         ai::InputPath path;
-        const bool found = trial.planSure(p.field, p.pair, placement(id), o.timing, o.rules.speedPercent, path);
+        const Timing clock = clockOf(o);
+        const bool found = trial.planSure(p.field, p.pair, placement(id), clock, o.rules.speedPercent, path);
         const detail::Cells cells(p.field);
         PairControl q = p.pair;
         int soft = 0;
@@ -1542,7 +1672,7 @@ private:
         for (const uint8_t b : path.buttons) {
             if (q.locked) break;
             drop = drop || (cells.canStepDown(q) && !(b & BTN_DOWN));
-            soft += stepPair(q, cells, b, o.timing, o.rules.speedPercent).dropBonus;
+            soft += stepPair(q, cells, b, clock, o.rules.speedPercent).dropBonus;
         }
         const bool lands = found && q.locked && q.x == placement(id).x && q.dir == placement(id).dir;
         if (!lands || drop) {
@@ -1558,7 +1688,7 @@ private:
         GameField settled = p.field;
         const PlaceResult r = juraic::place(settled, placement(id), Pair{GARBAGE, GARBAGE});
         const int lock = int(o.frame - d.spawnFrame) + path.frames() - 1;
-        const int check = lock + o.timing.lockToCheck(r.split, r.lockY, r.split ? 0 : restedFrames(q, o.timing));
+        const int check = lock + clock.lockToCheck(r.split, r.lockY, r.split ? 0 : restedFrames(q, clock));
         const Way way{int16_t(check), int16_t(lock), int16_t(soft + p.scoring.score - d.scoring.score)};
         recoverKnownPair(o, id);
         if (targetPlacement() != id) return;
@@ -1594,6 +1724,8 @@ private:
             bits = w.d.run(w.d.frame + 100000);
             if (!bits) break;
         }
+        for (int i = 0; i < 2; ++i)
+            if (!w.d.nextGarbageOrder[size_t(i)]) w.order[i].reset(); // （その間に降って、使い終わった順）
         return (bits >> me_ & 1) && w.d.state == RoundState::Playing;
     }
 
@@ -1612,7 +1744,8 @@ private:
     void againAhead(World w) {
         aheadValid_ = aheadShort_ = aheadAgain_ = false;
         const int fallen = w.d.player[me_].fallen;
-        if (!toSpawn(w) || ((w.d.player[me_].fallen - fallen) % W != 0 && !w.order[me_])) return; // （端数のおじゃま：順が読めていなければ、列が決まらない）
+        const bool ordered = w.order[me_].has_value();
+        if (!toSpawn(w) || ((w.d.player[me_].fallen - fallen) % W != 0 && !ordered)) return; // （端数のおじゃま：順が読めていなければ、列が決まらない）
         setAhead(w);
         aheadAgain_ = aheadValid_;
         std::lock_guard<std::mutex> g(config_.stats->lock);
@@ -1623,8 +1756,9 @@ private:
     void lateAhead(World w) {
         if (w.known < w.d.player[me_].nextPair + (config_.mix.ahead && w.beyond ? 1 : config_.mix.known)) return; // （まだ見えていない）
         const int fallen = w.d.player[me_].fallen;
+        const bool ordered = w.order[me_].has_value();
         aheadShort_ = false;
-        if (!toSpawn(w) || ((w.d.player[me_].fallen - fallen) % W != 0 && !w.order[me_])) return; // （端数のおじゃま：順が読めていなければ、列が決まらない）
+        if (!toSpawn(w) || ((w.d.player[me_].fallen - fallen) % W != 0 && !ordered)) return; // （端数のおじゃま：順が読めていなければ、列が決まらない）
         setAhead(w);
         std::lock_guard<std::mutex> g(config_.stats->lock);
         config_.stats->aheadLate += aheadValid_;
@@ -1637,7 +1771,7 @@ private:
         const ai::DuelPlayer p = from.d.player[me];
         World w = from;
         const Pair two = handOf(w, me);
-        const Way way = actual ? env::notBefore(*actual, p.spawnFrame, w.d.frame - 1) : envWayOf(p.field, id, *setup_, true);
+        const Way way = actual ? env::notBefore(*actual, p.spawnFrame, w.d.frame - 1) : wayOf(p.field, id, *setup_);
         if (actual) {
             if (p.phase != ai::DuelPhase::Control || p.spawnFrame < 0 || way.check <= 0) return;
             putWay(w, me, id, way);
@@ -1651,13 +1785,14 @@ private:
         for (Wave wave; stepWave(predicted_.locked.f, wave, false);) {}
         predicted_.lock = true;
         const int fallen = from.d.player[me].fallen;
+        const bool ordered = w.order[me].has_value();
         predicted_.afterPut = w;
         pending_ = w, pendingValid_ = true;
         if (!toSpawn(w)) return;
         predicted_.spawn = true;
         predicted_.spawnAt = w.d.player[me].spawnFrame;
         predicted_.atSpawn = w.d.player[me].field;
-        predicted_.randomColumns = (w.d.player[me].fallen - fallen) % W != 0;
+        predicted_.randomColumns = (w.d.player[me].fallen - fallen) % W != 0 && !ordered;
         if (predicted_.randomColumns) return;
         setAhead(w);
         if (!aheadShort_) return;
@@ -1725,6 +1860,10 @@ private:
     uint64_t olderTicket_ = 0;                 // その根の番号
     int olderIncoming_ = 0;                    // その根の、自分に向かうおじゃまの個数
     bool olderStale_ = false;                  // 個数が変わり、作り直した根の控えを待っている
+    int postedBehind_ = 0;                     // 部屋に渡してある根を作った時の、WorldSource::behind
+    bool postedAhead_ = false;                 // その根は、いまのフレームより先（組が出る所）まで進めた物
+    std::optional<RivalNow> postedRival_;      // その根の Root::rivalNow と、渡したフレーム
+    int64_t postedAt_ = 0;
     room::Mark foreseen_, postedMark_;         // 最後に作った「この組が出た所」の根の印、部屋に渡してある根の印
     uint64_t foreseenIncoming_ = 0;            // 前者の、両席の予告と全消しの印
     int comparedPair_ = -1, comparedStage_ = 0; // 出る前の照らし合わせを済ませた組と段
@@ -1755,6 +1894,11 @@ private:
     Steer steer_;
     Shown shown_;
     room::Mark airMark_, airSeen_;
+    LastMoves last_;                                                // 相手の窒息が決まっているかの判じ
+    int calmPair_ = -1, calmMark_ = 0;                              // 何も消えない手だけから選ぶ組（-1：無い）、記録に残す印（PairLog::calm）
+    float answerValue_ = 0;                                         // 最後に使った答えの勝率
+    unsigned calmMoves_ = 0;                                        // その手（ビット）と、その時の自席の盤
+    GameField calmField_;
     Way way_{};                                                     // 空中で替えた手の実際の時刻（wayPair_ の組）
     size_t checked_ = 0;                                            // 両席の列を比べ終えた組数
     uint32_t game_ = 0, fallback_ = 0;

@@ -4,15 +4,17 @@
 namespace juraic::ai {
 
 // The way over soonest `way` (fastestEnd: way.end > 0) puts the pair as `placed`: the frames from the frame its pair
-// appears in to the check after it - from the lock, the fall of a split and all of the landing; else to the end of its
-// landing, as Duel::place counts it.
+// appears in to the check after it - from the lock, the fall of a split and all of the landing (the frames the pair lay
+// are those not waited for after the lock); else to the end of its landing, as Duel::place counts it.
 inline int fastestToCheck(const FastestWay& way, const PlaceResult& placed, const Timing& timing) {
-    return placed.split ? way.lock - 1 + timing.lockToCheck(placed.split, placed.lockY) : way.end - 1 + timing.checkFrames;
+    return placed.split ? way.lock - 1 + timing.lockToCheck(placed.split, placed.lockY, timing.landFrames - (way.end - way.lock))
+                        : way.end - 1 + timing.checkFrames;
 }
 
 // Params::reach (Builder::reachFirst) for a seat that takes the ways over soonest: for each first placement of the pair
 // as it appears on `field`, the frames to the frame before the next pair (as Timing::straightFrames counts the straight
-// way) by the way over soonest that quietSetupFrames counts - 0 where the search finds none sooner (the straight way).
+// way) by the way over soonest that quietSetupFrames counts; where the search finds none sooner, by the straight way as
+// it is played on this field (Timing::straightFrames knows of no column in the way, and is short there). 0: no way.
 inline void reachFirstFrames(const GameField& field, Pair pair, const Timing& timing, int speed, int states,
                              std::array<int, PLACEMENTS>& frames) {
     frames.fill(0);
@@ -21,9 +23,13 @@ inline void reachFirstFrames(const GameField& field, Pair pair, const Timing& ti
         if (!(legal >> id & 1)) continue;
         const Placement target = placement(id);
         const FastestWay way = fastestEnd(field, spawnPair(timing), 0, target, timing, speed, states);
-        if (way.end <= 0) continue;
         GameField g = field;
-        frames[size_t(id)] = fastestToCheck(way, juraic::place(g, target, pair), timing) + timing.nextFrames;
+        const PlaceResult placed = juraic::place(g, target, pair);
+        if (way.end > 0) {
+            frames[size_t(id)] = fastestToCheck(way, placed, timing) + timing.nextFrames;
+        } else if (const SpawnInput straight = tallSpawnInput(field, target, timing, speed); straight.frames > 0) {
+            frames[size_t(id)] = straight.frames - 1 + timing.lockToCheck(placed.split, placed.lockY, straight.rested) + timing.nextFrames;
+        }
     }
 }
 // ... for the choice of `o`, the pair in hand `pair`: when its own pairs are read the way over soonest

@@ -8,15 +8,24 @@ namespace play::realgame {
 // The frames left of what the seats the model does not play on are doing, `frames` frames on: the other seat while no
 // pair is in its hands (a split, a landing, a chain, garbage falling, the wait for its pair), and both seats'
 // Observation::busyLeft. No fewer than one frame of either, so that what ends there ends in the first frame shown
-// (what follows it is not known before it is read).
+// (what follows it is not known before it is read); how much sooner a landing or a chain was over is kept
+// (Observation::overdue), so that the pair after it comes in its frame.
+inline void ageLeft(int& left, int& overdue, int frames) {
+    const int now = left - frames;
+    left = std::max(1, now), overdue += left - now;
+}
+// ... of the other seat `i` alone, in the phase it is shown in.
+inline void ageOther(juraic::ai::Observation& o, int i, int frames) {
+    juraic::Player& q = o.player[i];
+    if (q.phase == juraic::Phase::Control || q.phase == juraic::Phase::Decide || q.phase == juraic::Phase::Dead) return;
+    if (q.phase == juraic::Phase::Land || q.phase == juraic::Phase::Wave || q.phase == juraic::Phase::Garbage) ageLeft(q.wait, o.overdue[i], frames);
+    else if (q.wait > 1) q.wait = std::max(1, q.wait - frames);
+}
 inline void ageUnplayed(juraic::ai::Observation& o, int frames) {
     if (frames <= 0) return;
     for (int i = 0; i < o.players && i < 2; ++i) {
-        int& busy = o.busyLeft[i];
-        if (busy > 1) busy = std::max(1, busy - frames);
-        juraic::Player& q = o.player[i];
-        if (i == o.me || q.phase == juraic::Phase::Control || q.phase == juraic::Phase::Decide || q.phase == juraic::Phase::Dead) continue;
-        if (q.wait > 1) q.wait = std::max(1, q.wait - frames);
+        if (o.busyLeft[i] > 0) ageLeft(o.busyLeft[i], o.overdue[i], frames);
+        if (i != o.me) ageOther(o, i, frames);
     }
 }
 

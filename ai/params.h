@@ -226,7 +226,7 @@ struct Params {
     int vAllClear = 10;      // per garbage piece of an all clear bonus that waits
 
     // X3 chooses the placement of a pair this many frames before the pair appears (agent.h; 1: in the
-    // frame in which it appears; 10 = Timing::nextFrames: as soon as the check after the last pair has found nothing).
+    // frame in which it appears; Timing::nextFrames: as soon as the check after the last pair has found nothing).
     // 0 with thinkBudget (the game's automatic setting): X3 sets it for every round from how fast the
     // machine searches, as late as its searches still get their full width (pace.h, X3Pace::chooseAhead).
     int thinkAhead = 1;
@@ -387,7 +387,7 @@ struct Params {
     int x3TallPaths = 10; // n: with a column of n pieces or more from the column the pair appears in to its placement, or next to them, the frame of the lock is that of the buttons InputPlanner finds (0 = always the tables; 10 = wherever the tables can be wrong). Against the fixed Ama 555 of 720 rounds for 552 with 0, 48 of the 720 rounds changed (9 won, 6 lost); what a choice costs in time was not measured reliably.
     // A pair that is in the air when the plans are made (the opponent's, mostly; the own one at a second choice): the frames
     // it has lain on the ground before its lock are taken off the landing waited for after the lock, as the game does
-    // (game/player.h; a pair that lay 14 frames or more waits 2 frames, not 16). With 0 the reading waits the whole
+    // (game/player.h; a pair that lay 15 frames or more waits 1 frame, not 16). With 0 the reading waits the whole
     // landing after such a pair: his chain is read as starting up to 14 frames later than it does.
     int x3AirRest = 1;    // 1: as the game; 0: the whole landing
     // A small attack on a field that is nearly full. Counted in 720 rounds against the fixed Ama (small attack = five

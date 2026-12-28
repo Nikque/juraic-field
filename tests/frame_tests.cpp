@@ -12,7 +12,9 @@
 //     before the frame the first pair appears in, the low ones StartBeat::GAP apart;
 //  6. the rules read off the records of the real game, one case each: the landing, the
 //     check and the next pair, splits, waves, the shake of a drop, and the ledger of the
-//     preview (release, offset, showing and its cancel, landing, confirmation).
+//     preview (release, offset, showing and its cancel, landing, confirmation);
+//  7. the frames from a lock to the next pair, played: pairs dropped, laid, torn, with a chain and with garbage falling,
+//     moved or turned onto the ground, and pairs played with random buttons.
 #include "../game/match.h"
 #include "../play/start_beat.h"
 #include <cstring>
@@ -210,14 +212,16 @@ static void testPlacementTimes() {
 // the AI reckons with: Timing::spawnToLock to the lock, Timing::straightFrames to the next pair. A pair that lies on
 // the ground longer than a straight drop makes it (the input still turning or moving it) locks that much later; the
 // next pair comes no later for it without a split, and that much later with one.
-static void testStraightTimesRecorded() {
+// ... and without the cancel, each with the frames of the game and with others (another Timing::nextFrames and lockWait): the
+// formulas have what a Round so timed plays, torn or not.
+static void testStraightTimesRecorded(bool cancelled, const Timing& clock) {
     Rng rng(20261006, 1);
     Rules rules;
-    rules.cancel = true;
-    int cases = 0, straight = 0;
+    rules.cancel = cancelled;
+    int cases = 0, straight = 0, torn = 0;
     for (int i = 0; i < 4000; ++i) {
         Round r;
-        r.start(rules, uint64_t(i) + 1, 1);
+        r.start(rules, uint64_t(i) + 1, 1, clock);
         const Timing& tm = r.timing;
         const int flat = int(rng.below(10));
         for (int x = 0; x < W; ++x) addGarbage(r.player[0].field, x, i % 2 ? int(rng.below(10)) : flat);
@@ -243,10 +247,12 @@ static void testStraightTimesRecorded() {
                                   std::to_string(placed.split) + ": lock " + std::to_string(late) + " frames late, next pair " + std::to_string(next) +
                                   ", rested " + std::to_string(rested);
         check(late >= 0 && (placed.split ? next == late : next == 0 && late == rested - tm.dropRested()), "recorded rules, " + where);
-        ++cases, straight += late == 0;
+        ++cases, straight += late == 0, torn += placed.split > 0;
     }
     check(straight * 10 >= cases * 9, "recorded rules: fewer than nine moves in ten lock as the straight drop does");
-    std::cout << "placement times, recorded rules: " << cases << " moves as the formulas have them (" << straight << " straight)\n";
+    check(torn * 10 >= cases, "recorded rules: fewer than one move in ten torn");
+    std::cout << "placement times, " << (cancelled ? "recorded" : "default") << " rules, the next pair " << clock.nextFrames << " frames after the check: " << cases
+              << " moves as the formulas have them (" << straight << " straight, " << torn << " torn)\n";
 }
 
 // ---- 3. frame game against the move-level game ------------------------------------------
@@ -869,7 +875,7 @@ static void testFloatingConfirm() {
 // column from the bottom, '1'..'5' a colour and 'G' garbage; row14: the columns with a piece in the 14th row. The frames
 // expected are counted from the rules, W = 0:
 //   the wave lasts 80 + 2 (c - 1) when its coloured pieces fall c rows at the most; the chain ends W + that, in the frame
-//   that finds no wave, and the attacker's next pair appears 10 frames after it;
+//   that finds no wave, and the attacker's next pair appears 11 frames after it;
 //   over a network the first that fits of: a piece of the 14th row over an empty 13th, W + max(the wave, 80 + 2 (f - 1))
 //   with f = 13 - the height of that column, the longest of such columns (floating); no piece above the highest piece
 //   erased in any column the wave erases from, W + 55 (first form); the highest piece of the longest fall in the first
@@ -915,7 +921,7 @@ static void checkLastWave(const LastWaveCase& c) {
                             ", the next pair in " + std::to_string(spawned) + ")";
     check(waves == 1, std::string("last wave: not one wave, ") + c.what + got);
     check(end == c.end, std::string("last wave: the end of the chain, ") + c.what + got);
-    check(spawned == c.end + 10, std::string("last wave: the attacker's next pair is not 10 frames after the end, ") + c.what + got);
+    check(spawned == c.end + 11, std::string("last wave: the attacker's next pair is not 11 frames after the end, ") + c.what + got);
     check(confirmed == c.confirmAt, std::string("last wave: the confirmation, ") + c.what + got);
 }
 
@@ -980,25 +986,267 @@ static void testConfirmOrder() {
     std::cout << "the order of the confirmations over a network: floating, first form, second form, the end\n";
 }
 
+// From the lock of a pair (frame L) to the frame its next pair can be moved in, as the records of the real game have it:
+// 1 + max(16 - c, 1) + 12 with no chain, c = the frames the pair lay, those of its landing and of its lock counted; the
+// first wave max(16 - c, 1) + 2 after L; 11 after the end of a chain or of a fall of garbage. A split of d rows: split[d] +
+// 14 + 2 after L, a frame more when the pair locked in the frame it landed in (c = 1: Timing::lockLag), so that from pair to
+// pair a pair dropped straight and torn takes placeFrames + split[d] with the cancel and without. Played in a Round, with
+// the cancel (restedFrames is c) and without (it leaves the frame of the landing out).
+static void testLockToNextPair() {
+    struct Case {
+        const char* name;
+        Placement target;
+        int lie;               // the frames restedFrames has at the lock (-1: dropped with the down button held)
+        std::array<int, W> h;  // the field: garbage columns
+        int fires = 0;         // pieces of the colour of the axis on the axis's column, which the pair clears
+        int garbage = 0;       // garbage waiting
+        int split = 0;
+    };
+    const Case cases[] = {
+        {"dropped", {2, UP}, -1, {}},
+        {"dropped far", {5, UP}, -1, {0, 3, 1, 0, 0, 2}},
+        {"laid 10", {2, UP}, 10, {}},
+        {"laid 14", {2, UP}, 14, {}},
+        {"laid 15", {2, UP}, 15, {}},
+        {"laid 20", {2, UP}, 20, {}},
+        {"torn 1", {2, RIGHT}, -1, {0, 0, 0, 1, 0, 0}, 0, 0, 1},
+        {"torn 3", {2, RIGHT}, -1, {0, 0, 4, 1, 0, 0}, 0, 0, 3},
+        {"torn 9, garbage", {1, LEFT}, -1, {0, 9, 0, 0, 0, 0}, 0, 6, 9},
+        {"torn 11", {3, RIGHT}, -1, {0, 0, 0, 11, 0, 0}, 0, 0, 11},
+        {"laid 6, torn 3", {2, RIGHT}, 6, {0, 0, 4, 1, 0, 0}, 0, 0, 3},
+        {"a chain of one", {2, UP}, -1, {4, 0, 0, 0, 0, 0}, 3},
+        {"laid 15, a chain of one", {2, UP}, 15, {4, 0, 0, 0, 0, 0}, 3},
+        {"garbage", {2, UP}, -1, {1, 2, 0, 0, 0, 3}, 0, 7},
+        {"a chain of one, garbage", {2, UP}, -1, {4, 0, 0, 0, 0, 0}, 3, 12},
+    };
+    int played = 0;
+    for (const bool cancel : {true, false})
+        for (const Case& c : cases) {
+            const std::string at = std::string(cancel ? "with" : "without") + " the cancel, " + c.name + ": ";
+            Rules rules;
+            rules.cancel = cancel;
+            Round r;
+            r.start(rules, 20261228, 1);
+            const Timing& tm = r.timing;
+            Player& p = r.player[0];
+            for (int x = 0; x < W; ++x) addGarbage(p.field, x, c.h[size_t(x)]);
+            for (int y = 0; y < c.fires; ++y) p.field.f.set(c.target.x, c.h[size_t(c.target.x)] + y, r.tsumo.pair(0).axis);
+            PlayerEvents e[2];
+            const uint8_t none[2] = {0, 0};
+            while (!aboutToSpawn(p)) r.step(none, e);
+            p.incoming.confirmed = c.garbage;
+            FastInput input{c.target};
+            int64_t spawn = -1, lock = -1, wave = -1, end = -1, next = -1;
+            int rested = -1, waves = 0, waited = 0, fall = 0;
+            for (int guard = 0; next < 0; ++guard) {
+                check(guard < 2000, at + "the next pair does not come");
+                const PairControl now = p.phase == Phase::Control ? p.pair : spawnPair(tm);
+                uint8_t down = 0;
+                if (lock < 0) {
+                    down = input(now);
+                    // (left to lie; without the cancel the down button would lock it as it lands)
+                    // (a pair to be torn has no clock of its landing with the cancel: the frames on the ground)
+                    if (c.lie >= 0 && (now.grounded ? (c.split ? int(now.groundFrames) : restedFrames(now, tm)) + 1 < c.lie : !cancel)) down &= uint8_t(~BTN_DOWN);
+                }
+                int before[W];
+                p.field.heights(before);
+                const uint8_t buttons[2] = {down, 0};
+                r.step(buttons, e);
+                const int64_t frame = r.frame - 1;
+                if (e[0].locked) lock = frame, rested = restedFrames(p.pair, tm), check(p.placed.split == c.split, at + "the split is " + std::to_string(p.placed.split));
+                if (e[0].waveStarted) wave = wave < 0 ? frame : wave, ++waves, waited = p.wave.frames(tm);
+                if (e[0].garbageFell) {
+                    int taken = 0; // (what the chain offset does not fall; none is lost above these fields)
+                    for (const int n : p.dropped) taken += n;
+                    end = frame, fall = tm.garbageFrames(before, p.dropped, taken);
+                }
+                if (e[0].spawned) (spawn < 0 ? spawn : next) = frame;
+            }
+            const int lay = cancel ? rested : rested + 1; // c
+            check(c.split || (c.lie < 0 ? lay == (cancel ? 2 : 1) : rested == c.lie), at + "the pair lay " + std::to_string(rested) + " frames");
+            static constexpr int FALL[12] = {0, 19, 24, 28, 31, 34, 37, 40, 42, 44, 46, 48}; // (Timing::split)
+            const bool atOnce = !cancel && c.lie < 0; // (locked in the frame it landed in)
+            const int check0 = c.split ? FALL[c.split] + atOnce + 14 + 2 : std::max(16 - lay, 1) + 2;
+            const auto is = [&](int64_t got, int64_t want, const char* what) { check(got == want, at + what + " " + std::to_string(got) + " frames after, not " + std::to_string(want)); };
+            check(waves == (c.fires ? 1 : 0) && (end >= 0) == (c.garbage > 0), at + "another number of waves, or no garbage");
+            if (c.fires) is(wave - lock, check0, "the first wave");
+            if (c.garbage) is(end - lock, check0 + waited, "the garbage begins to fall");
+            is(next - lock, check0 + waited + fall + 11, "the next pair");
+            if (!c.split && !c.fires && !c.garbage) is(next - lock, 1 + std::max(16 - lay, 1) + 12, "the next pair (with no chain)");
+            // (from pair to pair: 28 frames at the spawn cell, two more for every row and column, for a pair dropped straight)
+            // (... and torn, what its piece falls more - placed well below the top: with the cancel a pair does not lock in
+            //  the frames after its turn)
+            if (c.lie < 0 && !c.fires && !c.garbage && p.placed.lockY < 9)
+                is(next - spawn, 28 + 2 * std::abs(c.target.x - 2) + 2 * (11 - p.placed.lockY) + FALL[c.split], "from pair to pair");
+            ++played;
+        }
+    // The formulas of the AI.
+    const Timing cancel = recordedRules(TM);
+    check(TM.spawnToLock(2, 11) == 0 && cancel.spawnToLock(2, 11) == 1, "the lock at the spawn cell");
+    check(TM.straightFrames(2, 11, 0) == 28 && cancel.straightFrames(2, 11, 0) == 28 && TM.placeBase == 28, "from pair to pair at the spawn cell");
+    std::cout << "from a lock to the next pair: " << played << " pairs as the records of the real game have them\n";
+}
+
+// The frames a pair has lain when it locks count from the frame it comes to lie in, however it does: by a half step of its
+// fall, or by a move or a turn onto the ground beside it. Of a pair that stood up on its child in a floor kick as it lay, from
+// the frame it is turned or moved in next: none but that of the lock before that (Timing::liftEndsRest). `buttons`, then nothing,
+// play the first pair of a round on the field `h`; `c` is counted here, from the frames in which the pair lands.
+struct Lain {
+    int c = 0, lock = -1, wave = -1, next = -1;
+    bool slid = false; // the last landing was made with no step down
+    bool stood = false; // stood up on its child as it lay, neither turned nor moved since
+    int since = 0;      // ... the frames since then
+    bool dead = false;
+    PairControl pair;
+    PlaceResult placed;
+};
+static Lain playLain(const GameField& field, const std::vector<uint8_t>& buttons, bool cancel, const Timing& clock = TM) {
+    Rules rules;
+    rules.cancel = cancel;
+    Round r;
+    r.start(rules, 20261228, 1, clock);
+    Player& p = r.player[0];
+    p.field = field;
+    PlayerEvents e[2];
+    const uint8_t none[2] = {0, 0};
+    while (!aboutToSpawn(p)) r.step(none, e);
+    Lain got;
+    for (int f = 0; f < 2000 && got.next < 0 && !got.dead; ++f) {
+        const PairControl was = p.phase == Phase::Control ? p.pair : spawnPair(r.timing);
+        const uint8_t b[2] = {f < int(buttons.size()) ? buttons[size_t(f)] : uint8_t(0), 0};
+        r.step(b, e);
+        if (got.lock < 0) {
+            const bool still = got.stood && !e[0].control.rotated && !e[0].control.moved;
+            if (e[0].control.landed) got.c = 1, got.slid = was.y == p.pair.y && was.upper == p.pair.upper;
+            else if (got.stood) got.c = 1;
+            else ++got.c;
+            const bool stands = e[0].control.kicked && p.pair.dir == DOWN && p.pair.y > was.y; // (not a kick off a wall)
+            got.stood = stands ? was.grounded : still, got.since = got.stood && !stands ? got.since + 1 : 0;
+            if (e[0].locked) got.lock = f, got.pair = p.pair, got.placed = p.placed;
+        }
+        if (e[0].waveStarted && got.wave < 0) got.wave = f;
+        if (e[0].spawned && f > 0) got.next = f;
+        got.dead = e[0].died;
+    }
+    check(got.lock >= 0 && (got.next >= 0 || got.dead), "a pair that lay: the move does not end");
+    return got;
+}
+// ... the frames from the lock to the check that finds the first wave or nothing, and from there to the next pair.
+static void checkLain(const Lain& got, const std::string& at) {
+    const int d = got.placed.split;
+    const int wait = (d ? TM.splitTime(d) + (got.c == 1) + (d == 1 && got.placed.lockY == 12 ? 13 : 14) : std::max(16 - got.c, 1)) + 2;
+    const auto is = [&](int is_, int want, const char* what) {
+        check(is_ == want, at + ": the pair lay " + std::to_string(got.c) + " frames, split " + std::to_string(d) + what + std::to_string(is_) + " frames after the lock, not " + std::to_string(want));
+    };
+    if (got.wave >= 0) is(got.wave - got.lock, wait, ", the first wave ");
+    else if (!got.dead) is(got.next - got.lock, wait + 11, ", the next pair ");
+}
+static void testLainToNextPair() {
+    int scripted = 0;
+    const auto garbage = [](const std::array<int, W>& h) {
+        GameField g;
+        for (int x = 0; x < W; ++x) addGarbage(g, x, h[size_t(x)]);
+        return g;
+    };
+    for (const int lie : {3, 5, 9, 14, 15, 16, 20, 30}) {
+        const std::string laid = ", laid " + std::to_string(lie);
+        // Beside a column three high, level with its top after 17 half steps, moved onto it (the down button does nothing in
+        // the two frames of the move). With the cancel and without: the same frames.
+        for (const bool cancel : {true, false}) {
+            std::vector<uint8_t> b(17, BTN_DOWN);
+            b.push_back(BTN_RIGHT);
+            b.resize(b.size() + size_t(lie) - 2), b.push_back(BTN_DOWN);
+            const Lain got = playLain(garbage({0, 0, 0, 3, 0, 0}), b, cancel);
+            const std::string at = std::string("moved onto a column, ") + (cancel ? "with" : "without") + " the cancel" + laid;
+            check(got.slid && got.c == lie && got.pair.x == 3 && got.pair.y == 3 && got.pair.dir == UP, at + ": it did not come to lie so");
+            checkLain(got, at), ++scripted;
+        }
+        // ... on its side, its child out over the floor.
+        {
+            std::vector<uint8_t> b(17, BTN_DOWN);
+            b[0] |= BTN_CCW;
+            b.push_back(BTN_RIGHT);
+            b.resize(b.size() + size_t(lie) - 2), b.push_back(BTN_DOWN);
+            const Lain got = playLain(garbage({0, 0, 0, 3, 0, 0}), b, false);
+            check(got.slid && got.c == lie && got.pair.x == 3 && got.pair.dir == LEFT && got.placed.split == 3, "moved onto a column on its side" + laid + ": it did not come to lie so");
+            checkLain(got, "moved onto a column on its side" + laid), ++scripted;
+        }
+        // On its side on the floor, turned: it stands up on its child in that frame (a floor kick), and none of its landing goes by.
+        {
+            std::vector<uint8_t> b(22, BTN_DOWN);
+            b[0] |= BTN_CW;
+            b.resize(40), b.push_back(BTN_CW);
+            b.resize(b.size() + size_t(lie) - 2), b.push_back(BTN_DOWN);
+            const Lain got = playLain(GameField{}, b, false);
+            check(got.c == 1 && got.stood && got.since == lie - 1 && got.pair.dir == DOWN && got.pair.y == 1, "stood up on the floor" + laid + ": it did not come to lie so");
+            checkLain(got, "stood up on the floor" + laid), ++scripted;
+        }
+    }
+    // Quick drop: of a pair that has lain, and of one moved off the column it lay on (it lands anew).
+    for (const int side : {0, int(BTN_LEFT)}) {
+        std::vector<uint8_t> b(17, BTN_DOWN);
+        b.push_back(BTN_RIGHT);
+        b.resize(b.size() + 5), b.push_back(uint8_t(BTN_DROP | side));
+        const Lain got = playLain(garbage({0, 0, 0, 3, 0, 0}), b, false);
+        check(got.lock + 1 == int(b.size()) && got.c == (side ? 1 : 7) && got.pair.x == (side ? 2 : 3), "a quick drop after lying: it did not come to lie so");
+        checkLain(got, side ? "a quick drop from a column" : "a quick drop of a pair that lay"), ++scripted;
+    }
+    // Random buttons on random fields, without the cancel.
+    Rng rng(20261228, 3);
+    int kinds[2][3]{}, stood = 0;
+    for (int i = 0; i < 30000; ++i) {
+        std::array<int, W> h;
+        const int flat = int(rng.below(11));
+        for (int x = 0; x < W; ++x) h[size_t(x)] = rng.below(3) ? flat + int(rng.below(3)) : int(rng.below(x == DEATH_X ? 12 : 14));
+        h[DEATH_X] = std::min(h[DEATH_X], 11);
+        std::vector<uint8_t> b;
+        const uint32_t hold = 1 + rng.below(6), down = 2 + rng.below(8);
+        while (b.size() < 420) {
+            uint8_t now = 0;
+            const uint32_t side = rng.below(4), turn = rng.below(5);
+            if (side < 2) now |= side ? BTN_LEFT : BTN_RIGHT;
+            if (turn < 2) now |= turn ? BTN_CW : BTN_CCW;
+            if (rng.below(down) == 0) now |= BTN_DOWN;
+            if (rng.below(200) == 0) now |= BTN_DROP;
+            b.insert(b.end(), 1 + rng.below(hold), now);
+        }
+        const Lain got = playLain(garbage(h), b, false);
+        checkLain(got, "random buttons " + std::to_string(i));
+        ++kinds[got.placed.split > 0][got.c == 1 ? 0 : got.slid ? 2 : 1], stood += got.stood && got.since > 0;
+    }
+    for (const auto& kind : kinds)
+        for (const int n : kind) check(n >= 300, "the random buttons leave out a way to come to lie");
+    check(stood >= 100, "the random buttons leave out the pairs that stood up on their child");
+    std::cout << "pairs that lay, however they came to lie: " << scripted << " by hand, and with random buttons (locked as they land, fallen and lain, moved or turned onto the ground and lain) "
+              << kinds[0][0] << ' ' << kinds[0][1] << ' ' << kinds[0][2] << ", torn " << kinds[1][0] << ' ' << kinds[1][1] << ' ' << kinds[1][2] << ", stood up on their child " << stood << '\n';
+}
+
 static void testRecordedRules() {
     PlayerEvents e[2];
     const uint8_t none[2] = {0, 0};
-    check(TM.firstSpawn == 10 && TM.checkFrames == 2 && TM.nextFrames == 10 && TM.attackFlight == 24 && TM.attackOffset == 24 &&
-              TM.garbageShake[30] == 26 && TM.garbageWaveBase == 56 && LOCK_WAIT_FLOOR == 2 && TM.lockWait == LOCK_WAIT_FLOOR,
+    check(TM.firstSpawn == 10 && TM.checkFrames == 2 && TM.nextFrames == 11 && TM.attackFlight == 24 && TM.attackOffset == 24 &&
+              TM.garbageShake[30] == 26 && TM.garbageWaveBase == 56 && LOCK_WAIT_FLOOR == 1 && TM.lockWait == LOCK_WAIT_FLOOR,
           "recorded rules: the frame counts");
 
-    // The landing after a lock: 16 frames less those the pair lay on the ground, at least lockWait.
+    // The landing after a lock: 16 frames less those the pair lay on the ground, at least lockWait. (The frame of the landing
+    // is one of them with the cancel only: restedFrames.)
+    const Timing cancel = recordedRules(TM);
+    for (int rested = 1; rested <= 20; ++rested)
+        check(cancel.landAfterLock(rested) == (rested <= 15 ? 16 - rested : 1) && TM.landAfterLock(rested - 1) == cancel.landAfterLock(rested),
+              "recorded rules: the landing after " + std::to_string(rested) + " frames on the ground");
+    // ... and the next pair with no chain: that landing and 13 frames after the lock, 14 at least.
     for (int rested = 0; rested <= 20; ++rested)
-        check(TM.landAfterLock(rested) == (rested <= 14 ? 16 - rested : 2), "recorded rules: the landing after " + std::to_string(rested) + " frames on the ground");
-    // ... and the next pair with no chain: that landing and 12 frames after the lock, 14 at least.
-    for (int rested = 0; rested <= 20; ++rested)
-        check(TM.lockToCheck(0, 0, rested) + TM.nextFrames == TM.landAfterLock(rested) + 12 && TM.landAfterLock(rested) + 12 >= 14,
-              "recorded rules: the next pair after " + std::to_string(rested) + " frames on the ground");
-    // A split: its fall, then 14 frames (13 when a piece falls one row from the 13th), then the check.
+        for (const Timing& tm : {TM, cancel})
+            check(tm.lockToCheck(0, 0, rested) + tm.nextFrames == tm.landAfterLock(rested) + 13 && tm.landAfterLock(rested) + 13 >= 14,
+                  "recorded rules: the next pair after " + std::to_string(rested) + " frames on the ground");
+    // A split: its fall, then 14 frames (13 when a piece falls one row from the 13th), then the check; without the cancel a
+    // frame more for a pair that locks in the frame it lands in.
     for (int d = 1; d <= 12; ++d)
         for (int y = 0; y < H; ++y)
-            check(TM.lockToCheck(d, y) == TM.split[size_t(d <= 11 ? d : 11)] + 2 * (d > 11) + (d == 1 && y == 12 ? 13 : 14) + 2,
-                  "recorded rules: lock to check of a split of " + std::to_string(d) + " rows from row " + std::to_string(y + 1));
+            for (const int rested : {0, 1, 5})
+                for (const Timing* tm : {&TM, &cancel})
+                    check(tm->lockToCheck(d, y, rested) == TM.split[size_t(d <= 11 ? d : 11)] + 2 * (d > 11) + (d == 1 && y == 12 ? 13 : 14) + 2 + (tm == &TM && !rested),
+                          "recorded rules: lock to check of a split of " + std::to_string(d) + " rows from row " + std::to_string(y + 1));
 
     // The wave lasts by the longest fall of a coloured piece; with none, by that of the garbage.
     {
@@ -1030,8 +1278,8 @@ static void testRecordedRules() {
               "recorded rules: a drop of which no piece stays on the field lasts a frame");
     }
 
-    // A lock: the landing, then the check 2 frames after it (the first wave, or the end), then the next pair 10 frames after
-    // the check. With the down button the pair locks in the frame it lands (nothing of the landing has run).
+    // A lock: the landing, then the check 2 frames after it (the first wave, or the end), then the next pair 11 frames after
+    // the check. With the down button the pair locks in the frame it lands (the first of the 16 of the landing).
     for (int chain = 0; chain < 2; ++chain) {
         Round r;
         r.start(Rules{}, 7, 1);
@@ -1051,9 +1299,9 @@ static void testRecordedRules() {
             if (e[0].spawned && lock >= 0) spawn = f;
         }
         check(lock >= 0 && spawn >= 0, "recorded rules: the move did not end");
-        if (!chain) check(spawn - lock == 16 + 2 + 10, "recorded rules: lock to the next pair, no chain: " + std::to_string(spawn - lock));
+        if (!chain) check(spawn - lock == 15 + 2 + 11, "recorded rules: lock to the next pair, no chain: " + std::to_string(spawn - lock));
         else
-            check(wave - lock == 16 + 2 && end - wave == length && spawn - end == 10,
+            check(wave - lock == 15 + 2 && end - wave == length && spawn - end == 11,
                   "recorded rules: lock, first wave, end of the chain, next pair: " + std::to_string(wave - lock) + ' ' +
                       std::to_string(end - wave) + ' ' + std::to_string(spawn - end));
     }
@@ -1071,8 +1319,8 @@ static void testRecordedRules() {
 
     // The last wave of a chain by its kind: nothing falls (quick, 55 frames), only garbage falls (56 and 2 a row), a
     // coloured piece falls (80 and 2 a row after the first; garbage that falls further does not count). The chain ends (the
-    // check that finds nothing, one frame) as the wave does, the next pair comes 10 frames after it, or the own confirmed
-    // garbage falls from the frame after it and the next pair comes 10 frames after its fall. What the wave sends is
+    // check that finds nothing, one frame) as the wave does, the next pair comes 11 frames after it, or the own confirmed
+    // garbage falls from the frame after it and the next pair comes 11 frames after its fall. What the wave sends is
     // confirmed as the chain ends, or as it lands when that is later (with something to offset it lands at W + 72: after
     // a quick wave, 17 frames after the end).
     {
@@ -1106,9 +1354,9 @@ static void testRecordedRules() {
                 }
                 check(end == frames[kind] && spawn >= 0, name + ": the wave began in frame 0, the chain ended in frame " + std::to_string(end));
                 if (run == 0)
-                    check(fall > 0 && spawn - end == fall + 10 && !r.player[0].incoming.total() && landed < 0,
+                    check(fall > 0 && spawn - end == fall + 11 && !r.player[0].incoming.total() && landed < 0,
                           name + ": the end, the own garbage falling, the next pair: " + std::to_string(fall) + ' ' + std::to_string(spawn - end));
-                else check(spawn - end == 10, name + ": the end to the next pair: " + std::to_string(spawn - end));
+                else check(spawn - end == 11, name + ": the end to the next pair: " + std::to_string(spawn - end));
                 if (run == 1)
                     check(landed == 48 && confirmed == end, name + ": landed " + std::to_string(landed) + ", confirmed " + std::to_string(confirmed));
                 if (run == 2)
@@ -1233,9 +1481,14 @@ int main(int argc, char** argv) {
         testMeasuredInput();
         testRecordedLockDelay();
         testPlacementTimes();
-        testStraightTimesRecorded();
+        Timing other = TM;
+        other.nextFrames = 10, other.lockWait = 2;
+        for (const bool cancelled : {true, false})
+            for (const Timing& clock : {TM, other}) testStraightTimesRecorded(cancelled, clock);
         testAgainstTurns();
         testSameFrame();
+        testLockToNextPair();
+        testLainToNextPair();
         testRecordedRules();
         testFloatingConfirm();
         testEarlyConfirm();

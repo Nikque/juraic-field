@@ -49,7 +49,7 @@ struct Settings {
     // has time to spare and narrower when it has not. By hand: the values below, as they are.
     int aiAuto = 1;
     int aiWidth = 40, aiDepth = 10, aiQueues = 3;
-    int aiBudget = 180; // milliseconds a choice may take at most (the AI begins in the first frame of the 10 before its pair appears, and its choice is made before that pair: ai/params.h thinkSpare)
+    int aiBudget = 180; // milliseconds a choice may take at most (the AI begins in the first frame of the 11 before its pair appears, and its choice is made before that pair: ai/params.h thinkSpare)
     int aiThreads = 0;  // threads of a search; 0 = as many as queues, one less than the machine has at most
     // Frames before its pair appears at which the AI begins a choice (12 = as soon as the pair before
     // has come to rest); 0 = the AI sets it for every round, as late as this machine's searches allow.

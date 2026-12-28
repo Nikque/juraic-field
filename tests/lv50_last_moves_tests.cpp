@@ -1,0 +1,543 @@
+// Whether the other player is lost whatever is played (lv50/real/last_moves.h), and the placements that clear nothing which
+// Lv50's seat keeps to from then on.
+//
+// Positions are drawn at random, most with garbage above the other player: attacks that lie there, that still fly, that are not
+// confirmed yet; a pair in the air, a landing or a chain; fields all but full; every step of the margin time. Where LastMoves is sure, the other
+// player is played through the engine in every placement and at random, as fast as the table of the ways has it or much later,
+// with the columns of the garbage and the pairs not seen drawn anew: none may live on. Of the positions it is not sure of, those
+// where nobody lived on either are counted.
+//
+// And: in a field with a piece left in the 14th row the seat plays without a search of a way of its own (lv50/net/world_impl.h).
+//
+//   lv50_last_moves_tests <the folder of ways.bin> [positions] [tries at random for each that is sure] [seed] [rounds] [steps]
+#include "play/lv50_engine.h"
+#include "play/lv50_gate.h"
+#include "game/match.h"
+#include "net/reply.h"
+#include "real/last_moves.h"
+
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <vector>
+
+using namespace juraic;
+using namespace juraic::net;
+using seat::LastMoves;
+
+static int failures = 0;
+#define CHECK(x) \
+    do { \
+        if (!(x) && ++failures <= 20) std::printf("FAILED %s:%d %s\n", __FILE__, __LINE__, #x); \
+    } while (false)
+
+namespace {
+constexpr int ME = 0, HIM = 1;
+
+bool clears(const GameField& f) {
+    Wave w;
+    return findWaveFor(f.f, w, 4, false);
+}
+
+struct Position {
+    World w;
+    std::vector<Pair> pairs;
+};
+
+// A field with nothing to clear, its columns between low and high.
+GameField drawField(Rng& rng, int low, int high, int garbage, int third) {
+    for (;;) {
+        std::vector<Cell> cell(size_t(W * 13), EMPTY);
+        int h[W];
+        for (int x = 0; x < W; ++x) h[x] = low + int(rng.below(uint32_t(high - low + 1)));
+        if (third >= 0) h[DEATH_X] = third;
+        const auto draw = [&] { return int(rng.below(100)) < garbage ? GARBAGE : Cell(1 + rng.below(4)); };
+        for (int x = 0; x < W; ++x)
+            for (int y = 0; y < h[x]; ++y) cell[size_t(y * W + x)] = draw();
+        for (int tries = 0; tries < 200; ++tries) {
+            GameField f;
+            for (int x = 0; x < W; ++x)
+                for (int y = 0; y < h[x]; ++y) detail::putCell(f, x, y, cell[size_t(y * W + x)]);
+            Wave wave;
+            if (!findWaveFor(f.f, wave, 4, false)) return f;
+            for (int x = 0; x < W; ++x)
+                for (int y = 0; y < h[x]; ++y)
+                    if (wave.cleared.get(x, y) && rng.below(3) == 0) cell[size_t(y * W + x)] = draw();
+        }
+    }
+}
+
+bool piecesLeft = false; // draw: pieces left in the 14th row over the columns of the other player, as a chain leaves them
+
+// The own seat has its pair in this frame.
+bool draw(Position& p, Rng& rng, const Setup& setup) {
+    p.pairs.clear();
+    for (int k = 0; k < 24; ++k) p.pairs.push_back({Cell(1 + rng.below(4)), Cell(1 + rng.below(4))});
+    World& w = p.w;
+    w = startWorld(setup, p.pairs.data(), 0, rng.next());
+    const int64_t from = 600 + int64_t(rng.below(14000)), now = from + int64_t(rng.below(3) ? rng.below(90) : 0);
+    const int number = 4 + int(rng.below(3));
+    w.d.frame = from + 1;
+    ai::DuelPlayer &own = w.d.player[ME], &his = w.d.player[HIM];
+    own.field = drawField(rng, 1, 8, 0, -1), own.phase = ai::DuelPhase::Spawn, own.at = now, own.nextPair = number + int(rng.below(3)) - 1;
+    const int kind = int(rng.below(9)) / 2; // low, half full, high, mostly garbage, all but full
+    his.field = kind == 0 ? drawField(rng, 0, 4, 10, -1) : kind == 1 ? drawField(rng, 3, 9, 15, -1) : kind == 2 ? drawField(rng, 7, 12, 5, 6 + int(rng.below(6)))
+               : kind == 3 ? drawField(rng, 4, 11, 60, 4 + int(rng.below(8))) : drawField(rng, 11, 13, 40, 7 + int(rng.below(5)));
+    if (piecesLeft)
+        for (int x = 0; x < W; ++x)
+            if (rng.below(2)) his.field.row14[size_t(x)] = GARBAGE;
+    his.phase = ai::DuelPhase::Control, his.spawnFrame = from - int64_t(rng.below(40)), his.nextPair = number;
+    his.scoring.pool = int(rng.below(70)), his.scoring.allClear = rng.below(8) == 0;
+    static constexpr int MOST[] = {12, 36, 90, 240};
+    int owed = kind == 4 && rng.below(3) ? int(rng.below(8)) : 6 + int(rng.below(uint32_t(MOST[rng.below(4)])));
+    Incoming& in = his.incoming;
+    if (owed > 1 && rng.below(2)) { // (a chain that is over, or about to be: some landed, the rest on its way)
+        in.pending = int(rng.below(uint32_t(owed)));
+        int left = owed - in.pending;
+        for (int k = 0; k < 2 && left > 0; ++k) {
+            const int part = k ? left : 1 + int(rng.below(uint32_t(left)));
+            const Flight f{int32_t(from + 1 + rng.below(24)), part};
+            if (rng.below(2)) pushFlight(in.fly, in.flyCount, f);
+            else pushFlight(in.air, in.airCount, f);
+            left -= part;
+        }
+        in.confirmAt = from + 1 + int64_t(rng.below(60));
+        if (rng.below(3) == 0) in.confirmed = int(rng.below(20));
+    } else
+        in.confirmed = owed;
+    if (rng.below(2)) { // (the pair in the air is on its way down already)
+        const unsigned legal = legalPlacements(his.field);
+        int id = int(rng.below(PLACEMENTS));
+        for (int k = 0; k < PLACEMENTS && !(legal >> id & 1); ++k) id = (id + 1) % PLACEMENTS;
+        const Way way = wayOf(his.field, id, setup);
+        if (!(legal >> id & 1) || way.check <= 0) return false;
+        w.known = std::max(w.known, windowKnown(w.d));
+        putWay(w, HIM, id, env::notBefore(way, his.spawnFrame, w.d.frame - 1));
+    }
+    while (w.d.state == RoundState::Playing && w.d.player[ME].phase != ai::DuelPhase::Control)
+        if (!advance(w)) break;
+    if (w.d.state != RoundState::Playing || w.d.player[ME].phase != ai::DuelPhase::Control) return false;
+    w.known = std::max(w.known, windowKnown(w.d));
+    if (rng.below(6) == 0) w.known = std::min(int(p.pairs.size()), w.known + 8), w.beyond = true;
+    return true;
+}
+
+struct Rival {
+    Rng rng;
+    const Setup& setup;
+    int64_t received = 0;
+    int64_t played = 0;
+
+    // Plays on until the other player has a pair in the hands. -1: dead; 1: lives on (all of it offset, or fallen, and room to
+    // play in; or `pairs` played); 0: to play.
+    int on(World& w, int pairs) {
+        while (w.d.state == RoundState::Playing && w.d.player[HIM].phase != ai::DuelPhase::Control)
+            if (!advanceUntil(w, w.d.frame + 100000)) break;
+        if (w.d.player[HIM].phase == ai::DuelPhase::Dead) return -1;
+        if (w.d.player[ME].incoming.received != received || w.d.state != RoundState::Playing) return 1;
+        int h[W], room = 0;
+        w.d.player[HIM].field.heights(h);
+        for (int x = 0; x < W; ++x) room += x == DEATH_X ? 0 : 12 - std::min(12, h[x]);
+        return (!w.d.player[HIM].incoming.total() && room > 8) || pairs <= 0 ? 1 : 0;
+    }
+    int late() { return rng.below(3) == 0 ? 0 : rng.below(3) ? int(rng.below(60)) : int(rng.below(600)); }
+    bool put(World& w, int id, int late) {
+        const ai::DuelPlayer& p = w.d.player[HIM];
+        Way way = wayOf(p.field, id, setup);
+        if (way.check <= 0) return false;
+        way = env::notBefore(way, p.spawnFrame, w.d.frame - 1);
+        way.lock = int16_t(way.lock + late), way.check = int16_t(way.check + late);
+        way.soft = int16_t(rng.below(2) ? way.soft : rng.below(uint32_t(way.soft + 1)));
+        putWay(w, HIM, id, way);
+        ++played;
+        return true;
+    }
+    // Every placement of `deep` pairs, then at random. True: the other player lives on.
+    bool every(const World& w, int deep, int pairs) {
+        const unsigned legal = legalPlacements(w.d.player[HIM].field);
+        for (unsigned left = legal; left; left &= left - 1) {
+            World n = w;
+            if (!put(n, std::countr_zero(left), late())) continue;
+            redraw(n, rng.next());
+            const int is = on(n, pairs - 1);
+            if (is > 0 || (is == 0 && (deep > 1 ? every(n, deep - 1, pairs - 1) : random(n, pairs - 1)))) return true;
+        }
+        return false;
+    }
+    // One game: now a placement at random, now the one that leaves the least above the field, now the lowest third column.
+    bool random(World w, int pairs) {
+        for (;; --pairs) {
+            const int is = on(w, pairs);
+            if (is) return is > 0;
+            const unsigned legal = legalPlacements(w.d.player[HIM].field);
+            if (!legal) return false;
+            const int style = int(rng.below(4)), wait = late();
+            World best;
+            int64_t least = INT64_MAX;
+            if (style == 0) {
+                int id = int(rng.below(PLACEMENTS));
+                while (!(legal >> id & 1)) id = (id + 1) % PLACEMENTS;
+                best = w;
+                if (!put(best, id, wait)) continue;
+                least = 0;
+            } else
+                for (unsigned left = legal; left; left &= left - 1) {
+                    World n = w;
+                    if (!put(n, std::countr_zero(left), wait)) continue;
+                    World end = n;
+                    const int then = on(end, 99);
+                    int h[W];
+                    const ai::DuelPlayer& q = end.d.player[HIM];
+                    q.field.heights(h);
+                    const int64_t score = then < 0 ? INT64_MAX - 1 : then > 0 ? -1 : int64_t(q.incoming.total()) * (style == 3 ? 1 : 100) + h[DEATH_X] * (style == 3 ? 100 : 1);
+                    if (score < least) least = score, best = n;
+                }
+            if (least == INT64_MAX) return false;
+            w = best;
+            redraw(w, rng.next());
+        }
+    }
+};
+
+const char* phaseName(const ai::DuelPlayer& p) { return p.phase == ai::DuelPhase::Control ? "a pair in the air" : p.phase == ai::DuelPhase::Check ? "a landing or a chain" : "waiting for a pair"; }
+
+// ordered: the order the next garbage of the other player falls in has been read (World::order).
+void positions(int count, int tries, uint64_t seed, int steps, bool ordered = false) {
+    Rng rng(seed, 0x6C617374), orders(seed, 0x6F726472);
+    const Setup setup = Setup::make(Physics::Real);
+    LastMoves last;
+    int sure = 0, cut = 0, lived = 0, deepest = 0, alive = 0, missed = 0, missedCut = 0, asked = 0, sureSteps = 0, moving = 0, unseen = 0, bare = 0, both = 0, onlyFalls = 0, onlySure = 0;
+    int64_t micros = 0, most = 0, played = 0, sureMicros = 0;
+    int more = 0;
+    for (int k = 0; k < count;) {
+        Position p;
+        if (!draw(p, rng, setup)) continue;
+        ++k;
+        bool whatever = false; // sure whatever the order
+        if (ordered) {
+            whatever = last.certain(p.w, ME, steps);
+            std::array<uint8_t, W> order{0, 1, 2, 3, 4, 5};
+            orders.shuffle(order.data(), order.size());
+            p.w.order[HIM] = p.w.d.nextGarbageOrder[HIM] = order;
+        }
+        const auto begin = std::chrono::steady_clock::now();
+        const bool is = last.certain(p.w, ME, steps);
+        const int64_t us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - begin).count();
+        micros += us, most = std::max(most, us), cut += last.cut, asked += last.steps > 0;
+        CHECK(!is || !last.cut);
+        CHECK(!whatever || is || last.cut);
+        more += ordered && is && !whatever;
+        Rival him{Rng(rng.next()), setup, p.w.d.player[ME].incoming.received};
+        if (view(p.w, ME).pub.player[HIM].phase != ai::DuelPhase::Control && !p.w.d.player[ME].incoming.total()) { // (the reading of the answers has a look of its own at what falls next)
+            bool now = true; // (dead before his next pair, whatever the columns)
+            for (int k = 0; k < 40 && now; ++k) {
+                World w = p.w;
+                redraw(w, him.rng.next());
+                now = him.on(w, 99) < 0;
+            }
+            const bool falls = reply::outlookOf(view(p.w, ME)).falls;
+            both += is && falls, onlyFalls += !is && falls, onlySure += is && now && !falls;
+        }
+        if (is) {
+            ++sure, deepest = std::max(deepest, last.depth), sureSteps = std::max(sureSteps, last.steps), sureMicros = std::max(sureMicros, us);
+            bare += p.w.d.player[HIM].incoming.total() == 0;
+            moving += ledgerNext(p.w.d.player[HIM].incoming, p.w.d.frame) >= 0;
+            unseen += p.w.d.player[HIM].nextPair - 1 + last.depth >= p.w.known;
+            bool live = false;
+            World w = p.w;
+            const int now = him.on(w, 99);
+            if (now > 0) live = true;
+            if (now == 0) live = him.every(w, 2, 14);
+            for (int t = 0; t < tries && !live; ++t) {
+                World n = p.w;
+                redraw(n, him.rng.next());
+                live = him.random(n, 14);
+            }
+            if (live && ++lived <= 5) {
+                std::printf("position %d: sure (%d steps, %d pairs), but the other player lives on: %s, %d above, %d of them confirmed\n", k, last.steps, last.depth + 1,
+                            phaseName(p.w.d.player[HIM]), p.w.d.player[HIM].incoming.total(), p.w.d.player[HIM].incoming.confirmed);
+            }
+        } else {
+            // (not sure: does anybody live on, in every placement of the next two pairs?)
+            World w = p.w;
+            const int now = him.on(w, 99);
+            bool live = now > 0;
+            if (now == 0) live = him.every(w, 2, 14);
+            for (int t = 0; t < 40 && !live; ++t) {
+                World n = p.w;
+                redraw(n, him.rng.next());
+                live = him.random(n, 14);
+            }
+            ++(live ? alive : missed);
+            missedCut += !live && last.cut;
+        }
+        played += him.played;
+    }
+    if (ordered) std::printf("the order of the next garbage read: %d sure by it alone\n", more);
+    CHECK(!ordered || more > 0);
+    std::printf("%d positions, %d sure (up to %d pairs, %d while garbage was on its way, %d with a pair not seen), %d of them lived on; %d not sure: %d lived on, %d did not (%d of them cut at the limit); %lld pairs played\n",
+                count, sure, deepest + 1, moving, unseen, lived, count - sure, alive, missed, missedCut, static_cast<long long>(played));
+    std::printf("time: %.1f us a position, %lld at the most (%lld and %d steps of those sure), %d read, %d cut at the limit; %d sure with nothing above\n", double(micros) / count, static_cast<long long>(most),
+                static_cast<long long>(sureMicros), sureSteps, asked, cut, bare);
+    std::printf("dead by what falls next, as the reading of the answers has it (net/reply.h): %d of them sure, %d not; %d sure that it does not have\n", both, onlyFalls, onlySure);
+    CHECK(lived == 0 && both > 0 && onlySure == 0);
+    CHECK(sure > count / 20 && moving > 0 && bare > 0);
+}
+
+GameField fieldOf(const char* rows) { // from the top row down, '.' empty, '6' garbage
+    GameField f;
+    const int n = int(std::strlen(rows)) / W;
+    for (int k = 0; k < n * W; ++k)
+        if (rows[k] != '.') detail::putCell(f, k % W, n - 1 - k / W, rows[k] == '6' ? GARBAGE : Cell(rows[k] - '0'));
+    return f;
+}
+
+// Positions made by hand.
+void byHand() {
+    const Setup setup = Setup::make(Physics::Real);
+    std::vector<Pair> pairs{{1, 2}, {1, 2}, {3, 4}, {1, 2}, {3, 4}, {1, 2}, {3, 4}};
+    LastMoves last;
+    const auto sure = [&](const GameField& his, int confirmed, Pair hand, int64_t frame = 4000, bool bonus = false, int coming = 0) {
+        World w = startWorld(setup, pairs.data(), 4, 1);
+        pairs[1] = hand;
+        w.d.frame = frame + 1;
+        for (ai::DuelPlayer& p : w.d.player) p.phase = ai::DuelPhase::Control, p.spawnFrame = frame, p.nextPair = 2;
+        w.d.player[HIM].field = his, w.d.player[HIM].incoming.confirmed = confirmed, w.d.player[HIM].scoring.allClear = bonus;
+        w.d.player[ME].incoming.confirmed = coming;
+        return last.certain(w, ME, 6000);
+    };
+    const char* const junk = "66.666" "666666" "666666" "666666" "666666" "666666" "666666" "666666"; // the third column seven high
+    CHECK(sure(fieldOf(junk), 30, {1, 2}));
+    CHECK(!sure(fieldOf(junk), 24, {1, 2})); // (one row short)
+    CHECK(!sure(fieldOf(junk), 25, {1, 2})); // (dead only if the odd piece falls in the third column)
+    CHECK(sure(fieldOf(junk), 60, {1, 2}) && !sure(fieldOf(junk), 0, {1, 2}));
+    // Nothing above: room in the third column alone, and with one column more to play in.
+    CHECK(sure(fieldOf("66.666" "66.666" "666666" "666666" "666666" "666666" "666666" "666666" "666666" "666666" "666666" "666666" "666666"), 0, {1, 2}));
+    CHECK(!sure(fieldOf("...666" "...666" "...666" "...666" "666666" "666666" "666666" "666666" "666666" "666666" "666666" "666666"), 0, {1, 2}));
+    CHECK(!sure(fieldOf(junk), 30, {1, 2}, 4000, false, 1)); // (garbage above the own field)
+    // Three of a colour on the side: a clear with the points of an all clear waiting takes all of it off, one without does not.
+    const char* const three = "111666" "666666" "666666" "666666" "666666" "666666" "666666" "666666";
+    CHECK(sure(fieldOf(three), 60, {1, 2}) && !sure(fieldOf(three), 30, {1, 2}, 4000, true));
+    CHECK(!sure(fieldOf(three), 30, {1, 2}, 95 * 60 + 32 * 60 * 9)); // (at a point a piece the forty points of it are enough)
+    // Not a piece at seventy points, one at fifty-two: a second before the margin time he may wait for it, long before he may not.
+    const char* const side = "666661" "666661" "666661" "666666" "666666" "666666" "666666";
+    CHECK(sure(fieldOf(side), 30, {1, 2}, 4000) && !sure(fieldOf(side), 30, {1, 2}, 94 * 60));
+    // A chain is over in eighteen frames: no pair is down before that, so all of it falls with the one in the hands, which clears
+    // nothing - with a piece floating above a gap as well. Were it over later, the next pair would clear, with the points of an
+    // all clear waiting, before any of it falls.
+    const auto soon = [&](bool top, int frames) {
+        World w = startWorld(setup, pairs.data(), 4, 1);
+        pairs[1] = {3, 4}, pairs[2] = {1, 2};
+        w.d.frame = 4001;
+        for (ai::DuelPlayer& p : w.d.player) p.phase = ai::DuelPhase::Control, p.spawnFrame = 4000, p.nextPair = 2;
+        ai::DuelPlayer& his = w.d.player[HIM];
+        his.field = fieldOf(three), his.incoming.pending = 30, his.incoming.confirmAt = 4000 + frames, his.scoring.allClear = true;
+        if (top) his.field.row14[5] = GARBAGE;
+        return last.certain(w, ME, 6000);
+    };
+    CHECK(soon(false, 18) && soon(true, 18));
+    CHECK(!soon(false, 40) && !soon(true, 40));
+    pairs[2] = {3, 4};
+    // Nothing seen can save him, but it falls in two parts, with a pair in between.
+    CHECK(sure(fieldOf("666666" "666666" "666666"), 90, {3, 4}) && last.depth == 1);
+
+    // The placements that clear nothing.
+    const GameField own = fieldOf("11.22." "343434");
+    const Pair hand[3] = {{1, 2}, {3, 4}, {3, 4}};
+    const unsigned quiet = seat::quietMoves(own, hand, 3, ~0u);
+    CHECK(quiet && quiet == (quiet & legalPlacements(own)));
+    for (int id = 0; id < PLACEMENTS; ++id) {
+        GameField g = own;
+        if (!(legalPlacements(own) >> id & 1)) continue;
+        place(g, placement(id), hand[0]);
+        CHECK((quiet >> id & 1) == !clears(g));
+    }
+    // One place left, and it is the third column to the top: nothing to play on with.
+    const GameField full = fieldOf("66.666" "66.666" "666666" "666666" "666666" "666666" "666666" "666666" "666666" "666666" "666666" "666666" "666666");
+    CHECK(!seat::quietMoves(full, hand, 1, ~0u));
+    // The third column is left alone from its eighth row on, unless there is nothing else.
+    const GameField high = fieldOf("66.666" "666666" "666666" "666666" "666666" "666666" "666666" "666666");
+    const unsigned plain = seat::plainMoves(high, seat::quietMoves(high, hand, 1, ~0u));
+    CHECK(plain && !(plain & (1u << 2 | 1u << 13)));
+    CHECK(seat::plainMoves(high, 1u << 2) == 1u << 2);
+}
+
+// Rounds of the engine played by the seat itself, its tree with an evaluator of no network and a fixed amount to read.
+struct Seen {
+    std::vector<int> moves, calm;
+    std::vector<uint8_t> buttons;
+    int cleared = 0, kept = 0, turned = 0; // pairs that cleared something though the other player was lost; pairs kept to; other moves for it
+    bool died = false;
+    int64_t judged = 0; // pairs for which it was worked out whether the other player is lost
+    int floating = 0;   // pairs that appeared with a piece left in the 14th row above a gap
+};
+// floating: fields with a piece left in the 14th row above a gap, as a chain leaves it. line: the win chance from which on it is
+// worked out (the evaluator here knows of none, so all pairs but where that is what is tested).
+Seen round(uint64_t seed, bool lost, bool calmEnd, bool floating = false, float line = 0) {
+    Seen out;
+    seat::Config config;
+    std::string error;
+    CHECK(seat::configFrom(std::string("dummy,draws=8,keep=1,calmend=") + (calmEnd ? "1" : "0"), config, error));
+    config.room.threads = 0, config.room.params.threads = 1, config.room.idleMillis = 0;
+    config.room.priority = net::room::Priority::Normal; // (each pair waits for the tree: below the others it would hardly run on a busy machine)
+    config.room.params.simulations = 32, config.minDepth = 32, config.slowLimit = config.shallowLimit = config.deadLimit = 1 << 30;
+    config.stoppedClock = true;
+    CHECK(config.calmLine >= 0.95f && config.calmLine < 1);
+    config.calmLine = line;
+    fake::Gate gate;
+    config.room.testInLoop = [&gate] { gate.atLoop(); };
+    config.beforeChoose = [&gate](net::room::ThinkRoom& room, const ai::Observation& o) {
+        if (o.self().phase == Phase::Next && o.self().wait <= 2) gate.grant(room, 48);
+    };
+    seat::NetSeat agent(std::move(config));
+    struct Release {
+        fake::Gate& gate;
+        ~Release() { gate.close(); }
+    } release{gate};
+    const Setup setup = Setup::make(Physics::Real);
+    Rng rng(seed, 0x73656174);
+    Round r;
+    r.start(setup.rules, seed, 2, setup.timing);
+    r.player[ME].field = drawField(rng, 2, 6, 0, -1);
+    r.player[HIM].field = lost ? drawField(rng, 7, 10, 85, 8 + int(rng.below(3))) : drawField(rng, 1, 5, 0, -1);
+    r.player[HIM].incoming.confirmed = lost ? 30 + int(rng.below(60)) : int(rng.below(40));
+    if (floating)
+        for (Player& p : r.player) {
+            p.field = drawField(rng, 8, 11, 30, 8);
+            p.incoming.confirmed = 0;
+            for (int x = 0; x < W; ++x)
+                if (x != DEATH_X && rng.below(2)) p.field.row14[size_t(x)] = GARBAGE;
+        }
+    agent.startRound(ME, seed);
+    ai::Observation seen;
+    ai::InputPlanner planner;
+    ai::InputPath path;
+    size_t at = 0;
+    const int slow = int(rng.below(60));
+    int wait = 0;
+    while (r.state == RoundState::Playing && r.frame < 3000 && r.player[ME].moves < 10) {
+        ai::observe(r, ME, seen);
+        out.floating += seen.self().phase == Phase::Next && seen.self().wait == 1 && env::floatingColumns(seen.self().field);
+        uint8_t buttons[2] = {agent.frame(seen), 0};
+        const Player& p = r.player[HIM];
+        if (p.phase == Phase::Control || (p.phase == Phase::Next && p.wait == 1 && !p.field.dead())) {
+            if (p.phase == Phase::Next) { // (one of the placements at random, after a while)
+                path = {}, at = 0, wait = slow ? int(rng.below(uint32_t(slow))) : 0;
+            } else if (wait > 0)
+                --wait;
+            else {
+                if (path.buttons.empty()) {
+                    const unsigned legal = legalPlacements(p.field);
+                    int id = int(rng.below(PLACEMENTS));
+                    for (int k = 0; k < PLACEMENTS && !(legal >> id & 1); ++k) id = (id + 1) % PLACEMENTS;
+                    if (!planner.plan(p.field, p.pair, placement(id), r.timing, 100, path)) path.buttons.assign(1, BTN_DOWN);
+                    at = 0;
+                }
+                buttons[HIM] = at < path.buttons.size() ? path.buttons[at++] : uint8_t(BTN_DOWN);
+            }
+        }
+        out.buttons.push_back(buttons[ME]);
+        PlayerEvents events[2];
+        r.step(buttons, events);
+        if (events[ME].waveStarted) {
+            const auto& log = agent.stats()->log;
+            if (!log.empty() && log.back().calm) ++out.cleared;
+        }
+    }
+    out.died = r.player[ME].field.dead();
+    out.judged = agent.stats()->calmAsked;
+    gate.close();
+    agent.suspend();
+    for (const seat::PairLog& row : agent.stats()->log) out.moves.push_back(row.move), out.calm.push_back(row.calm), out.kept += row.calm > 0, out.turned += row.calm == 2;
+    CHECK(agent.stats()->illegal == 0 && agent.fallback() == 0);
+    return out;
+}
+void seats(int count) {
+    int kept = 0, turned = 0, same = 0, open = 0;
+    int64_t judged = 0;
+    for (int k = 0; k < count; ++k) {
+        const uint64_t seed = 100 + uint64_t(k);
+        const Seen on = round(seed, true, true), off = round(seed, true, false);
+        CHECK(on.cleared == 0 && !on.died);
+        kept += on.kept, turned += on.turned, judged += on.judged;
+        CHECK(off.kept == 0 && off.judged == 0);
+        // Below the line nothing is worked out, and the round is that of the seat without it.
+        const Seen below = round(seed, true, true, false, 2);
+        CHECK(below.judged == 0 && below.kept == 0 && below.moves == off.moves && below.buttons == off.buttons);
+        // The moves are those of the seat without it up to the first pair that would have cleared something.
+        for (size_t i = 0; i < on.moves.size() && i < off.moves.size() && on.calm[i] < 2; ++i) CHECK(on.moves[i] == off.moves[i]);
+        const Seen a = round(seed, false, true), b = round(seed, false, false);
+        const bool never = a.turned == 0;
+        open += never;
+        if (never) {
+            CHECK(a.buttons == b.buttons && a.moves == b.moves);
+            same += a.buttons == b.buttons;
+        }
+    }
+    std::printf("%d rounds with the other player lost: %d pairs that clear nothing, %d of them another move than without it; %d of %d other rounds with the same buttons\n", count, kept, turned, same, open);
+    CHECK(judged > count && kept > count && turned > count / 4 && open > count / 2);
+}
+// The table has the ways of the fields with a piece left in the 14th row as well: none is searched for while rounds are played.
+void floats(int count) {
+    const int64_t from = env::wayCounts.asked;
+    int pairs = 0;
+    for (int k = 0; k < count; ++k) pairs += round(700 + uint64_t(k), false, true, true).floating;
+    std::printf("%d rounds with pieces left in the 14th row: %d pairs, %lld ways not from the table\n", count, pairs, static_cast<long long>(env::wayCounts.asked - from));
+    CHECK(pairs > 5 * count && env::wayCounts.asked == from);
+
+    // They are over as soon as those a search finds.
+    const Setup setup = Setup::make(Physics::Real);
+    const env::WayClock& clock = env::wayClock(setup.timing, 100);
+    PairControl born = spawnPair(clock.route);
+    Rng rng(9, 0x666C6F61);
+    int ways = 0, closed = 0;
+    for (int k = 0; k < 400; ++k) {
+        GameField f = drawField(rng, 6, 13, 50, 6 + int(rng.below(6)));
+        for (int x = 0; x < W; ++x)
+            if (rng.below(2)) f.row14[size_t(x)] = GARBAGE;
+        if (!env::floatingColumns(f)) continue;
+        const int64_t before = env::wayCounts.asked;
+        std::vector<uint8_t> buttons[PLACEMENTS];
+        for (unsigned left = legalPlacements(f); left; left &= left - 1) {
+            const int id = std::countr_zero(left);
+            CHECK(tableWay(f, id, setup, born, buttons[id]) == (wayOf(f, id, setup).check > 0));
+        }
+        CHECK(env::wayCounts.asked == before);
+        for (unsigned left = legalPlacements(f); left; left &= left - 1) {
+            const int id = std::countr_zero(left);
+            FoundWay found;
+            env::openWay(clock, f, id, found);
+            const int end = buttons[id].empty() ? 0 : ai::FastestSearch::over(f, born, buttons[id], clock.route, 100);
+            CHECK(end == found.end);
+            ++(end ? ways : closed);
+        }
+    }
+    std::printf("%d ways of fields with pieces left in the 14th row, %d placements closed by them\n", ways, closed);
+    CHECK(ways > 1000);
+}
+} // namespace
+
+int main(int argc, char** argv) {
+    const std::filesystem::path folder = argc > 1 ? argv[1] : "lv50";
+    WayTable::Header head{};
+    std::ifstream file(folder / "ways.bin", std::ios::binary);
+    if (!file.read(reinterpret_cast<char*>(&head), sizeof head) || std::memcmp(head.magic, WayTable::MAGIC, sizeof head.magic) || head.version != WayTable::VERSION) {
+        std::printf("skipped: no table of the ways of this version\n");
+        return 77;
+    }
+    file.close();
+    seat::tableFolder = folder;
+    std::string error;
+    if (!seat::waysReady(error)) return std::printf("FAILED: %s\n", error.c_str()), 1;
+    byHand();
+    positions(argc > 2 ? std::atoi(argv[2]) : 1500, argc > 3 ? std::atoi(argv[3]) : 30, argc > 4 ? uint64_t(std::atoll(argv[4])) : 1, argc > 6 ? std::atoi(argv[6]) : seat::Config{}.calmSteps);
+    positions(argc > 2 ? std::atoi(argv[2]) : 1500, argc > 3 ? std::atoi(argv[3]) : 30, argc > 4 ? uint64_t(std::atoll(argv[4])) : 2, argc > 6 ? std::atoi(argv[6]) : seat::Config{}.calmSteps, true);
+    seats(argc > 5 ? std::atoi(argv[5]) : 20);
+    floats(12);
+    piecesLeft = true;
+    positions(argc > 2 ? std::atoi(argv[2]) : 500, argc > 3 ? std::atoi(argv[3]) : 30, 3, argc > 6 ? std::atoi(argv[6]) : seat::Config{}.calmSteps);
+    std::printf(failures ? "%d FAILED\n" : "all passed\n", failures);
+    return failures ? 1 : 0;
+}

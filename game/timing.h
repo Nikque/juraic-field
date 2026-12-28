@@ -20,13 +20,16 @@
 
 namespace juraic {
 
-// The values below that records of the real game do not settle yet, each kept in one place.
-// Timing::lockWait: [M] the landing after a lock is 16 frames less those the pair lay, 2 at least (1,450 of 1,454 pairs;
-// all 176 that lay 15 frames or more: 2), and the next pair comes that and 12 frames after the lock with no chain.
-inline constexpr int LOCK_WAIT_FLOOR = 2;
-// Timing::emptyDrop: frames of a drop of which no piece stays on the field (two records, both 1, the next pair 10 frames
-// after it).
+// Values read off records of the real game, each kept in one place.
+// Timing::lockWait: [M] the landing after a lock is 16 frames less those the pair lay, the frame of the lock counted, 1 at
+// least, and the next pair can be moved that and 13 frames after the lock with no chain (4,144 of 4,145 pairs and 6,771 of
+// 6,772 in two sets of records).
+inline constexpr int LOCK_WAIT_FLOOR = 1;
+// Timing::emptyDrop: frames of a drop of which no piece stays on the field (two records, both 1).
 inline constexpr int EMPTY_DROP_FRAMES = 1;
+// What Timing::placeFrames counts after the lock at the end of its way, whatever a clock has for them: the landing, and the
+// frames from the check that finds nothing to the next pair (Timing::spawnToLock takes them off).
+inline constexpr int PLACE_LAND_FRAMES = 16, PLACE_NEXT_FRAMES = 10;
 
 struct Timing {
     // ---- the falling pair, frame by frame ----
@@ -148,14 +151,18 @@ struct Timing {
     // No rotation is accepted for this many frames after a quick turn starts.
     int quickTurnLock = 3; // [K] accepted again from the 4th frame
     // After the lock: the landing animation, checkFrames to the first wave (or the end of the move: the check that finds
-    // nothing), then (waves, garbage) and the time for the next pair to appear. Their sum, 28, is measured [V][R];
-    // [M] the first wave comes 2 frames after the end of the landing, and the next pair 10 frames after the check that
-    // finds nothing (or after the end of the fall of garbage) - every pair of the records.
-    int landFrames = 16;
+    // nothing), then (waves, garbage) and the time until the next pair can be moved. [M] the first wave comes 2 frames
+    // after the end of the landing, and the next pair can be moved 11 frames after the check that finds nothing (or after
+    // the end of the fall of garbage): it is seen on the field for a frame before - every pair of the records. A pair
+    // dropped with the down button is placeBase frames from the next one so [V][R].
+    // The landing: 16 frames, the frame in which the pair comes to rest among them. 15 here, since restedFrames counts from
+    // the frame after that one; 16 where it counts that one too (Timing::firstOwnLanding: otherModel, recordedRules).
+    int landFrames = 15;
     int checkFrames = 2;
-    int nextFrames = 10;
+    int nextFrames = 11;
     // [M] after a split the landing ends split[distance] + 14 frames after the lock; 13 when the piece that stays is in
-    // the 13th row and the other falls one row (every split of the records).
+    // the 13th row and the other falls one row (every split of the records). In the records a pair has lain a frame at least
+    // when it locks: Timing::lockLag.
     int splitLandFrames = 14;
     // A drop of which no piece stays on the field takes this long (garbageFrames).
     int emptyDrop = EMPTY_DROP_FRAMES;
@@ -230,11 +237,11 @@ struct Timing {
     // make it fall: the pair steps down when its own fall brings the next half step, from Timing::liftGain, the frame of
     // the kick not counted - seven frames in the upper half, the half step in the eighth (twenty kicks, all so).
     bool liftWaits = false;
-    // With firstOwnLanding: a pair that lay and was kicked up from the floor (turned child down with no room below) has
+    // A pair that lay and was kicked up from the floor (turned child down with no room below) has
     // no clock of the landing animation until it is turned again - lying on its child for the seven frames after that
     // turn, the next pair came no sooner (six pairs of six in the records; a turn of a lying pair with no kick starts
     // the clock anew: seventeen of seventeen, and so does a turn after such a kick: seven pairs).
-    bool liftEndsRest = false;
+    bool liftEndsRest = true;
     // A pair that lies and is turned so that nothing is under it any more falls half a cell in that very frame,
     // whatever is held - also in the second frame of a move; not when the turn takes the child below the axis (records of
     // the real game: 71 such turns of 71, four of them with no down button).
@@ -258,6 +265,10 @@ struct Timing {
     // held in the lower half (three pairs made their next half step of their own in the thirteenth frame from the frame
     // of the turn, as ten of 128 a frame make it; without it the model had that step five frames later).
     bool riseCounts = false;
+    // Timing::quickRise, a pair that lay and stands on its child after the quick turn: the clock of the landing animation
+    // (Timing::firstOwnLanding) runs on through the turn (pairs turned so as the last thing before they locked: 18 of 18
+    // had the next pair as soon as this makes it, one to three frames sooner than with the clock begun anew).
+    bool riseKeepsRest = false;
     // Timing::quickFall only after a quick turn that takes the child from below to above, and with the count of the
     // fall kept as it is elsewhere (Timing::fallOnGround): a pair that fell with the down button held made two half
     // steps in the third frame after such a turn, as 32/256 a frame from the frame of the turn make it.
@@ -341,30 +352,36 @@ struct Timing {
     int placeFrames(int x, int y) const {
         return placeBase + placePerColumn * std::abs(x - 2) + placePerRow * (11 - y);
     }
-    // Phase::Split: from the lock, the piece of a split that falls `distance` cells.
+    // From the lock to the end of the fall of the piece of a split that falls `distance` cells.
     int splitTime(int distance) const {
         return distance <= 0 ? 0 : distance <= 11 ? split[distance] : split[11] + 2 * (distance - 11);
     }
+    // A pair that locks in the frame it comes to rest in (rested 0: the down key without landThenLock) is locked by the real
+    // game a frame later, once it has lain; so its piece begins to fall a frame later. From such a pair to the next one it is
+    // placeFrames + split[distance], measured [R] and in the records [M]; a pair that lay before its lock is not late.
+    int lockLag(int rested) const { return landThenLock || rested > 0 ? 0 : 1; }
+    // Phase::Split, the pair having lain `rested` frames (restedFrames) at its lock.
+    int splitPhase(int distance, int rested) const { return distance <= 0 ? 0 : lockLag(rested) + splitTime(distance); }
     // Phase::Land after a split, to the end of the landing; lockY = the row of the piece that stays (PlaceResult::lockY).
     int landAfterSplit(int distance, int lockY) const { return splitLandFrames - (distance == 1 && lockY == 12 ? 1 : 0); }
     // The landing waited for after a lock with no split, the pair having lain `rested` frames (restedFrames).
     int landAfterLock(int rested) const { return landFrames - rested < lockWait ? lockWait : landFrames - rested; }
     // From the lock to the frame the first wave is looked for (the end of the landing and checkFrames after it).
     int lockToCheck(int splitDistance, int lockY, int rested = 0) const {
-        return (splitDistance > 0 ? splitTime(splitDistance) + landAfterSplit(splitDistance, lockY) : landAfterLock(rested)) + checkFrames;
+        return (splitDistance > 0 ? splitPhase(splitDistance, rested) + landAfterSplit(splitDistance, lockY) : landAfterLock(rested)) + checkFrames;
     }
     // A pair dropped with the down button: the frames it lies before it locks (landThenLock), and the frames of the
     // landing animation it has had by then (restedFrames: with firstOwnLanding the frame of the landing is one of them).
     int dropLie() const { return landThenLock ? 1 : 0; }
     int dropRested() const { return landThenLock ? (firstOwnLanding ? 2 : 1) : 0; }
     // From the appearance of a pair to its lock by the straight way with the axis at (x, y) (placeFrames).
-    int spawnToLock(int x, int y) const { return placeFrames(x, y) - landFrames - checkFrames - nextFrames + dropLie(); }
+    int spawnToLock(int x, int y) const { return placeFrames(x, y) - PLACE_LAND_FRAMES - checkFrames - PLACE_NEXT_FRAMES + dropLie(); }
     // ... and to the frame before the next pair appears, when the move starts no chain (tests/frame_tests.cpp plays every
     // one frame by frame).
     int straightFrames(int x, int lockY, int split) const { return spawnToLock(x, lockY) + lockToCheck(split, lockY, dropRested()) + nextFrames; }
     // What a split adds to a move whose pair locks in row lockY (placeFrames counts a lock with no split and no rest).
     int splitFrames(int distance, int lockY) const {
-        return distance <= 0 ? 0 : splitTime(distance) + landAfterSplit(distance, lockY) - landFrames;
+        return distance <= 0 ? 0 : splitPhase(distance, dropRested()) + landAfterSplit(distance, lockY) - landFrames;
     }
     // For drawing: frames after the lock at which the falling piece of a split
     // has come down `distance` cells. The rest of the split time passes after
@@ -411,6 +428,8 @@ inline constexpr Timing DEFAULT_TIMING{};
 inline constexpr Timing otherModel(Timing t) {
     t.landThenLock = true, t.turnLockFrames = 7, t.readyOnGround = true, t.quickTurnFlip = true;
     t.quickFall = 32, t.quickFallFrames = 8, t.firstOwnLanding = true;
+    t.landFrames = 16; // (the frame of the landing is one of those restedFrames counts)
+    t.liftEndsRest = false;
     return t;
 }
 inline constexpr Timing OTHER_MODEL_TIMING = otherModel(Timing{});
@@ -425,9 +444,11 @@ inline constexpr Timing OTHER_MODEL_TIMING = otherModel(Timing{});
 inline constexpr Timing recordedRules(Timing t) {
     t.fallOnGround = 1, t.queuedTurnBelow = 1; // (as the mode that reads the pictures has them: realGameTiming, play/realgame_read.h)
     t.landThenLock = true, t.turnLockFrames = 7, t.quickTurnFlip = true, t.firstOwnLanding = true;
+    t.landFrames = 16; // (the frame of the landing is one of those restedFrames counts)
+    t.splitLandFrames = 14;
     t.readyOnGround = false, t.quickFall = 32, t.quickFallFrames = 8, t.quickFallUpOnly = true;
     t.restBoth = true, t.turnDropsRest = true, t.liftWaits = true, t.quickRise = 5;
-    t.liftEndsRest = true, t.turnOffFalls = true, t.liftHolds = true, t.riseYields = true, t.riseStays = true, t.riseCounts = true, t.riseAgain = true;
+    t.liftEndsRest = true, t.turnOffFalls = true, t.liftHolds = true, t.riseYields = true, t.riseStays = true, t.riseCounts = true, t.riseAgain = true, t.riseKeepsRest = true;
     t.quickTurnLock = 7; // as read on the real game
     t.groundDropReady = 1, t.floorKickLimit = 1, t.quickFirstEndsTurn = 1;
     t.nextShown = 2; // the new pair is known two frames before the first frame it can be moved in

@@ -6,10 +6,10 @@
 //
 // 取り次ぎの決まり
 //   setup ：規則は観測の規則（席が毎フレーム比べる物と同じにする。違うと毎フレーム作り直して木が消える）。
-//           時計は木の時計（quickDownDrag = 0：道の表の時計。次の組まで NEXT。着地の残りの下限は世界の側と同じ1F）。通信戦の形は観測の時計のまま。
+//           時計は木の時計（次の組まで NEXT。着地の残りの下限は世界の側と同じ1F）。通信戦の形は観測の時計のまま。
 //   world ：RealWorld::now() を写し、組の列は呼ぶ側の pairs に写す。規則・時計の指し先は渡された setup に付け替える。
 //           観測が先（入力の遅れの分だけ先の姿）の時は、そのフレームまで進める。
-//   rival ：world() で控えた「相手の組が出た瞬間の姿」を付ける（相手が空中の時だけ）。
+//   rival ：「相手の組が出た瞬間の姿」と、相手の組が最後に見えていたのが何フレーム前か（相手の時計の遅れ＋入力の遅れ）を付ける（相手が空中の時だけ）。
 //   fed   ：標本の数と、最後の標本の自席の時計。
 //   broken：自席の組が出るたびに観測の値で直した数が増える事が BROKEN_PAIRS 組続いたら真（局が変われば下りる）。
 #include "real/net_seat.h"
@@ -54,14 +54,16 @@ public:
 
     void startRound(int seat, uint64_t) override {
         wrongSeat_ = seat != real_.me();
-        rivalAt_ = -1;
+        shownAt_ = -1, air_.pair = -1;
     }
     Setup setup(const ai::Observation& o) override {
         Timing t = o.timing;
-        t.quickDownDrag = 0, t.nextFrames = next_, t.lockWait = 1;
+        t.nextFrames = next_, t.lockWait = 1;
         return Setup::of(o.rules, t);
     }
+    void watch(const ai::Observation& o, const Setup&) override { shownAt_ = o.frame; }
     bool world(const ai::Observation& o, const Setup& setup, std::vector<Pair>& pairs, World& out) override {
+        shownAt_ = o.frame;
         if (wrongSeat_ || o.me != real_.me() || !real_.ready()) return ++stats.refused, false;
         Sim s = real_.now();
         if (s.w.d.state != RoundState::Playing) return ++stats.refused, false;
@@ -73,19 +75,45 @@ public:
         out.seen = pairs.data();
         out.setup = &setup;
         out.d.rules = &setup.rules, out.d.timing = &setup.timing;
+        for (int i = 0; i < 2; ++i)
+            if ((out.order[i] = real_.comingOrder(out, i))) out.d.nextGarbageOrder[size_t(i)] = out.order[i];
         if (o.frame > out.d.frame) advanceUntil(out, o.frame), ++stats.advanced;
-        rival_ = s.rival, rivalAt_ = s.rivalAt;
-        rival_.setup = &setup, rival_.pub.rules = &setup.rules, rival_.pub.timing = &setup.timing;
         ++stats.worlds;
         return true;
     }
     void rival(Root& root) override {
-        const ai::DuelPlayer& q = root.world.d.player[1 - root.seat];
-        if (q.phase != ai::DuelPhase::Control || q.spawnFrame == root.world.d.frame - 1) return;
+        World& w = root.world;
+        const Sim s = real_.lead(w); // （組が出る所まで進める間に、相手の次の組が出た時も、出たフレームの幅を落とさない）
+        const ai::DuelPlayer& q = w.d.player[1 - root.seat];
+        air_.pair = -1;
+        if (q.phase != ai::DuelPhase::Control) return;
+        air_ = {q.nextPair - 1, q.spawnFrame, s.wide, w.d.frame - 1, s.lates, q.field, *w.setup};
+        if (q.spawnFrame == w.d.frame - 1) return;
         root.rivalInAir = true;
-        root.rivalKnown = rivalAt_ >= 0 && rivalAt_ == q.spawnFrame;
+        root.rivalKnown = s.rivalAt >= 0 && s.rivalAt == q.spawnFrame;
         ++stats.rivals;
-        if (root.rivalKnown) root.rivalView = rival_, ++stats.rivalsKnown;
+        if (root.rivalKnown) {
+            View& v = root.rivalView = s.rival;
+            v.setup = w.setup, v.pub.rules = w.d.rules, v.pub.timing = w.d.timing;
+            ++stats.rivalsKnown;
+        }
+        root.rivalDelay = s.delay(), root.rivalPairs = s.lateCount;
+        real_.sight(root, shownAt());
+        air_.held = w.d.frame - 1 - root.rivalBehind;
+        if (RivalNow now; rivalNow(now)) root.rivalNow = now;
+    }
+    // 「相手の入力の読み取り」が入の時：相手の空中の組の、いま見えている姿から分かる事。
+    bool rivalNow(RivalNow& now) override {
+        const int him = 1 - real_.me();
+        if (air_.pair < 0 || play::realgame::primaryInputSeat14.load(std::memory_order_relaxed) != him) return false;
+        env::InHand hand;
+        const GameField* field = real_.rivalHand(air_.pair, hand);
+        const bool twins = air_.pair < real_.knownPairs() && real_.pairs()[air_.pair].axis == real_.pairs()[air_.pair].child;
+        return field && *field == air_.field && env::readRival(reach_, *field, air_.setup, hand, air_.spawn, air_.wide, air_.held, twins, air_.lates, now);
+    }
+    int behind() const override {
+        const int other = 1 - real_.me();
+        return real_.holding(other) ? int(std::clamp<int64_t>(shownAt() - real_.tick(other), 0, 600)) : 0;
     }
     bool broken() const override { return broken_; }
     Fed fed() const override { return {stats.feeds, real_.tick(real_.me())}; }
@@ -93,12 +121,25 @@ public:
     SourceStats stats;
 
 private:
+    // 席がいま見ているフレーム（標本の抜けを後から埋めたフレームでは、届いている標本の方が新しい）。
+    int64_t shownAt() const { return std::max(shownAt_, real_.tick(real_.me())); }
+
     RealWorld real_;
     int next_;
     int streak_ = 0, rebuilt_ = 0;
     bool broken_ = false, wrongSeat_ = false;
-    View rival_;
-    int64_t rivalAt_ = -1;
+    int64_t shownAt_ = -1; // 最後に渡された観測のフレーム
+    // 最後に作った根の、相手の空中の組（-1：空中でない）（rivalNow だけが使う）
+    struct Air {
+        int pair = -1;
+        int64_t spawn = 0;
+        int wide = 0;
+        int64_t held = 0; // 根の、相手の組が最後に手元に見えているフレーム
+        env::Lates lates;
+        GameField field;
+        Setup setup;
+    } air_;
+    env::RivalReach reach_;
 };
 
 } // namespace juraic::net::real

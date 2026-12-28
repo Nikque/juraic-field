@@ -81,6 +81,15 @@ static void testTakeoverBases() {
         check(!b.f.takeMemoryBaseLate(0) && b.f.model[0].core.field==kept,"a field the screen shows otherwise as the next pair appears refused");
     }
     {
+        // ... out of the last sample of the play by the memory: the opponent's pair had locked in it, a seat was not read.
+        Fixture a;PrimarySample14 s;std::array<std::string,2> why;
+        for(size_t k=0;k<2;++k){auto& seat=s.seat[k].emplace();seat.field=a.fields[k];seat.placed=true;seat.pose.operating=true;seat.pose.lockedPairs=k?1u:0u;}
+        check(a.f.useMemorySample(s,105,why)==1 && a.f.model[0].core.field==a.fields[0],"the own base from the sample, the other side's not");
+        check(why[0].empty() && why[1]=="the memory had locked the pair","the reason of each side");
+        Fixture b;s.seat[1].reset();
+        check(b.f.useMemorySample(s,105,why)==1 && why[1]=="seat not read","a sample that lacks a seat");
+    }
+    {
         Fixture a;auto odd=a.fields;odd[0].row14[2]=Cell(9);
         check(a.f.useMemoryBases({&odd[0],&odd[1]},locked,{true,true},105)==2,"a field with a cell of no kind refused");
     }

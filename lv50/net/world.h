@@ -34,7 +34,7 @@ struct Way {
 };
 // 経路の表（ways.bin）を、folder から開く。置き場の既定は lv50。
 bool loadWays(const std::filesystem::path& folder, std::string& error);
-// 今の組を、出た瞬間から置き方 id へ最速で運ぶ道。表に無い盤（穴がある等）だけ探して、結果を覚えておく（スレッドごと）。
+// 今の組を、出た瞬間から置き方 id へ最速で運ぶ道。表に無い時（表のどれとも違う時計など）だけ探して、結果を覚えておく（スレッドごと）。
 // timing.nextFrames・確定の規則など、経路に効かない値の違いでは表を外さない。
 Way wayOf(const GameField& field, int id, const Setup& setup);
 
@@ -61,6 +61,8 @@ struct World {
     // 追加の読み取りが入の時だけ（切の時は、どれも空のまま）。
     bool beyond = false;              // known が窓より先まである。木の中では本物の組で進め、網と鍵には窓までしか見せない
     std::optional<std::array<uint8_t, W>> order[2]; // その席に次に降る端数のおじゃまの列の順。redraw でも消さない
+    int8_t held = -1; // この席の空中の組は、確かめの少し前まで手元に見えている（env::heldWay）。-1：両席とも、道の表の固定のとおり
+    int16_t loose = 0; // 席 held がまだ次の組を持っていない時：その組が出たのは、World が出すフレームより何フレーム早い事があり得るか（標本で見る相手の時刻の幅）
 };
 
 // 局の始め（両席とも最初の組が出る前）。
@@ -97,9 +99,15 @@ struct View {
     Pair opPairs[3];     // 相手の操作中の組（無ければ {0,0}）・次・次の次
     int bandCount = 0;   // 帯で見えている数
     // 窓の先まで分かっている組（今の組から。World::beyond の時だけ）。ビームだけが読む。網の入力と木の鍵には入れない
-    static constexpr int AHEAD = 16;
+    static constexpr int AHEAD = 64; // （攻めが降るまでに置ける組より多い数）
     Pair ahead[AHEAD];
     int aheadCount = 0;
+    // 自分に次に降る端数のおじゃまの列の順（World::order が分かっている時だけ）。これも、ビームだけが読む
+    std::optional<std::array<uint8_t, W>> order;
+    std::optional<std::array<uint8_t, W>> opOrder; // 相手に次に降る分の順（同じく、分かっている時だけ。返しの読みだけが使う）
+    int8_t held = -1; // World::held の写し（網の入力の、空中の組の時刻に使う。木の鍵には入れない）
+    int loose = 0;    // 相手がまだ次の組を持っていない時の、World::loose
+    int behind = 0;   // 相手の組が最後に手元に見えていたのは、S の何フレーム前か（net/search.h の Root::rivalBehind。根だけ）
 };
 // 前提：seat は操作中で、その組はちょうど今（w.d.frame − 1）出た。両席が同時に出た時、相手は「操作中・置く前」に見える。
 View view(const World& w, int seat);

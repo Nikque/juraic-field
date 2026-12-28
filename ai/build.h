@@ -37,8 +37,11 @@ constexpr uint64_t QUEUE_STREAM = 0x7175657565; // random streams of the made-up
 // left as up and right (placements 0 to 10).
 inline unsigned differentFields(unsigned legal, Pair pair) { return pair.axis == pair.child ? legal & ((1u << 11) - 1) : legal; }
 
-// The key by which the beam search takes two fields for the same: the 13 rows, and the 14th row when a piece lies there
+// The key by which the beam search looks a field up: of the 13 rows, and of the 14th row when a piece lies there
 // (it changes the placements left on that column). A field with nothing in the 14th row has the key of its 13 rows.
+// Two fields that differ can have one key as well: what differs high in the fourth column in one plane of the bits is
+// folded by KeyHash onto the second, and what differs there in the next plane can take it back. In a search one field
+// in some ten thousands meets such another, so whoever finds a key compares the fields too.
 inline size_t fieldKey(const GameField& g) {
     const size_t rows = KeyHash()(g.f.key());
     uint64_t top = 0;
@@ -467,8 +470,8 @@ struct ReachWindows {
     int64_t none = 0; // soon: what a queue that found no chain counts (the window, or the time of the depth)
     int clearBonus = 0; // Params::reachClear: what the chain after an all clear the rule takes counts more
     int cells = 0;      // the pieces of the root (Params::allClearTaken)
-    // Builder::reachFirst: the frames of the pair in hand by its first placement, where they are fewer than the straight
-    // way's (0: Timing::straightFrames).
+    // Builder::reachFirst: the frames of the pair in hand by its first placement, by the way it goes (0: not known,
+    // Timing::straightFrames).
     std::array<int, PLACEMENTS> first{};
     ReachWindows(const GameField& root, const Timing& timing, const Params& p, const Rules& rules, const int* firstFrames = nullptr) {
         if (firstFrames) std::copy_n(firstFrames, PLACEMENTS, first.begin());
@@ -607,7 +610,7 @@ public:
     void until(Clock::time_point time) { stopAt.store(time.time_since_epoch().count(), std::memory_order_relaxed), timed.store(true, std::memory_order_relaxed); }
     void untimed() { timed.store(false, std::memory_order_relaxed); }
     // Params::reach for a seat that takes the ways over soonest: the frames of the pair in hand for each first placement
-    // as the choice counts them (reachFirstFrames, ai/setup_speed.h; 0: the straight way), read by the searches of this
+    // as the choice counts them (reachFirstFrames, ai/setup_speed.h; 0: not known), read by the searches of this
     // Builder while it is set. Null: Timing::straightFrames for every pair.
     const int* reachFirst = nullptr;
 
@@ -820,7 +823,7 @@ private:
             occupied.clear();
             seen.resize(slots);
         }
-        std::vector<int> seenAt; // (Params::reach: the place in `next` of the field of each key of `seen`)
+        std::vector<int> seenAt; // the place in `next` of the field of each key of `seen`
         int best[PLACEMENTS]{}; // -1 = this first placement was not made or loses at once
         int64_t bestAt[PLACEMENTS]{}; // Params::reach: the frame that chain is fired in (the soonest of equal ones)
         int at[PLACEMENTS][HORIZONS]{}; // the largest chain fired with the placement of that number below it
@@ -837,29 +840,16 @@ private:
         return stop && Clock::now().time_since_epoch().count() >= stop->load(std::memory_order_relaxed);
     }
 
-    // A table of the fields of one layer: true when the key is new.
-    static bool insert(Work& w, uint64_t key) {
-        auto& seen = w.seen;
-        key |= 1;
-        const size_t mask = seen.size() - 1;
-        for (size_t i = size_t(key >> 20) & mask;; i = (i + 1) & mask) {
-            if (seen[i] == key) return false;
-            if (!seen[i]) {
-                w.occupied.push_back(i);
-                seen[i] = key;
-                return true;
-            }
-        }
-    }
-    // The same with the place in the layer of each field: -1 when the key is new (its field goes to `index`), else the
-    // place of the field that has it.
-    static int insertAt(Work& w, uint64_t key, int index) {
+    // A table of the fields of one layer: -1 when the field is new (it goes to the end of `next`), else its place there.
+    // key: fieldKey of the field. Another field can have the same one, so the fields are compared when the keys are equal.
+    static int insert(Work& w, const GameField& field, uint64_t key) {
         auto& seen = w.seen;
         if (w.seenAt.size() != seen.size()) w.seenAt.resize(seen.size());
+        const int index = int(w.next.size());
         key |= 1;
         const size_t mask = seen.size() - 1;
         for (size_t i = size_t(key >> 20) & mask;; i = (i + 1) & mask) {
-            if (seen[i] == key) return w.seenAt[i];
+            if (seen[i] == key && w.next[size_t(w.seenAt[i])].g == field) return w.seenAt[i];
             if (!seen[i]) {
                 w.occupied.push_back(i);
                 seen[i] = key;
@@ -1021,10 +1011,9 @@ private:
                             cr.bonus = c.g.f.empty() && p.allClearTaken(chain.chains, reach.cells, depth + 1); // (chainEnd)
                         }
                     }
-                    // (the pair in hand: fewer frames where the choice counts them so, ReachWindows::first)
-                    const auto own = [&](int at, int straight) {
-                        return depth == 0 && reach.first[size_t(at)] > 0 ? std::min(straight, reach.first[size_t(at)]) : straight;
-                    };
+                    // (the pair in hand: the frames of its way as the choice counts them, more than the formula's too where
+                    //  a column is in the way, ReachWindows::first)
+                    const auto own = [&](int at, int straight) { return depth == 0 && reach.first[size_t(at)] > 0 ? reach.first[size_t(at)] : straight; };
                     int frames = own(id, timing.straightFrames(target.x, placed.lockY, placed.split));
                     if (twin >= 0) // (the other way to this field: down for up, left on the next column for right)
                         frames = std::min(frames, own(twin, twin < 17 ? timing.straightFrames(target.x, placed.lockY + 1, placed.split)
@@ -1107,20 +1096,13 @@ private:
             // A field made into the next layer, once (the first made). Under reach, of two ways to it below the same first
             // placement the one whose frames are fewer (the first of equal ones) is what the field counts on (Reach).
             const auto keepField = [&](Node& made, uint64_t key, int64_t spawn, const Reach& cr) {
-                if (!reach.on) {
-                    if (!insert(w, key)) return;
-                    made.order = int(w.next.size());
-                    w.next.push_back(made);
-                    if (answer) w.answerNext.push_back(spawn);
-                    return;
-                }
-                const int at = insertAt(w, key, int(w.next.size()));
+                const int at = insert(w, made.g, key);
                 if (at < 0) {
                     made.order = int(w.next.size());
                     w.next.push_back(made);
                     if (answer) w.answerNext.push_back(spawn);
-                    w.reachNext.push_back(cr);
-                } else if (cr.frames < w.reachNext[size_t(at)].frames && w.next[size_t(at)].first == made.first) {
+                    if (reach.on) w.reachNext.push_back(cr);
+                } else if (reach.on && cr.frames < w.reachNext[size_t(at)].frames && w.next[size_t(at)].first == made.first) {
                     w.reachNext[size_t(at)] = cr;
                 }
             };

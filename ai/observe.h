@@ -49,9 +49,35 @@ struct Observation {
     // The game read from memory (play/memory/primary_play14.h): a seat shown as Next whose field is still busy - the
     // frames to the end of its landing, its chain or its garbage's fall (0: none, as observe() has it), and whether that
     // is a chain. The reading ends that first (Duel): the garbage sure above the seat falls before its next pair, and
-    // what its chain sent is sure when the chain ends.
+    // what its chain sent is sure when the chain ends. As many frames as the pair is away while garbage falls: nothing more
+    // falls before that pair.
     int busyLeft[2] = {0, 0};
     bool busyChain[2] = {false, false};
+    // The game read from its memory or its pictures: what a seat is shown doing was due to end so many frames before
+    // Observation::frame, the frame played next. Garbage falling with one frame left: the pair after it comes so many frames
+    // sooner. A landing or a chain with one frame left (Land or Wave, or busyLeft 1), whose last frame is that of the check
+    // that finds nothing: what the check does is not in the field and the preview shown (garbage sure above the seat falls
+    // after it), so the reading makes it before the first frame it plays and counts from the frame it was due in
+    // (Duel::checkOverdue). observe() has none.
+    int overdue[2] = {0, 0};
+    // The game read from its memory while a chain runs (play/memory/primary_play14.h): `player` has the board the chain ends in,
+    // from the frame its pair is put on, and all the chain is still to send as pending. Here is what a Round would have
+    // instead, as after the frame before `frame` (Observation::frame, or as many frames before it as the buttons take to
+    // reach the game): the chain of a seat between two of its waves, and the ledgers of both previews. The reading (Duel)
+    // goes on from there, wave by wave. observe() has none.
+    struct ChainRun {
+        bool on = false;
+        GameField field;  // the waves so far cleared
+        ChainState chain; // ... and counted
+        int pool = 0;     // the points not turned into garbage yet
+        int64_t check = 0; // the frame of the next wave, or of the check that finds nothing
+    };
+    struct Ledgers {
+        bool on = false;
+        int64_t frame = 0;
+        ChainRun run[2];
+        Incoming incoming[2];
+    } ledgers;
     // The seats whose pairs the reading (Duel) takes to go the way over soonest (ai/fastest.h, PlacementAgent::fastestWays)
     // rather than the straight way. FASTEST_BOUND: every pair of the seat has its landing over no later than the soonest
     // any way can make it (FastestSearch::estimate) - the other seat with Rules::cancel, where those ways are open to him:
@@ -138,7 +164,7 @@ inline int seenPairs(const Round& r) {
 inline void observe(const Round& r, int me, Observation& o) {
     o.rules = r.rules;
     o.nextGarbageOrder = {};
-    o.busyLeft[0] = o.busyLeft[1] = 0, o.busyChain[0] = o.busyChain[1] = false;
+    o.busyLeft[0] = o.busyLeft[1] = 0, o.busyChain[0] = o.busyChain[1] = false, o.overdue[0] = o.overdue[1] = 0, o.ledgers.on = false;
     o.timing = r.timing;
     o.players = r.players;
     o.me = me;

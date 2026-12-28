@@ -132,6 +132,7 @@ public:
     void startRound(int me, uint64_t seed) override {
         failure = std::exchange(sinceFail, 1 << 20) < 4 ? uint32_t(seat::FALL_EXCEPTION) : 0; // （局頭のフレームに届いた標本の失敗は、この局の物）
         seatChance14.begin();
+        dropRows();
         NetSeat::startRound(me, seed);
     }
     void feed(const PrimarySample14& sample) override {
@@ -150,6 +151,16 @@ public:
         std::lock_guard lock(s.lock);
         if (s.log.size() > keptRows) kept = signals, keptRows = s.log.size(); // 2回目に消しても、控えは上書きしない
         signals = 0;
+    }
+
+    // 組ごとの記録は 20,000 行で止まる（NetSeat::choose）。何時間も続けて打てるように、局の始めに、書き出しの済んだ行を空ける。
+    // 書き出しをしていない時と、もうすぐ止まる時は、書き出していない行も空ける。
+    void dropRows() {
+        auto& s = *stats();
+        std::lock_guard lock(s.lock);
+        if (s.log.size() < 10000 || (written && written < s.log.size() && s.log.size() < 18000)) return;
+        s.log.clear(), details.clear(), met.clear(), reads_.clear(), rounds.clear();
+        written = keptRows = 0;
     }
 
     void rows(uint64_t round, std::string& out) override {
@@ -324,7 +335,7 @@ std::unique_ptr<juraic::ai::Agent> makeNetSeat14(std::string& reason) {
         return {};
     }
     try {
-        auto result = std::make_unique<RealGameSeat>(prepared->config);
+        auto result = std::make_unique<RealGameSeat>(lv50::seatConfig(*prepared));
         reason.clear();
         return result;
     } catch (const std::exception& e) {
@@ -589,6 +600,59 @@ bool checkRound(const Prepared& input, int index, std::ostream& report) {
     }
     return true;
 }
+
+// 操作をやめて始め直すのを、PrimaryDrive14 と同じ順で繰り返す。やめるたびに大きい置き場を返しても（始めるのと重なっても）、どの回も席が読み始める。
+// 戻り値：読み始めたのを確かめられなかった回（ほかの処理が CPU を使い切っていて、考えるスレッドに番が来ない）。
+int restartSeats(lv50::Lender& lender, std::ostream& report) {
+    using namespace juraic;
+    using Clock = std::chrono::steady_clock;
+    const auto kept = lender.rest(std::chrono::milliseconds(0));
+    const int64_t before = lender.returned();
+    constexpr int me = 1, TIMES = 12;
+    int starved = 0;
+    for (int k = 0; k < TIMES; ++k) {
+        std::string reason;
+        std::unique_ptr<ai::Agent> active = makeNetSeat14(reason);
+        auto* const mine = dynamic_cast<RealGameSeat*>(active.get());
+        if (!mine) throw std::runtime_error("始め直した席を使えません " + reason);
+        PrimaryNetSeat14 seats;
+        seats.begin(active, ai::makeAgent("lv39ex"), me, true);
+        auto player = makePrimaryPlayer14(*active, me, 0, true);
+        seats.attach(*player);
+        fake::Game game;
+        game.generation = 1;
+        game.start(uint64_t(1000003 + k), fake::Options{});
+        std::vector<PrimarySample14> samples(1);
+        const auto frame = [&](const PrimarySample14& s) {
+            samples.front() = s;
+            return seats.frame(*player, samples, {game.r.player[0].incoming.shown(), game.r.player[1].incoming.shown()});
+        };
+        for (int i = 0; i < 3; ++i) frame(game.ready());
+        const auto until = Clock::now() + std::chrono::seconds(5);
+        auto next = Clock::now();
+        for (int f = 0; f < 10 + 2 * k || (!mine->room().counts().trials && Clock::now() < until); ++f) {
+            const uint8_t buttons[] = {game.scripted(0), frame(game.sample())};
+            PlayerEvents events[2];
+            game.step(buttons, events);
+            next += std::chrono::microseconds(16667);
+            std::this_thread::sleep_until(next);
+        }
+        const auto counts = mine->room().counts();
+        if (counts.errors || mine->room().failed()) throw std::runtime_error("始め直した席が打てません（" + std::to_string(k + 1) + " 回目）");
+        starved += !counts.trials;
+        player.reset();
+        seats.stop();
+        active.reset();
+        std::this_thread::sleep_for(std::chrono::milliseconds(k % 4 * 15));
+    }
+    for (const auto until = Clock::now() + std::chrono::seconds(60); lender.returned() == before;) {
+        if (Clock::now() >= until) throw std::runtime_error("操作をやめても、置き場が返りません");
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    report << "始め直し " << TIMES << " 回 返した " << lender.returned() - before << " 読み始めない " << starved << '\n';
+    lender.rest(kept);
+    return starved;
+}
 }
 
 // 実機モードと同じ形の1局を、設定を変えずに、窓を出さずに実時間で打つ。操作の糸の優先度も本番（PrimaryDrive14::run）と同じにする。
@@ -607,7 +671,8 @@ int checkNetSeat(const fs::path& file) {
             ~Priority() { SetThreadPriority(GetCurrentThread(), before); }
         } priority;
         if (!priority.raised) throw std::runtime_error("操作の糸の優先度を上げられません");
-        auto config = prepared->config;
+        const int starved = restartSeats(*prepared->lender, report);
+        auto config = lv50::seatConfig(*prepared);
         const bool reads = config.airRead > 0;
         const int wantedShare = config.room.params.threads;
         auto counted = std::make_shared<Counted>(config.room.evaluator);
@@ -712,6 +777,8 @@ int checkNetSeat(const fs::path& file) {
         };
         report << "空中の読み足し 始めた組 " << stats->moreWatched << " 違う手 " << stats->moreDiffer << " 替えた組 " << stats->moreTurned
                << " 失ったフレーム " << stats->moreLost << " 道が無い " << stats->moreNoWay << " 見送った " << stats->moreDear << '\n';
+        const auto& ways = net::env::wayCounts;
+        report << "表に無い道 尋ねた " << ways.asked << " 探した " << ways.searched << " 決め切れない " << ways.cut << '\n';
         report << "④ " << stats->from[int(seat::From::Lowest)] << " 決めた組 " << stats->log.size() << " 深さ（最小/10%/中央/90%/最大） 決めた時 " << spread(decided)
                << " 読み足し後 " << spread(used) << '\n';
         report.flush();
@@ -720,6 +787,10 @@ int checkNetSeat(const fs::path& file) {
             throw std::runtime_error("確認条件に届きません");
         if (switched) {
             report << "確かめられなかった 控えへ交代した " << why << '\n';
+            return 3;
+        }
+        if (starved) {
+            report << "確かめられなかった 始め直した席に CPU の番が来ない\n";
             return 3;
         }
         return 0;

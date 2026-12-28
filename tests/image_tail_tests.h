@@ -17,8 +17,8 @@ static void testPictureFastest() {
     planner.fastest = true, planner.fastestStates = 4000;
     check(planner.planSure(field, from, target, timing, 100, fast), "the picture Ex path reaches its target");
     check(planner.fasterWays == 1 && planner.framesSaved == 5 &&
-          ai::FastestSearch::ends(field, from, plain.buttons, timing, 100) == 32 &&
-          ai::FastestSearch::ends(field, from, fast.buttons, timing, 100) == 27, "the safe picture route ends five frames earlier");
+          ai::FastestSearch::ends(field, from, plain.buttons, timing, 100) == 31 &&
+          ai::FastestSearch::ends(field, from, fast.buttons, timing, 100) == 26, "the safe picture route ends five frames earlier");
     for (uint8_t kind : {uint8_t(BTN_LEFT | BTN_RIGHT), uint8_t(BTN_CW | BTN_CCW)}) {
         int run = 2;
         uint8_t before = from.held & kind;
@@ -143,8 +143,8 @@ static void testImageTail() {
                 place(a,placement(6),pair);
                 place(b,placement(id),pair);
                 check(a==b && ordinary.softDropRows==5 && result.softDropRows==5 &&
-                      ai::FastestSearch::ends(split,from,ordinary.buttons,timing,100)==26 &&
-                      ai::FastestSearch::ends(split,from,result.buttons,timing,100)==24,
+                      ai::FastestSearch::ends(split,from,ordinary.buttons,timing,100)==25 &&
+                      ai::FastestSearch::ends(split,from,result.buttons,timing,100)==23,
                       "the identical field and score settle two frames earlier");
                 for (const auto* path : {&ordinary,&result}) {
                     const auto target=placement(path==&ordinary ? 6 : 17);

@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <memory>
 #if defined(_M_X64) || defined(__x86_64__) || defined(_M_IX86) || defined(__i386__)
 #include <immintrin.h>
@@ -18,6 +19,21 @@ inline void relax() {
 #endif
 }
 
+// このスレッドが、ほかの1本を眠って待つ間に呼ぶ（真：待ち始め、偽：待ち終わり）。空：何もしない。
+// 木の持ち主が入れる：手伝いは優先度が低く、ほかの処理が芯を使っている時は順番が来ないので、待つ間だけ手伝いの優先度を上げる。
+inline thread_local const std::function<void(bool)>* whileWaiting = nullptr;
+class Waiting {
+public:
+    Waiting() {
+        if (whileWaiting) (*whileWaiting)(true);
+    }
+    ~Waiting() {
+        if (whileWaiting) (*whileWaiting)(false);
+    }
+    Waiting(const Waiting&) = delete;
+    Waiting& operator=(const Waiting&) = delete;
+};
+
 // 短い仕事を囲む錠。少し回って待ち、それから眠る（持ち主が芯を取り上げられても、待つ側が芯を使い続けない）。
 class Latch {
 public:
@@ -26,7 +42,10 @@ public:
             uint32_t was = 0;
             if (state_.load(std::memory_order_relaxed) == 0 && state_.compare_exchange_weak(was, 1, std::memory_order_acquire, std::memory_order_relaxed)) return;
         }
-        while (state_.exchange(2, std::memory_order_acquire) != 0) state_.wait(2, std::memory_order_relaxed);
+        if (state_.exchange(2, std::memory_order_acquire) == 0) return;
+        const Waiting asleep;
+        do state_.wait(2, std::memory_order_relaxed);
+        while (state_.exchange(2, std::memory_order_acquire) != 0);
     }
     void unlock() {
         if (state_.exchange(0, std::memory_order_release) == 2) state_.notify_one();
@@ -36,10 +55,44 @@ private:
     std::atomic<uint32_t> state_{0}; // 0 空き、1 使用中、2 使用中で、眠って待つ者がいる
 };
 
-// v が was と違う値になるまで、少し回ってから眠って待つ。
-inline void waitChange(const std::atomic<uint32_t>& v, uint32_t was, int spins) {
+// 眠って待つ1本を、待つ相手とは別の用で起こす。起こす側（ring）は待たない。
+// due：もう待たなくてよいか（用が来ている）。用は、ring より前に、due が見る所へ書いておく。どちらの読み書きも、全部で1つの順に並ぶ形（seq_cst）でする。
+class Alarm {
+public:
+    explicit Alarm(std::function<bool()> due) : due_(std::move(due)) {}
+    // 待つ側：v が was と違う値になるか、用が来るまで眠る。
+    void sleep(std::atomic<uint32_t>& v, uint32_t was) {
+        mark(&v);
+        while (v.load(std::memory_order_acquire) == was && !due_()) v.wait(was, std::memory_order_acquire);
+        mark(nullptr);
+    }
+    // 起こす側（1本だけ）：眠っていれば、待っている値を1つ進めて起こす（待っている物は、変わった事だけを見る数）。
+    // 待つ側が印を書き替えている間なら、何もしなくてよい：眠る前にもう一度 due を見るか、もう起きている。
+    void ring() {
+        if (busy_.exchange(true)) return;
+        if (at_) at_->fetch_add(1), at_->notify_all();
+        busy_.store(false);
+    }
+
+private:
+    void mark(std::atomic<uint32_t>* v) {
+        while (busy_.exchange(true)) relax();
+        at_ = v;
+        busy_.store(false);
+    }
+    std::function<bool()> due_;
+    std::atomic<bool> busy_{false};       // at_ を守る
+    std::atomic<uint32_t>* at_ = nullptr; // いま待っている物
+};
+inline thread_local Alarm* alarm = nullptr; // このスレッドの目覚まし（木の持ち主が入れる）
+
+// v が was と違う値になるまで、少し回ってから眠って待つ。目覚ましのあるスレッドは、用が来た時も戻る。
+inline void waitChange(std::atomic<uint32_t>& v, uint32_t was, int spins) {
     for (int k = 0; k < spins; ++k, relax())
         if (v.load(std::memory_order_acquire) != was) return;
+    if (v.load(std::memory_order_acquire) != was) return;
+    const Waiting asleep;
+    if (alarm) return alarm->sleep(v, was);
     while (v.load(std::memory_order_acquire) == was) v.wait(was, std::memory_order_acquire);
 }
 
@@ -56,12 +109,12 @@ public:
     }
     // あれば read(中身) を呼んで真。
     template <class Read> bool get(const void* key, Read&& read) {
-        asked.fetch_add(1, std::memory_order_relaxed);
         const size_t s = at(key);
         const Hold g(set_[s].latch);
+        ++set_[s].count.asked;
         const int k = find(s, key);
         if (k < 0) return false;
-        set_[s].used[k] = ++set_[s].now, found.fetch_add(1, std::memory_order_relaxed);
+        set_[s].used[k] = ++set_[s].now, ++set_[s].count.found;
         read(static_cast<const unsigned char*>(&data_[(s * WAYS + size_t(k)) * bytes_]));
         return true;
     }
@@ -70,7 +123,7 @@ public:
         const size_t s = at(key);
         const Hold g(set_[s].latch);
         if (find(s, key) >= 0) {
-            twice.fetch_add(1, std::memory_order_relaxed);
+            ++set_[s].count.twice;
             return;
         }
         Set& t = set_[s];
@@ -78,13 +131,25 @@ public:
         std::memcpy(&key_[(s * WAYS + k) * keyBytes_], key, keyBytes_), t.used[k] = ++t.now;
         write(&data_[(s * WAYS + k) * bytes_]);
     }
-    std::atomic<int64_t> asked{0}, found{0}, twice{0}; // 聞かれた数、あった数、2本が同じ物を作った数
+    struct Counts {
+        uint32_t asked = 0, found = 0, twice = 0; // 聞かれた数、あった数、2本が同じ物を作った数
+    };
+    Counts counts() const { // 全部の組の合計（組ごとに錠の中で数えるので、数えるために全員が同じ場所へ書く事は無い）
+        Counts all;
+        for (size_t s = 0; s < sets_; ++s) {
+            const Hold g(set_[s].latch);
+            all.asked += set_[s].count.asked, all.found += set_[s].count.found, all.twice += set_[s].count.twice;
+        }
+        return all;
+    }
 
 private:
     struct alignas(64) Set {
         Latch latch;
         uint32_t now = 0, used[WAYS]{}; // used 0：空き
+        Counts count;
     };
+    static_assert(sizeof(Set) == 64);
     struct Hold {
         Latch& l;
         explicit Hold(Latch& x) : l(x) { l.lock(); }

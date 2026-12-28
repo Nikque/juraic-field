@@ -43,7 +43,7 @@ struct PlanConfig {
         settings.tapHold = 1;
         settings.waitQuickLock = true; // （preparePrimaryAgent14 と同じ）
         settings.fastest = true;
-        settings.fastestStates = 4000; // （道の表と同じ上限）
+        settings.fastestStates = 4000;
     }
 };
 
@@ -191,7 +191,7 @@ inline bool quickestDown(const GameField& field, const PairControl& pose, Placem
     ai::InputPath direct;
     out.buttons.clear(), out.softDropRows = 0;
     bool ok = straight.plan(field, pose, target, timing, speed, direct) && withDown(field, pose, target, timing, speed, direct.buttons, out);
-    const int now = ok ? ai::FastestSearch::ends(field, pose, out.buttons, timing, speed) : 0;
+    const int now = ok ? ai::FastestSearch::over(field, pose, out.buttons, timing, speed) : 0;
     ai::FastestSearch search;
     search.downOnPath = true, search.maxStates = states;
     if (limit) search.until = limit->until;

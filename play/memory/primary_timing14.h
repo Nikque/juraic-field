@@ -24,6 +24,10 @@ inline juraic::Rules primaryRules14(bool cancel) {
 // the fall and the count of floor kicks, the wait of a turn before the lock, the clock after landing; the new pair known
 // two frames before it is in the hands; no turn for seven frames after a quick turn. Rules::cancel of this program plays
 // by them too.
+//
+// They are the frames of the game itself: what the rows of the memory show is counted by them where the rows are read
+// (PrimaryObserver14: the pair is in the hands in the row before the frame it can be moved in), so that the pairs the AI
+// reckons on beyond the one to come have the game's length, each of them.
 inline juraic::Timing primaryTiming14(bool cancel) {
     (void)cancel;
     juraic::Timing t = juraic::recordedRules(juraic::Timing{});
@@ -40,13 +44,18 @@ constexpr int PRIMARY_FASTEST_AGAIN14 = 3;
 // erases as gone from the field (PrimarySeat14::pieces): records of the real game, 413 of 427 waves seen to begin and
 // go down without a frame between; the other 14 the second.
 constexpr int PRIMARY_ERASE_SHOWN14 = 43, PRIMARY_ERASE_SHOWN_SOONER14 = 33;
+// The frames a wave is marked 1 for, before its pieces fall (2) or the check that finds nothing (8): records of the real
+// game, 488 waves of 488.
+constexpr int PRIMARY_ERASE_FRAMES14 = 55;
 
 // The frame counts of primaryTiming14 as they were up to the records of 2026-11-16 (for tools that compare the two).
 inline juraic::Timing primaryTimingBefore14(bool cancel) {
     juraic::Timing t = cancel ? juraic::otherModel(juraic::Timing{}) : juraic::Timing{};
+    t.landFrames = 16, t.nextFrames = 10;
     t.quickTurnLock = 7; // (as the mode that reads the pictures has it: realGameTiming, play/realgame_read.h)
     t.landThenLock = true, t.turnLockFrames = 7;
     t.lockWait = 8;
+    t.splitLandFrames = 14;
     t.readyOnGround = false, t.quickFall = 0, t.quickFallFrames = 0;
     return t;
 }

@@ -42,6 +42,7 @@
 #include "../play/realgame_pace.h"
 #include <atomic>
 #include <chrono>
+#include <future>
 #include <iostream>
 #include <iterator>
 #include <map>
@@ -54,6 +55,9 @@
 
 using namespace juraic;
 using namespace play::realgame;
+
+// The rounds drawn stand for the real game: they are played in its frames, as realGameTiming has them.
+static const Timing DRAWN = Timing{};
 
 static void check(bool ok, const std::string& message) {
     if (!ok) throw std::runtime_error(message);
@@ -210,6 +214,82 @@ static Drawn draw(Canvas& c, const Layout& l, const Round& r, bool ready, Rng& n
     return out;
 }
 
+// The rounds of `seeds`, each played on its own by play(seed, counts), four at a time at most: their counts, in the order
+// of the seeds.
+template <class Counts, class Play> static std::vector<Counts> playedApart(const std::vector<uint64_t>& seeds, const Play& play) {
+    std::vector<Counts> counts(seeds.size());
+    std::atomic<size_t> next{0};
+    const auto some = [&] {
+        for (size_t i = next++; i < seeds.size(); i = next++) play(seeds[i], counts[i]);
+    };
+    std::vector<std::future<void>> others;
+    for (unsigned k = 1; k < std::min(4u, std::thread::hardware_concurrency()); ++k) others.push_back(std::async(std::launch::async, some));
+    some();
+    for (std::future<void>& other : others) other.get();
+    return counts;
+}
+static std::vector<uint64_t> seedsFrom(uint64_t first, size_t count) {
+    std::vector<uint64_t> seeds(count);
+    for (size_t i = 0; i < count; ++i) seeds[i] = first + i;
+    return seeds;
+}
+
+// A scene of a round drawn, laid out here: 1P's field, the pairs that come over it, and the buttons 1P takes for each of
+// them - from the frame before the pair can be moved, a frame each, the last of them held until the pair has locked - with
+// the placement they bring it to. 2P takes no button. So it is the same scene whatever the AI plays and however long the
+// next pair takes to come.
+struct Scene {
+    struct Move {
+        Pair pair;
+        std::vector<uint8_t> buttons;
+        Placement at;
+    };
+    std::vector<const char*> rows; // 1P's field, the lowest row last (0: empty)
+    std::vector<Move> moves;
+    std::vector<Pair> after; // the pairs that come after those
+};
+// Plays it on the screen `l`, read and followed, with the noise of `stream` on the pictures; each(round, clock): after each
+// picture followed, before the frame after it. Over once 1P has the pair after the last move. quietLanding: as draw.
+template <class Each> static void playScene(const Layout& l, const Scene& scene, uint64_t stream, Follower& follow, const Each& each, bool quietLanding = false) {
+    Round r;
+    r.start(Rules{}, 120, 2, DRAWN);
+    size_t piece = 0;
+    const auto deal = [&](Pair p) { r.tsumo.piece[piece++] = p.axis, r.tsumo.piece[piece++] = p.child; };
+    for (const Scene::Move& m : scene.moves) deal(m.pair);
+    for (const Pair p : scene.after) deal(p);
+    Canvas canvas(1280, 720, l);
+    Rng noise(120, stream);
+    int64_t clock = 1000;
+    const auto show = [&](bool ready) {
+        draw(canvas, l, r, ready, noise, quietLanding);
+        follow.step(read(canvas.picture(), l), clock);
+    };
+    for (int f = 0; f < 45; ++f, ++clock) show(true);
+    for (size_t k = 0; k < scene.rows.size(); ++k)
+        for (int x = 0; x < W; ++x) r.player[0].field.f.set(x, int(scene.rows.size() - 1 - k), Cell(scene.rows[k][x] - '0'));
+    const Player& p = r.player[0];
+    size_t taken = 0; // (the buttons of the pair in play taken)
+    PlayerEvents e[2];
+    for (int f = 0; f < 4000; ++f, ++clock) {
+        show(false);
+        each(r, clock);
+        const size_t move = size_t(p.moves);
+        if (move == scene.moves.size() && p.phase == Phase::Control) return;
+        uint8_t buttons[2] = {0, 0};
+        if (move < scene.moves.size() && (p.phase == Phase::Control || (p.phase == Phase::Next && p.wait <= 1))) {
+            const std::vector<uint8_t>& asked = scene.moves[move].buttons;
+            buttons[0] = asked[std::min(taken++, asked.size() - 1)];
+        }
+        r.step(buttons, e);
+        check(r.state == RoundState::Playing, "the round of the scene ends");
+        if (!e[0].locked) continue;
+        taken = 0;
+        check(placementId(p.pair.placement()) == placementId(scene.moves[move].at), "the scene goes otherwise: its pair " + std::to_string(move + 1) + " put at placement " +
+                                                                                       std::to_string(placementId(p.pair.placement())));
+    }
+    check(false, "the scene does not end");
+}
+
 // The cells a pair covers, in half cells, with their colours (a pair of one colour turned the other way is the same).
 static bool sameCells(const PairControl& a, Pair ca, const PairControl& b, Pair cb) {
     int ax[2], ah[2], bx[2], bh[2];
@@ -289,7 +369,7 @@ static void stepRound(Round& r, ai::Agent* const agents[2], ai::Observation& o, 
 static void playAndRead(const Layout& l, int width, int height, uint64_t seed, ai::Agent* a, ai::Agent* b, int frames, Counts& n) {
     const Rules rules;
     Round r;
-    r.start(rules, seed);
+    r.start(rules, seed, 2, DRAWN);
     Canvas canvas(width, height, l);
     Rng noise(seed, 7), hands(seed, 8);
     ai::Agent* agents[2] = {a, b};
@@ -450,7 +530,7 @@ static void testSidesLearnApart() {
         const std::unique_ptr<ai::Agent> one = ai::makeAgent("x3", narrow), two = ai::makeAgent("x3", narrow);
         ai::Agent* agents[2] = {one.get(), two.get()};
         Round r;
-        r.start(rules, seed);
+        r.start(rules, seed, 2, DRAWN);
         for (int s = 0; s < 2; ++s) agents[s]->startRound(s, seed + uint64_t(s));
         Canvas canvas(1280, 720, l);
         Rng noise(seed, 7), hands(seed, 8);
@@ -1137,44 +1217,44 @@ static void testRow13Kept() {
 // column twelve high and the second eleven, turned down there in the frame after - its axis kicked up into the 13th row
 // of the second column, its child on the stack -, shows its child in the 12th row of the second column, as the pair
 // lying across the first two columns does with its child split down there. That one it reaches from where it was seen
-// last only by a turn, a turn back and a move: not in the one frame before the piece showed at rest (drawn round 120,
-// pair 34, twelve rows shown: found lying across the first two columns, put standing on the second).
+// last only by a turn, a turn back and a move: not in the one frame before the piece showed at rest (in a round drawn, the
+// twelve rows alone shown: found lying across the first two columns, put standing on the second; that scene, laid out).
 static void testRow13ReachedFromLastSeen() {
     Layout l = sampleLayout();
     for (SideLayout& side : l.side) side.shownRows = 12;
-    const Rules rules;
-    ai::Params narrow;
-    narrow.beamWidth = 30, narrow.beamDepth = 8, narrow.beamQueues = 3;
-    constexpr uint64_t seed = 120;
-    constexpr int pair = 34;
-    Round r;
-    r.start(rules, seed, 2);
-    Canvas canvas(1280, 720, l);
-    Rng noise(seed, 7);
-    const std::unique_ptr<ai::Agent> a = ai::makeAgent("x3", narrow), b = ai::makeAgent("x3", narrow);
-    a->startRound(0, seed), b->startRound(1, seed + 1);
-    Follower follow;
-    int64_t clock = 1000;
-    for (int f = 0; f < 45; ++f, ++clock) {
-        draw(canvas, l, r, true, noise);
-        follow.step(read(canvas.picture(), l), clock);
+    const Scene scene{{"400243", "320434", "320342", "310322", "220131", "124434", "133322", "121232", "244244", "112343", "431113", "224422"},
+                      {{{2, 4}, {BTN_CW, 0, BTN_CW | BTN_DOWN}, {1, DOWN}}},
+                      {{2, 2}, {1, 1}}};
+    // (the pieces drawn moving over the field as the pair locks can hide its piece in a few pictures: judged where it is
+    //  read at rest within two frames of the last picture of the pair, fewer than the three presses to the other placement)
+    const int put = placementId(scene.moves[0].at);
+    int soon = 0;
+    for (uint64_t stream = 1; stream <= 40; ++stream) {
+        Follower follow;
+        int found = -1;
+        int64_t frames = -1; // from the last picture of the pair to the first of its piece at rest
+        playScene(l, scene, stream, follow, [&](const Round&, int64_t) {
+            const SideModel& m = follow.model[0];
+            if (m.followed == 0) found = placementId(m.placed);
+            else if (follow.tracker.side[0].pairs == 1 && m.restPair == 1) frames = m.restAt - follow.tracker.side[0].lastSeenAt;
+        });
+        if (frames < 1 || frames > 2) continue;
+        ++soon;
+        check(found == put, "a pair turned down onto a column eleven high, its axis into the 13th row, is found at placement " + std::to_string(found) + ", not " + std::to_string(put) +
+                                " (noise " + std::to_string(stream) + ")");
     }
-    std::vector<int> truth;
-    int found = -1;
-    PlayerEvents e[2];
-    for (int f = 0; f < 4000 && r.state == RoundState::Playing && found < 0; ++f, ++clock) {
-        draw(canvas, l, r, false, noise);
-        follow.step(read(canvas.picture(), l), clock);
-        if (follow.model[0].followed >= pair) found = follow.model[0].followed == pair ? placementId(follow.model[0].placed) : -2;
-        const uint8_t both[2] = {a->frame(ai::observe(r, 0)), b->frame(ai::observe(r, 1))};
-        r.step(both, e);
-        if (e[0].locked) truth.push_back(placementId(r.player[0].pair.placement()));
+    check(soon >= 10, "the piece of the pair turned down is read at rest within two frames only " + std::to_string(soon) + " times of 40");
+    // (... and with the pair that lies drawn still, as the real game shows it: it reads as a pair with its axis above the
+    //  screen then, which either placement would show)
+    for (uint64_t stream = 1; stream <= 10; ++stream) {
+        Follower follow;
+        int found = -1;
+        playScene(l, scene, stream, follow, [&](const Round&, int64_t) {
+            if (follow.model[0].followed == 0) found = placementId(follow.model[0].placed);
+        }, true);
+        check(found == put, "a pair turned down onto a column eleven high, its axis into the 13th row, drawn still where it lies, is found at placement " + std::to_string(found) + ", not " + std::to_string(put));
     }
-    check(truth.size() > size_t(pair) && truth[size_t(pair)] == placementId(Placement{1, DOWN}),
-          "drawn round 120 played otherwise: its pair 34 not put standing on the second column");
-    check(found == truth[size_t(pair)], "a pair turned down onto a column eleven high, its axis into the 13th row, is found at placement " +
-                                            std::to_string(found) + ", not " + std::to_string(truth[size_t(pair)]));
-    std::cout << "of two placements that leave the twelve rows alike, not the one the pair seen last could not reach is found\n";
+    std::cout << "of two placements that leave the twelve rows alike, not the one the pair seen last could not reach is found (" << soon << " times)\n";
 }
 
 // Garbage that falls on a column twelve high goes into its 13th row, which the screen does not show (on rounds drawn as
@@ -1210,7 +1290,7 @@ static void testGarbageIntoRow13() {
             check(game == made, "garbage in the 13th row told for certain otherwise than it fell (field " + std::to_string(i) + ", column " + std::to_string(x + 1) + ")");
         }
     }
-    check(told > 0 && guessed > 0 && guessedRight * 10 >= guessed * 7, "garbage into the 13th row: " + std::to_string(guessedRight) + " of " + std::to_string(guessed) + " guesses right");
+    check(told > 0 && guessed > 0 && guessedRight * 100 >= guessed * 79, "garbage into the 13th row: " + std::to_string(guessedRight) + " of " + std::to_string(guessed) + " guesses right");
     std::cout << "garbage into the 13th row of a column twelve high (" << filled << " of " << told + guessed << " columns): " << told << " told for certain, "
               << guessedRight << " of " << guessed << " guesses right\n";
 }
@@ -1326,7 +1406,7 @@ static PictureAheadRun pictureAheadRun(bool ahead) {
         check(placing != nullptr, "the AI of the mode places pairs");
         placing->fastestWays = true, placing->exFlip = true, placing->ahead = 12, placing->fastestWaits = true;
         Round r;
-        r.start(rules, seed, 1);
+        r.start(rules, seed, 1, DRAWN);
         a->startRound(0, seed + 1);
         ai::Observation o;
         PlayerEvents e[2];
@@ -1432,6 +1512,13 @@ static void testOwnTimingWithCancels() {
     check(!o.timing.landThenLock && !o.timing.restBoth && o.timing.quickTurnLock == picture.quickTurnLock && o.timing.nextShown == picture.nextShown,
           "without the cancels the AI reads with the tracker's frame counts");
     check(!t.timing.landThenLock, "the tracker follows the other seat with its own frame counts");
+    // (from pair to pair both have the frames of the game: 28 at the cell pairs appear in, the split's more with a split)
+    for (const Timing& counts : {picture, recorded})
+        for (int x = 0; x < W; ++x)
+            for (int y = 0; y < 12; ++y)
+                for (int split = 0; split <= y; ++split)
+                    check(counts.straightFrames(x, y, split) == 28 + 2 * std::abs(x - 2) + 2 * (11 - y) + (split ? Timing{}.split[split] : 0),
+                          "from pair to pair the frame counts read by are not those of the game");
     for (const char* name : {"lv38ex", "lv39ex", "lv39", "lv30"}) {
         Driver d;
         d.agent = ai::makeAgent(name);
@@ -1444,6 +1531,55 @@ static void testOwnTimingWithCancels() {
               std::string("the driver plays the own seat with the frame counts the AI reads with: ") + name);
     }
     std::cout << "with the cancels the own seat is played and read with the rules read off records of the real game; the other seat followed as before\n";
+}
+
+// The pairs of the own seat after the one that appears, as the AI reads them from the pictures' observation (observeWith), put
+// the straight way: in the frames a round of the real game has them in, one after the other - with the cancels and without.
+static void testOwnPairsBeyond() {
+    int pairs = 0, torn = 0;
+    for (const bool cancel : {false, true})
+        for (uint64_t seed = 1; seed <= 150; ++seed) {
+            Rules rules;
+            rules.cancel = cancel;
+            Round r;
+            r.start(rules, seed, 2, realGameTiming());
+            Rng rng(seed, 21);
+            for (int x = 0; x < W; ++x) addGarbage(r.player[1].field, x, int(rng.below(6)));
+            PlayerEvents e[2];
+            const uint8_t none[2] = {0, 0};
+            while (r.player[1].wait > 1) r.step(none, e);
+            Tracker t;
+            ai::Observation o;
+            observeWith(t, 1, rules, &r.player[1], t.frame, o);
+            check(o.timing == r.timing, "the AI reads the pictures by other frame counts than those of the game");
+            ai::Duel d(o);
+            d.tallPaths = 1;
+            const int64_t first = r.frame;
+            ai::InputPlanner planner;
+            ai::InputPath path;
+            for (int k = 0; k < 5; ++k) {
+                Player& p = r.player[1];
+                while (!(d.run(o.frame + 4000) >> 1 & 1) && d.frame < o.frame + 4000) {} // (the other side's pairs are not put)
+                check(d.player[1].spawnFrame - o.frame == r.frame - first,
+                      "the pair " + std::to_string(k) + " after the one that appears, " + (cancel ? "with" : "without") + " the cancels, seed " + std::to_string(seed) + ": in the frame " +
+                          std::to_string(r.frame - first) + ", read in " + std::to_string(d.player[1].spawnFrame - o.frame));
+                ++pairs;
+                const unsigned legal = legalPlacements(p.field);
+                int id = int(rng.below(PLACEMENTS)), tried = 0;
+                while (tried < PLACEMENTS && !((legal >> id & 1) && planner.plan(p.field, spawnPair(r.timing), placement(id), r.timing, rules.speedPercent, path))) id = (id + 1) % PLACEMENTS, ++tried;
+                if (tried == PLACEMENTS) break;
+                d.placeFast(1, placement(id), r.tsumo.pair(p.nextPair));
+                const int moves = p.moves;
+                for (int f = 0; f < 4000 && (p.moves == moves || p.phase != Phase::Next || p.wait > 1); ++f) {
+                    const uint8_t buttons[2] = {0, f < path.frames() ? path.buttons[size_t(f)] : uint8_t(0)};
+                    r.step(buttons, e);
+                    torn += e[1].locked && p.placed.split > 0;
+                }
+                if (p.field.dead() || r.state != RoundState::Playing || r.player[1].incoming.total()) break;
+            }
+        }
+    check(pairs > 1000 && torn > 100, "the own pairs beyond: too few, " + std::to_string(pairs) + " pairs, " + std::to_string(torn) + " torn");
+    std::cout << "the own pairs after the one that appears, read from the pictures' observation with the cancels and without: " << pairs << " in the frames of the round (" << torn << " torn before them)\n";
 }
 
 static void testViewsOfBothSides() {
@@ -1702,7 +1838,9 @@ static void testPutUnseenAlikeInWindow() {
 // unsure else. (Taken from the screen, the pieces it put there were lost: one fell where the field followed had none as
 // a chain cleared below it, in the fourth play test.)
 static void testPutUnseenIntoHiddenRows() {
-    for (int scenario = 0; scenario < 4; ++scenario) {
+    for (int scenario = 0; scenario < 5; ++scenario) {
+        // (4: the fifth twelve high and the sixth thirteen, pair 0 having put its child into the 13th row there: a pair
+        //  lying over both would have its axis in the 14th row, where the game lets none go)
         // (0: the fifth column twelve high; 1: the fifth and sixth, not told; 2: the same, told the sixth; 3: the same, and
         //  garbage fallen, one on each column, as pair 1 was put - which came first is not known, so the 13th row of the
         //  fifth column is unsure; it is taken as garbage, as many pieces fallen on it either way)
@@ -1715,7 +1853,7 @@ static void testPutUnseenIntoHiddenRows() {
         }
         for (int y = 0; y < 12; ++y) {
             empty.side[1].point[4][2 * y] = empty.side[1].point[4][2 * y + 1] = Cell(1 + y % 2);
-            if (scenario) empty.side[1].point[5][2 * y] = empty.side[1].point[5][2 * y + 1] = Cell(3 + y % 2);
+            if (scenario && (scenario < 4 || y < 11)) empty.side[1].point[5][2 * y] = empty.side[1].point[5][2 * y + 1] = Cell(3 + y % 2);
         }
         const auto window = [](Reading r, Pair next, Pair after) {
             for (SideRead& side : r.side) side.next[0] = next, side.next[1] = after;
@@ -1729,16 +1867,18 @@ static void testPutUnseenIntoHiddenRows() {
         first.side[1].point[SPAWN_X][23] = 5;
         for (int k = 0; k < 4; ++k) f.step(first, at++);
         Reading rest = window(empty, {5, 3}, {2, 2});
-        rest.side[1].point[0][0] = rest.side[1].point[0][1] = 5, rest.side[1].point[0][2] = rest.side[1].point[0][3] = 4;
+        if (scenario == 4) rest.side[1].point[5][22] = rest.side[1].point[5][23] = 5;
+        else rest.side[1].point[0][0] = rest.side[1].point[0][1] = 5, rest.side[1].point[0][2] = rest.side[1].point[0][3] = 4;
         for (int k = 0; k < 30; ++k) f.step(rest, at++);
-        f.tell(1, 0, juraic::placement(0));
+        f.tell(1, 0, juraic::placement(scenario == 4 ? 5 : 0));
+        for (int k = 0; k < 4; ++k) f.step(rest, at++);
         check(f.tracker.side[1].pairs == 1, "the first pair is not seen");
         // A light: the window moves on to 2 2 / 4 1 (pair 1, 5 3, appears), and pair 1 is put upright on the fifth (or sixth)
         // column, into its 13th and 14th rows.
         Reading lit = window(rest, {2, 2}, {4, 1});
         lit.side[1].unsure = 6;
         for (int k = 0; k < 40; ++k) f.step(lit, at++);
-        if (scenario >= 2) f.tell(1, 1, juraic::placement(5));
+        if (scenario == 2 || scenario == 3) f.tell(1, 1, juraic::placement(5));
         // The light goes: pair 2 (2 2) appears.
         Reading second = window(rest, {4, 1}, {3, 3});
         if (scenario == 3) {
@@ -1749,7 +1889,7 @@ static void testPutUnseenIntoHiddenRows() {
         for (int k = 0; k < 4; ++k) f.step(second, at++);
         const SideModel& m = f.model[1];
         check(f.tracker.side[1].pairs == 3, "the pair after the one put under a light is not counted as the third (" + std::to_string(f.tracker.side[1].pairs) + ")");
-        const int x = scenario >= 2 ? 5 : 4;
+        const int x = scenario == 2 || scenario == 3 ? 5 : 4;
         if (scenario == 1) {
             check(m.followed == 0 && (m.unsure >> 4 & 1) && (m.unsure >> 5 & 1), "a pair the 13th and 14th rows of two columns can have taken is not left unsure");
             continue;
@@ -2152,10 +2292,13 @@ static void testNoticeReadLate() {
     ai::Params narrow;
     narrow.beamWidth = 30, narrow.beamDepth = 8, narrow.beamQueues = 3;
     const int late = 40;
-    int begun[2] = {}, rises = 0;
-    for (const uint64_t seed : {120, 121, 122, 123}) {
+    struct Notices {
+        int begun[2] = {}, rises = 0;
+    };
+    // (eight rounds: one to twenty-five notices of 2P taken higher in a round)
+    const std::vector<Notices> rounds = playedApart<Notices>(seedsFrom(120, 8), [&](uint64_t seed, Notices& n) {
         Round r;
-        r.start(rules, seed, 2);
+        r.start(rules, seed, 2, DRAWN);
         Canvas canvas(1280, 720, l);
         Rng noise(seed, 7);
         const std::unique_ptr<ai::Agent> a = ai::makeAgent("x3", narrow), b = ai::makeAgent("x3", narrow);
@@ -2170,7 +2313,7 @@ static void testNoticeReadLate() {
             rd.side[1].notice = shown[shown.size() > size_t(late) ? shown.size() - 1 - late : 0];
             const int before = follow.notice[1];
             follow.step(rd, clock++);
-            rises += follow.notice[1] > before;
+            n.rises += follow.notice[1] > before;
         };
         for (int f = 0; f < 45; ++f) step(true);
         PlayerEvents e[2];
@@ -2179,8 +2322,10 @@ static void testNoticeReadLate() {
             const uint8_t both[2] = {a->frame(ai::observe(r, 0)), b->frame(ai::observe(r, 1))};
             r.step(both, e);
         }
-        begun[0] += follow.holding[0].begun, begun[1] += follow.holding[1].begun;
-    }
+        n.begun[0] = follow.holding[0].begun, n.begun[1] = follow.holding[1].begun;
+    });
+    int begun[2] = {}, rises = 0;
+    for (const Notices& n : rounds) begun[0] += n.begun[0], begun[1] += n.begun[1], rises += n.rises;
     const std::string counts = "notices of 2P taken higher " + std::to_string(rises) + ", held back " + std::to_string(begun[1]) + " (of 1P, read as drawn: " + std::to_string(begun[0]) + ")";
     check(rises >= 20 && begun[1] == 0, "the notice read late: " + counts);
     std::cout << "the notice read late after the chain's next pair is not held back: " << counts << "\n";
@@ -2266,7 +2411,7 @@ static void testUnknownPairsUnknown() {
     const uint8_t first = a.frame(o);
     check(a.choices == 0 && a.targetPlacement() < 0 && !(first & (BTN_LEFT | BTN_RIGHT | BTN_CW | BTN_CCW)), "the AI chooses for a pair whose colours are not known");
     Round r;
-    r.start(Rules{}, 5, 2);
+    r.start(Rules{}, 5, 2, DRAWN);
     own.phase = Phase::Control, own.pair = spawnPair(r.timing), own.colors = {4, 5}, own.nextPair = 3, own.moves = 2;
     observeWith(t, 1, Rules{}, &own, t.frame, o);
     a.frame(o);
@@ -2335,6 +2480,67 @@ static void testOtherSideAtItsFrame() {
     std::cout << "the other side's chain and landing shown at the frame of the own side, not past what decides them\n";
 }
 
+// The frame the other side's next pair appears in, as the AI is shown it while the pair before lies: told right from the
+// first picture that shows it lying on. As the real game draws a pair let down: a half cell a picture, in the picture it
+// comes to rest in and in two more some pictures later, squashed, half of each piece reads as garbage - no pair is seen,
+// and its pieces are not at rest. With garbage above it (six pieces, the other side's chain over): after they have fallen.
+static void testOtherSidesNextPair() {
+    for (const int garbage : {0, 6})
+        for (const int squashedAfter : {5, 6})
+        for (const Cell axis : {Cell(1), Cell(4)}) {
+            Reading r;
+            for (SideRead& side : r.side) {
+                for (auto& column : side.point)
+                    for (int k = 0; k < play::realgame::POINTS; ++k) column[k] = pointHeight(k) > 12 ? HIDDEN : EMPTY;
+                side.next[0] = {axis, 3}, side.next[1] = {4, 2};
+                side.nextRead[0] = side.nextRead[1] = true;
+            }
+            for (int y = 0; y < 3; ++y) r.side[0].point[SPAWN_X][2 * y] = r.side[0].point[SPAWN_X][2 * y + 1] = Cell(1 + y % 2 * 4);
+            Follower f;
+            int64_t at = 1000;
+            for (int k = 0; k < f.tracker.roundGap + 5; ++k) f.step(r, at++);
+            r.side[0].next[0] = {4, 2}, r.side[0].next[1] = {5, 5};
+            f.step(r, at++);
+            r.side[0].notice = garbage;
+            const Reading before = r;
+            // (the axis below, its lower half at the point `low`)
+            const auto pair = [&](int low, bool squashed) {
+                Reading shown = before;
+                for (int k = 0; k < 4; ++k)
+                    if (low + k < 24) shown.side[0].point[SPAWN_X][low + k] = squashed && k % 2 ? GARBAGE : k < 2 ? axis : Cell(3);
+                return shown;
+            };
+            for (int low = 23; low > 6; --low) {
+                f.step(pair(low, false), at++);
+                f.model[0].budget = garbage; // (as a chain of 2P reckoned to send as many leaves it)
+            }
+            check(f.notice[0] == garbage, "the notice above the other side is not taken");
+            const int64_t rested = at; // (the picture it comes to rest in)
+            const Timing& timing = f.tracker.timing;
+            // (and in the first frames of the fall of the garbage, none of it on the screen yet)
+            const int64_t checked = rested + timing.lockToCheck(0, 0);
+            int heights[W] = {}, pieces[W];
+            heights[SPAWN_X] = 5;
+            std::fill_n(pieces, W, garbage / W);
+            const int64_t appears = checked + timing.nextFrames - 1 + timing.garbageFrames(heights, pieces, garbage);
+            for (; at < (garbage ? checked + 6 : appears); ++at) {
+                const int since = int(at - rested);
+                f.step(pair(6, since == 0 || since == squashedAfter || since == squashedAfter + 1), at);
+                if (since == 0) continue;
+                Player own;
+                own.phase = Phase::Next, own.wait = 40, own.nextPair = own.moves = 1;
+                ai::Observation o;
+                f.observeAt(1, Rules{}, own, at, o);
+                ai::Duel d(o);
+                while (d.player[0].phase != ai::DuelPhase::Control && d.frame < o.frame + 200) d.run(d.frame + 1);
+                const int64_t told = at + d.player[0].spawnFrame - o.frame;
+                check(told == appears, "the other side's next pair " + std::to_string(since) + " pictures after its pair came to rest: told in frame " + std::to_string(told - rested) +
+                                           " after it, not " + std::to_string(appears - rested) + " (squashed after " + std::to_string(squashedAfter) + ")");
+            }
+        }
+    std::cout << "the other side's next pair told in the frame it appears in, from the first picture of the pair before lying on\n";
+}
+
 // The pace of the thread of the play (PlayPace): a picture of a frame not after the last one followed is not followed;
 // with no picture the pad is driven 1.5 frames after the last one came and a frame after each such drive, and after
 // STALL_FRAMES frames it holds nothing.
@@ -2383,7 +2589,11 @@ struct DriveCounts {
     long lagTaken = 0;  // rounds that ended with the driver using the lag of the pad
     long turnsFound = 0; // rounds that ended with the driver turning the other way round (the pad turns so)
     long downAtSpawn = 0; // pairs of 2P that took the down button in the frame they appeared (sent before they were seen)
-    long leftAlone = 0;   // times a pair of 2P in the air took no button for 10 frames in a row (left to fall by itself)
+    long leftAlone = 0;   // times a pair of 2P in the air took no button for 10 frames in a row (left to fall by itself); one
+                          // that lies too, but for those of leftLying
+    // Times a pair of 2P that lay where the AI chose as the round stopped (pauseFor) took no button for 10 frames in a row once
+    // the round went on: brought where it was to go, it only locks later.
+    long leftLying = 0;
     std::vector<int64_t> aloneAt; // ... and the frames of the clock it had taken none for 10 frames in
     std::vector<int64_t> missAt;  // the frames of the clock pairs of 2P were put in elsewhere than the AI chose
     long control = 0;     // frames a pair of 2P was in play (Phase::Control)
@@ -2811,6 +3021,7 @@ struct DriveScenario {
     // and then, after it lay on something.
     bool tableFall = false;
     int seat = 1; // the seat the driver plays: the round's 2P read as that side of the screen
+    bool cancel = false; // the round and the driver with the cancels (Rules::cancel), as an AI of the ways over soonest plays
 };
 // Such a round from `seed`, counted into n.
 static void driveRound(uint64_t seed, DriveCounts& n, DriveScenario how) {
@@ -2825,9 +3036,10 @@ static void driveRound(uint64_t seed, DriveCounts& n, DriveScenario how) {
     const int me = how.seat;
     Layout readAs = l;
     if (me == 0) std::swap(readAs.side[0], readAs.side[1]);
-    const Rules rules;
+    Rules rules;
+    rules.cancel = how.cancel;
     Round r;
-    Timing roundTiming;
+    Timing roundTiming = DRAWN;
     roundTiming.fallOnGround = how.tableFall ? 0 : 1, roundTiming.queuedTurnBelow = 1; // (the round stands for the real game: realGameTiming)
     if (how.quickTurnLock >= 0) roundTiming.quickTurnLock = how.quickTurnLock;
     r.start(rules, seed, 2, roundTiming);
@@ -2917,6 +3129,7 @@ static void driveRound(uint64_t seed, DriveCounts& n, DriveScenario how) {
     int64_t aloftEndedAt = -100;    // ... and the frame of the clock the last such pair took it again in, or was put
     bool pausedPair = false;        // ... the pair in play was in play as the round stopped,
     int pausedTarget = -1;          // ... and the placement the AI had chosen for it then
+    bool pausedLying = false;       // ... where it lay as the round stopped
     std::vector<int> putAsChosen;   // by the number of each pair of 2P locked: its placement when the AI chose it, else -1
     int foundBefore = -1;           // Follower's last pair of 2P found
     // (timed: after each drive of the pad, in the frame of the clock `now` it was driven in)
@@ -3206,14 +3419,16 @@ static void driveRound(uint64_t seed, DriveCounts& n, DriveScenario how) {
         const int idleBefore = alone; // (frames in a row the pair of 2P took no button, before this one)
         alone = r.player[1].phase == Phase::Control && buttons[1] == 0 ? alone + 1 : 0;
         n.firstIdle += spawns == 1 && r.player[1].phase == Phase::Control && buttons[1] == 0;
-        if (alone == 10) ++n.leftAlone;
+        const bool lyingSinceStop = pausedPair && pausedLying && r.player[1].pair.grounded && placementId(r.player[1].pair.placement()) == pausedTarget;
+        const bool left = alone == 10 && !lyingSinceStop;
+        n.leftAlone += left, n.leftLying += alone == 10 && lyingSinceStop;
         // (thirdAlike: the pair in play and the two after it are alike - the window of the next pairs showed the same two
         //  pairs before it came and after, and tells of it by no pair it shows)
         const auto alikePairs = [](Pair a, Pair b) { return a.axis == b.axis && a.child == b.child; };
         const bool thirdAlike = r.player[1].phase == Phase::Control && alikePairs(r.player[1].colors, r.tsumo.pair(r.player[1].nextPair)) &&
                                 alikePairs(r.tsumo.pair(r.player[1].nextPair), r.tsumo.pair(r.player[1].nextPair + 1));
-        if (alone == 10) n.aloneAlike += thirdAlike;
-        if (alone == 10) n.aloneAt.push_back(clock), n.aloftAlone += !thirdAlike && (aloftFor > 0 || clock - aloftEndedAt <= 10);
+        if (left) n.aloneAlike += thirdAlike;
+        if (left) n.aloneAt.push_back(clock), n.aloftAlone += !thirdAlike && (aloftFor > 0 || clock - aloftEndedAt <= 10);
         // (the down button taken by a pair in the 13th row that is not over the column chosen for it, turned its way -
         //  but after Driver::STRIP_MAX frames with no button, where the driver holds it back no longer)
         if (r.player[1].phase == Phase::Control && r.player[1].pair.y >= 12 && (buttons[1] & BTN_DOWN) && target >= 0 && idleBefore < 6 &&
@@ -3326,7 +3541,8 @@ static void driveRound(uint64_t seed, DriveCounts& n, DriveScenario how) {
         if (how.quickSwing && e[1].control.quickTurned && !e[1].spawned && r.player[1].phase == Phase::Control) quickFor = how.quickSwing, quickAt = clock + 1, ++n.quickSwings;
         if (e[1].locked) quickFor = 0;
         if (how.pauseFor && !how.pauseBefore && r.player[1].phase == Phase::Control && ++inPlay == how.pauseAfter && spawns % how.pauseEvery == 1)
-            pauseLeft = how.pauseFor, ++n.pauses, pausedPair = true, pausedTarget = target;
+            pauseLeft = how.pauseFor, ++n.pauses, pausedPair = true, pausedTarget = target,
+            pausedLying = target >= 0 && r.player[1].pair.grounded && placementId(r.player[1].pair.placement()) == target;
         if (how.pauseFor && how.pauseBefore && r.player[1].phase == Phase::Next && r.player[1].wait == 2 && (spawns + 1) % how.pauseEvery == 0)
             pauseLeft = how.pauseFor, ++n.pauses;
         // (lateSpawn: once for the pair, numbered spawns + 1 as it appears)
@@ -3363,13 +3579,17 @@ static void driveRound(uint64_t seed, DriveCounts& n, DriveScenario how) {
 // Rounds played through the screen and a pad in time (TimedRun), the AI of the mode (Driver::prepare): pictures twice,
 // out of their order, left out, none for a while, the thread of the play late, the pad taken a frame sooner or later,
 // turns that change the column shown late, the round stopped: no pair is left to fall by itself, and pairs go where the AI
-// chose. (Printed as they came to be: TIMEDROUNDS=1.)
+// chose. (A pair in hand as the round stopped is taken up where it was then, Driver::watchStop: let go as put, one in the
+// 13th row over a column twelve high, out of sight, was left to lock by itself after 24 of 1153 stops, 11 of them beside
+// its column or turned otherwise.) (Printed as they came to be: TIMEDROUNDS=1.)
 static void testTimedRounds() {
     ai::Params narrow;
     narrow.beamWidth = 30, narrow.beamDepth = 8, narrow.beamQueues = 3;
-    const auto prepared = [&] {
+    const auto prepared = [&](bool cancel) {
         std::unique_ptr<ai::Agent> a = ai::makeAgent("x3", narrow);
         Driver::prepare(a.get());
+        if (cancel)
+            if (auto* placing = dynamic_cast<ai::PlacementAgent*>(a.get())) placing->fastestWays = true, placing->exFlip = true, placing->ahead = 12, placing->fastestWaits = true;
         return a;
     };
     struct Case {
@@ -3382,6 +3602,9 @@ static void testTimedRounds() {
         // (the pairs where the AI chose, in hundredths at least: a pad taken a frame sooner or later puts a tap or a frame
         //  of one elsewhere now and then - 59 of 65 so, as through a shaky pad of testTapsHeld)
         int most = 95;
+        size_t rounds = 2;
+        bool cancel = false;
+        int pauseClear = 0; // (as DriveScenario)
     };
     TimedRun twice, back, missing, stopped, gone, slow, shaky, base;
     base.on = true;
@@ -3393,25 +3616,44 @@ static void testTimedRounds() {
     slow = base, slow.slowOneIn = 20, slow.slow = 1.5;
     shaky = base, shaky.input = 1.3, shaky.takeSpread = 2.0, shaky.inputSpread = 0;
     const Case cases[] = {{"pictures twice", twice},  {"out of their order", back}, {"one in eight left out", missing}, {"none for 25 frames", stopped, 0, 0, 1},
-                          {"the play late", slow},    {"a pad a frame sooner or later", shaky, 0, 0, 0, 85}, {"kicks shown late", base, 2}, {"the round stopped", base, 0, 120},
+                          {"the play late", slow},    {"a pad a frame sooner or later", shaky, 0, 0, 0, 85}, {"kicks shown late", base, 2}, {"the round stopped", base, 0, 120, 0, 98, 64},
+                          {"the round stopped, with the cancels", base, 0, 120, 0, 98, 8, true},
+                          {"the round stopped, clear before it goes on", base, 0, 120, 0, 98, 16, false, 10},
                           {"none for long", gone, 0, 0, 2}};
+    std::string stops;
     for (const Case& c : cases) {
         DriveCounts n;
-        for (const uint64_t seed : {131, 132})
-            driveRound(seed, n, {.lag = 5, .startLag = 6, .given = prepared(), .hidden = 2, .movedHidden = 1, .quietLanding = true, .kickShown = c.kickShown, .pauseFor = c.pauseFor,
-                                 .timed = c.timed});
+        for (const DriveCounts& one : playedApart<DriveCounts>(seedsFrom(131, c.rounds), [&](uint64_t seed, DriveCounts& counts) {
+                 driveRound(seed, counts, {.lag = 5, .startLag = 6, .given = prepared(c.cancel), .hidden = 2, .movedHidden = 1, .quietLanding = true,
+                                           .kickShown = c.kickShown, .pauseFor = c.pauseFor, .pauseClear = c.pauseClear, .timed = c.timed, .cancel = c.cancel});
+             })) {
+            n.hits += one.hits, n.locks += one.locks, n.leftAlone += one.leftAlone, n.leftLying += one.leftLying, n.pauses += one.pauses, n.stalls += one.stalls;
+            n.corrected += one.corrected, n.twice += one.twice, n.back += one.back, n.nextFrame += one.nextFrame, n.missing += one.missing, n.fills += one.fills, n.lost += one.lost;
+        }
         if (std::getenv("TIMEDROUNDS"))
-            std::printf("TIMED %s: %ld of %ld where chosen, left %ld, put right %ld, twice %ld back %ld next %ld missing %ld fills %ld stalls %ld lost %ld\n", c.name, n.hits, n.locks,
-                        n.leftAlone, n.corrected, n.twice, n.back, n.nextFrame, n.missing, n.fills, n.stalls, n.lost);
+            std::printf("TIMED %s: %ld of %ld where chosen, left %ld (lying %ld in %ld stops), put right %ld, twice %ld back %ld next %ld missing %ld fills %ld stalls %ld lost %ld\n", c.name, n.hits, n.locks,
+                        n.leftAlone, n.leftLying, n.pauses, n.corrected, n.twice, n.back, n.nextFrame, n.missing, n.fills, n.stalls, n.lost);
         if (c.stopping == 2) {
             check(n.stalls > 0, std::string("in time, ") + c.name + ": the pad is not let go");
             continue;
         }
         check(n.stalls == 0, std::string("in time, ") + c.name + ": the pad let go");
         check(c.stopping || n.leftAlone == 0, std::string("in time, ") + c.name + ": pairs of 2P left to fall by themselves " + std::to_string(n.leftAlone) + " times");
+        if (c.pauseClear) {
+            // (the game takes no button for ten frames after its pictures are clear: a pair out of sight then, what was sent
+            //  for it lost, no picture tells of - the pairs after it go where the AI chose)
+            stops += ", " + std::to_string(n.pauses) + " clear before the game went on: " + std::to_string(n.hits) + " of " + std::to_string(n.locks) + " where the AI chose";
+            check(n.locks >= 40 && n.hits * 100 >= n.locks * c.most, std::string("in time, ") + c.name + ": pairs where the AI chose " + std::to_string(n.hits) + " of " + std::to_string(n.locks));
+            continue;
+        }
+        if (c.pauseFor) {
+            stops += (stops.empty() ? "" : ", ") + std::to_string(n.pauses) + (c.cancel ? " with the cancels" : " stops");
+            check(n.pauses >= (c.cancel ? 20 : 200) && n.leftLying == 0,
+                  std::string("in time, ") + c.name + ": " + std::to_string(n.leftLying) + " pairs lying where the AI chose left to lock by themselves after " + std::to_string(n.pauses) + " stops");
+        }
         check(n.locks >= 40 && n.hits * 100 >= n.locks * c.most, std::string("in time, ") + c.name + ": pairs where the AI chose " + std::to_string(n.hits) + " of " + std::to_string(n.locks));
     }
-    std::cout << "rounds in time: pictures twice, out of order, left out, the play late, the pad shaky, kicks, a stop - none left alone; no picture for long, the pad let go\n";
+    std::cout << "rounds in time: pictures twice, out of order, left out, the play late, the pad shaky, kicks, a stop - none left alone; no picture for long, the pad let go (" << stops << ")\n";
 }
 
 // Rounds in time, pairs begun early that appear a frame sooner than the engine foresaw and turn or move at once (not
@@ -4309,27 +4551,15 @@ static void testSpareFrame() {
 // (Shown as pieces landing in their next frame, the field with the pieces let fall, the AI that weighs its moves against
 // the other side's chain saw none of it: in rounds drawn of X3 against X3, 2P through the screen and a pad of lag 5 won
 // 17 of 120, 33 shown the chain so; X3 by itself, 36 of 60.)
-static void testOpponentChainShown(bool fullyHidden = false) {
-    Layout l = sampleLayout();
-    if (fullyHidden)
-        for (SideLayout& side : l.side) side.shownRows = 12;
+static void testOpponentChainShown() {
+    const Layout l = sampleLayout();
     const Rules rules;
     ai::Params narrow;
     narrow.beamWidth = 30, narrow.beamDepth = 8, narrow.beamQueues = 3;
     long wave = 0, shownWave = 0, chainsRight = 0, fieldRight = 0;
-    // (with the twelve rows alone: pair 28 of seed 123 lies to the right, its axis hidden in row 13 of column 1 and its
-    //  child shown in row 12 of column 2; the chain that comes after it is read from the pieces the AI has under the 13th row)
-    constexpr uint64_t PIN_SEED = 123;
-    constexpr int PIN_PAIR = 28;
-    long nextChainFrames = 0, nextChainMatches = 0;
-    int chainMove = -1;
-    bool sawLanding = false;
-    Placement landing{};
-    Cell hiddenAxis = EMPTY, hidden = EMPTY;
-    for (const uint64_t seed : {120, 121, 122, 123}) {
-        if (seed == PIN_SEED && !fullyHidden) continue;
+    for (const uint64_t seed : {120, 121, 122}) {
         Round r;
-        r.start(rules, seed, 2);
+        r.start(rules, seed, 2, DRAWN);
         Canvas canvas(1280, 720, l);
         Rng noise(seed, 7);
         const std::unique_ptr<ai::Agent> a = ai::makeAgent("x3", narrow), b = ai::makeAgent("x3", narrow);
@@ -4345,22 +4575,13 @@ static void testOpponentChainShown(bool fullyHidden = false) {
         for (int f = 0; f < 4000 && r.state == RoundState::Playing; ++f, ++clock) {
             draw(canvas, l, r, false, noise);
             follow.step(read(canvas.picture(), l), clock);
-            const SideModel& opponent = follow.model[0];
-            if (fullyHidden && seed == PIN_SEED && r.player[0].moves == PIN_PAIR && opponent.followed == PIN_PAIR - 1) {
-                sawLanding = true;
-                landing = opponent.placed;
-                hiddenAxis = opponent.core.field.f.get(0, 12), hidden = opponent.core.field.f.get(1, 12);
-            }
             if (r.player[0].phase == Phase::Wave) {
                 ai::Observation o;
                 follow.observeAt(1, rules, r.player[1], clock, o);
                 ++wave;
                 shownWave += o.player[0].phase == Phase::Wave;
                 chainsRight += o.player[0].chain.chains == r.player[0].chain.chains;
-                const bool fieldMatches = Follower::shown(o.player[0].field) == Follower::shown(r.player[0].field);
-                fieldRight += fieldMatches;
-                if (seed == PIN_SEED && r.player[0].moves > PIN_PAIR && (chainMove < 0 || r.player[0].moves == chainMove))
-                    chainMove = r.player[0].moves, ++nextChainFrames, nextChainMatches += fieldMatches;
+                fieldRight += Follower::shown(o.player[0].field) == Follower::shown(r.player[0].field);
             }
             const uint8_t both[2] = {a->frame(ai::observe(r, 0)), b->frame(ai::observe(r, 1))};
             r.step(both, e);
@@ -4368,21 +4589,56 @@ static void testOpponentChainShown(bool fullyHidden = false) {
         std::cout << "opponent chain, rows " << l.side[0].shownRows << ", seed " << seed
                   << ": " << fieldRight - firstRight << '/' << wave - firstWave << " twelve-row matches\n";
     }
-    if (fullyHidden) {
-        std::cout << "seed 123 chain after pair 28 (move " << chainMove << "): " << nextChainMatches << '/' << nextChainFrames
-                  << " twelve-row matches\n";
-        std::cout << "seed 123 pair 28: placement " << (sawLanding ? placementId(landing) : -1)
-                  << ", row 13 column 1 = " << int(hiddenAxis) << ", column 2 = " << int(hidden) << std::endl;
-        check(sawLanding && landing.x == 0 && landing.dir == RIGHT && hiddenAxis != EMPTY && hidden == EMPTY,
-              "seed 123 pair 28 leaves its hidden axis in the wrong column");
-        check(nextChainFrames >= 100 && nextChainMatches * 10 >= nextChainFrames * 9,
-              "the twelve rows of the chain after seed 123 pair 28 are read incorrectly");
-        return;
-    }
     const std::string counts = std::to_string(wave) + " frames of chains of 1P: shown running " + std::to_string(shownWave) + ", the chain so far right " +
                                std::to_string(chainsRight) + ", the twelve rows right " + std::to_string(fieldRight);
-    check(wave >= 300 && shownWave * 10 >= wave * 8 && chainsRight * 10 >= wave * 7 && fieldRight * 10 >= wave * 7, "the other side's chain: " + counts);
+    check(wave >= 300 && shownWave * 100 >= wave * 99 && chainsRight * 100 >= wave * 98 && fieldRight * 100 >= wave * 98, "the other side's chain: " + counts);
     std::cout << "the other side's chain shown as it runs: " << counts << "\n";
+}
+
+// ... with the twelve rows alone shown: a pair of 1P turned over the first column, twelve high, lies to the right, its axis
+// in the 13th row there, which the screen does not show, and its child down in the 12th row of the second column. Five pairs
+// later a chain runs under a piece of another pair in the 13th row of the fifth column, which falls into the twelve rows with
+// it: they are shown as they are. (A scene of a round drawn of X3 against X3, laid out.)
+static void testOpponentChainOverHiddenPiece() {
+    Layout l = sampleLayout();
+    for (SideLayout& side : l.side) side.shownRows = 12;
+    const uint8_t down = BTN_DOWN;
+    const Scene scene{{"100000", "430000", "440000", "210001", "120033", "122311", "311334", "321211", "244231", "342444", "423321", "111311"},
+                      {{{2, 4}, {BTN_CW | BTN_LEFT, 0, BTN_CW, 0, BTN_CCW | BTN_DOWN | BTN_LEFT, down}, {0, RIGHT}},
+                       {{2, 1}, {BTN_RIGHT, 0, BTN_CCW | BTN_DOWN, down}, {3, LEFT}},
+                       {{2, 4}, {BTN_CW | BTN_DOWN | BTN_RIGHT, down}, {3, RIGHT}},
+                       {{4, 4}, {BTN_DOWN | BTN_RIGHT, down, BTN_DOWN | BTN_RIGHT, down}, {4, UP}},
+                       {{3, 3}, {BTN_DOWN | BTN_RIGHT, down, BTN_DOWN | BTN_RIGHT, down}, {4, UP}},
+                       {{4, 1}, {BTN_CCW | BTN_DOWN | BTN_RIGHT, down}, {3, LEFT}}},
+                      {{3, 1}, {3, 3}, {3, 2}}};
+    long wave = 0, fieldRight = 0;
+    for (uint64_t stream = 1; stream <= 20; ++stream) {
+        Follower follow;
+        bool sawLanding = false;
+        Placement landing{};
+        Cell hiddenAxis = EMPTY, hidden = EMPTY;
+        const long before = wave;
+        playScene(l, scene, stream, follow, [&](const Round& r, int64_t clock) {
+            const SideModel& opponent = follow.model[0];
+            if (r.player[0].moves == 1 && opponent.followed == 0) {
+                sawLanding = true;
+                landing = opponent.placed;
+                hiddenAxis = opponent.core.field.f.get(0, 12), hidden = opponent.core.field.f.get(1, 12);
+            }
+            if (r.player[0].phase == Phase::Wave) {
+                ai::Observation o;
+                follow.observeAt(1, r.rules, r.player[1], clock, o);
+                ++wave, fieldRight += Follower::shown(o.player[0].field) == Follower::shown(r.player[0].field);
+            }
+        });
+        check(sawLanding && landing.x == 0 && landing.dir == RIGHT && hiddenAxis != EMPTY && hidden == EMPTY,
+              "a pair lying to the right over a column twelve high leaves its hidden axis in the wrong column (placement " + std::to_string(sawLanding ? placementId(landing) : -1) +
+                  ", noise " + std::to_string(stream) + ")");
+        check(wave - before >= 100, "the chain after the piece hidden in the 13th row runs only " + std::to_string(wave - before) + " frames");
+    }
+    const std::string counts = std::to_string(fieldRight) + "/" + std::to_string(wave) + " twelve-row matches";
+    check(fieldRight * 100 >= wave * 98, "the twelve rows of the chain after a piece hidden in the 13th row are read incorrectly: " + counts);
+    std::cout << "the other side's chain after a piece hidden in the 13th row: " << counts << "\n";
 }
 
 // A pair of the other side that splits as it locks is shown splitting from the frame a piece of it is seen falling apart
@@ -4396,10 +4652,13 @@ static void testOpponentSplitShown() {
     const Rules rules;
     ai::Params narrow;
     narrow.beamWidth = 30, narrow.beamDepth = 8, narrow.beamQueues = 3;
-    long frames = 0, fieldRight = 0, split = 0, shownSplit = 0, wave = 0, shownWave = 0, garbage = 0, shownGarbage = 0;
-    for (const uint64_t seed : {120, 121, 122}) {
+    struct Shown {
+        long frames = 0, fieldRight = 0, split = 0, shownSplit = 0, wave = 0, shownWave = 0, garbage = 0, shownGarbage = 0;
+    };
+    // (sixteen rounds: garbage falls for 0 to 270 frames in a round, a quarter of them to all shown so)
+    const std::vector<Shown> rounds = playedApart<Shown>(seedsFrom(120, 16), [&](uint64_t seed, Shown& n) {
         Round r;
-        r.start(rules, seed, 2);
+        r.start(rules, seed, 2, DRAWN);
         Canvas canvas(1280, 720, l);
         Rng noise(seed, 7);
         const std::unique_ptr<ai::Agent> a = ai::makeAgent("x3", narrow), b = ai::makeAgent("x3", narrow);
@@ -4417,26 +4676,31 @@ static void testOpponentSplitShown() {
             ai::Observation o;
             follow.observeAt(1, rules, r.player[1], clock, o);
             const Player &shown = o.player[0], &game = r.player[0];
-            ++frames;
-            fieldRight += Follower::shown(shown.field) == Follower::shown(game.field);
-            if (game.phase == Phase::Split) ++split, shownSplit += shown.phase == Phase::Split;
-            if (game.phase == Phase::Wave) ++wave, shownWave += shown.phase == Phase::Wave;
-            if (game.phase == Phase::Garbage) ++garbage, shownGarbage += shown.phase == Phase::Garbage;
+            ++n.frames;
+            n.fieldRight += Follower::shown(shown.field) == Follower::shown(game.field);
+            if (game.phase == Phase::Split) ++n.split, n.shownSplit += shown.phase == Phase::Split;
+            if (game.phase == Phase::Wave) ++n.wave, n.shownWave += shown.phase == Phase::Wave;
+            if (game.phase == Phase::Garbage) ++n.garbage, n.shownGarbage += shown.phase == Phase::Garbage;
             // (garbage falling on 2P as 1P is shown it too: the rounds bring only a few falls of it on either side)
             if (r.player[1].phase == Phase::Garbage) {
                 ai::Observation other;
                 follow.observeAt(0, rules, r.player[0], clock, other);
-                ++garbage, shownGarbage += other.player[1].phase == Phase::Garbage;
+                ++n.garbage, n.shownGarbage += other.player[1].phase == Phase::Garbage;
             }
             const uint8_t both[2] = {a->frame(ai::observe(r, 0)), b->frame(ai::observe(r, 1))};
             r.step(both, e);
         }
+    });
+    long frames = 0, fieldRight = 0, split = 0, shownSplit = 0, wave = 0, shownWave = 0, garbage = 0, shownGarbage = 0;
+    for (const Shown& n : rounds) {
+        frames += n.frames, fieldRight += n.fieldRight, split += n.split, shownSplit += n.shownSplit;
+        wave += n.wave, shownWave += n.shownWave, garbage += n.garbage, shownGarbage += n.shownGarbage;
     }
     const std::string counts = std::to_string(frames) + " frames: the twelve rows of 1P right " + std::to_string(fieldRight) + "; splitting " +
                                std::to_string(split) + ", shown so " + std::to_string(shownSplit) + "; chains " + std::to_string(wave) + ", shown so " +
                                std::to_string(shownWave) + "; garbage falling " + std::to_string(garbage) + ", shown so " + std::to_string(shownGarbage);
-    check(split >= 300 && shownSplit * 10 >= split * 8 && fieldRight * 100 >= frames * 95 && shownWave * 10 >= wave * 9, "the other side split: " + counts);
-    check(garbage >= 40 && shownGarbage * 10 >= garbage * 7, "the other side's garbage: " + counts);
+    check(split >= 300 && shownSplit * 100 >= split * 92 && fieldRight * 100 >= frames * 97 && shownWave * 100 >= wave * 99, "the other side split: " + counts);
+    check(garbage >= 40 && shownGarbage * 100 >= garbage * 99, "the other side's garbage: " + counts);
     std::cout << "the other side shown splitting: " << counts << "\n";
 }
 
@@ -4541,7 +4805,7 @@ static void testTurnApartFromMove() {
             ++frames;
         }
     }
-    check(both == 0 && n.leftAlone == 0 && n.hits * 100 >= n.locks * 95,
+    check(both == 0 && n.leftAlone == 0 && n.hits * 100 >= n.locks * 98,
           std::to_string(both) + " frames in which a turn and a move begin together; " + std::to_string(n.hits) + " of " + std::to_string(n.locks) + " pairs where the AI chose");
     std::cout << "no turn and move begun in one frame (" << frames << " frames), " << n.hits << " of " << n.locks << " pairs where the AI chose\n";
 }
@@ -6938,11 +7202,11 @@ static void testPausedRound() {
     DriveCounts n;
     for (const uint64_t seed : {120, 121, 122, 123}) driveRound(seed, n, {.lag = 5, .frames = 9000, .pauseFor = 390});
     for (const uint64_t seed : {124, 125}) driveRound(seed, n, {.lag = 5, .frames = 16000, .pauseFor = 3600, .pauseEvery = 8, .pauseAfter = 3});
-    const std::string counts = std::to_string(n.pauses) + " stops, " + std::to_string(n.leftAlone) + " pairs left alone, " + std::to_string(n.downAtSpawn) +
+    const std::string counts = std::to_string(n.pauses) + " stops, " + std::to_string(n.leftAlone) + " pairs left alone, " + std::to_string(n.leftLying) + " left lying, " + std::to_string(n.downAtSpawn) +
                                " took the down button as they appeared; " + std::to_string(n.pausedHits) + " of " + std::to_string(n.pausedLocks) +
                                " pairs in play as it stopped where the AI had chosen before, " + std::to_string(n.hits) + " of " + std::to_string(n.locks) +
                                " in all where the AI chose";
-    check(n.pauses >= 20 && n.leftAlone == 0 && n.downAtSpawn == 0, "the round stopped and went on: " + counts);
+    check(n.pauses >= 20 && n.leftAlone == 0 && n.leftLying == 0 && n.downAtSpawn == 0, "the round stopped and went on: " + counts);
     check(n.pausedLocks + 2 >= n.pauses && n.pausedHits * 10 >= n.pausedLocks * 9, "the round stopped and went on: " + counts);
     std::cout << "the round stopped and went on: " << counts << "\n";
 }
@@ -7060,16 +7324,18 @@ static void testPausedBeforeAppearing() {
 // pieces. The pairs that come under them are counted as they appear and seen in play, and the screen puts right a pair
 // the engine has elsewhere (a shaky pad).
 static void testWordsBehindPairs() {
-    // (eight rounds: a round that goes on longer for another choice comes to fields nearly full under the words, and two
-    //  rounds went from 90% to 88% of the pairs where the AI chose for that alone; over 16 rounds 94.2% either way)
+    // (sixty-four rounds: the pairs where the AI chose are 61% to all of them in a round, 86% to 95% in eight rounds, and
+    //  90.8% in 320)
     DriveCounts n;
-    for (const uint64_t seed : {120, 121, 122, 123, 124, 125, 126, 127})
-        driveRound(seed, n, {.lag = 2, .shaky = true, .wordsFrom = 300});
+    for (const DriveCounts& one : playedApart<DriveCounts>(seedsFrom(120, 64), [](uint64_t seed, DriveCounts& c) { driveRound(seed, c, {.lag = 2, .shaky = true, .wordsFrom = 300}); })) {
+        n.hits += one.hits, n.locks += one.locks, n.leftAlone += one.leftAlone, n.downAtSpawn += one.downAtSpawn, n.miscounted += one.miscounted;
+        n.wordsSeen += one.wordsSeen, n.wordsSpawns += one.wordsSpawns, n.wordsPairSeen += one.wordsPairSeen, n.wordsControl += one.wordsControl;
+        n.wordsCorrected += one.wordsCorrected;
+    }
     const std::string counts = std::to_string(n.wordsSeen) + " of " + std::to_string(n.wordsSpawns) + " pairs under the words seen to appear, seen in play in " +
                                std::to_string(n.wordsPairSeen) + " of " + std::to_string(n.wordsControl) + " frames, " + std::to_string(n.wordsCorrected) + " put right";
     check(n.wordsSpawns >= 20 && n.wordsSeen * 10 >= n.wordsSpawns * 9 && n.miscounted == 0, counts + ", " + std::to_string(n.miscounted) + " counted wrong");
     check(n.wordsPairSeen * 2 >= n.wordsControl && n.wordsCorrected > 0, counts);
-    // (89%: with the other side's splits shown to the AI, 262 of 293 in the rounds drawn with the noise of another stream)
     check(n.leftAlone == 0 && n.downAtSpawn == 0 && n.hits * 100 >= n.locks * 89,
           "with the words behind the pieces of 2P: " + std::to_string(n.leftAlone) + " pairs left alone, " + std::to_string(n.downAtSpawn) + " took the down button before, " +
               std::to_string(n.hits) + " of " + std::to_string(n.locks) + " where the AI chose");
@@ -7081,9 +7347,8 @@ static void testWordsBehindPairs() {
 // drawn with the noise otherwise). Under the words the pair is held down until the engine foresees the next pair.
 static void testLyingUnderWords() {
     DriveCounts n;
-    driveRound(143, n, {.lag = 2, .shaky = true, .noiseStream = 27, .wordsFrom = 300});
-    driveRound(143, n, {.lag = 2, .shaky = true, .noiseStream = 37, .wordsFrom = 300});
-    driveRound(128, n, {.lag = 2, .shaky = true, .noiseStream = 7, .wordsFrom = 300});
+    for (const uint64_t stream : {27, 37, 47, 57}) driveRound(143, n, {.lag = 2, .shaky = true, .noiseStream = stream, .wordsFrom = 300});
+    for (const uint64_t stream : {7, 17, 27, 37}) driveRound(128, n, {.lag = 2, .shaky = true, .noiseStream = stream, .wordsFrom = 300});
     const std::string counts = std::to_string(n.leftAlone) + " pairs left alone, " + std::to_string(n.downAtSpawn) + " took the down button as they appeared; " +
                                std::to_string(n.hits) + " of " + std::to_string(n.locks) + " where the AI chose";
     // (88%: 111 of 125 since the AI is shown the other side's chains - Follower::playOn -, the rounds going otherwise)
@@ -7635,11 +7900,11 @@ static void testStillAfterTheStop() {
     DriveCounts n;
     for (const uint64_t seed : {120, 121, 122, 123, 124, 125})
         driveRound(seed, n, {.lag = 5, .frames = 9000, .pauseFor = 200, .pauseEvery = 3, .pauseAfter = 5, .pauseClear = 11});
-    const std::string counts = std::to_string(n.pauses) + " stops, " + std::to_string(n.leftAlone) + " pairs left alone, " + std::to_string(n.downAtSpawn) +
+    const std::string counts = std::to_string(n.pauses) + " stops, " + std::to_string(n.leftAlone) + " pairs left alone, " + std::to_string(n.leftLying) + " left lying, " + std::to_string(n.downAtSpawn) +
                                " took the down button as they appeared; " + std::to_string(n.pausedHits) + " of " + std::to_string(n.pausedLocks) +
                                " pairs in play as it stopped where the AI had chosen before, " + std::to_string(n.hits) + " of " + std::to_string(n.locks) +
                                " in all where the AI chose";
-    check(n.pauses >= 30 && n.leftAlone == 0 && n.downAtSpawn == 0 && n.pausedLocks + 2 >= n.pauses && n.pausedHits * 100 >= n.pausedLocks * 95,
+    check(n.pauses >= 30 && n.leftAlone == 0 && n.leftLying == 0 && n.downAtSpawn == 0 && n.pausedLocks + 2 >= n.pauses && n.pausedHits * 100 >= n.pausedLocks * 95,
           "the round still for a while after a stop: " + counts);
     std::cout << "the round still for a while after a stop: " << counts << "\n";
 }
@@ -7906,6 +8171,17 @@ int main(int argc, char** argv) {
         std::cout << "image tail and spare-frame tests passed\n";
         return 0;
     }
+    if (argc == 2 && std::string(argv[1]) == "--pair-frames") {
+        try {
+            testOtherSidesNextPair();
+            testOwnTimingWithCancels();
+            testOwnPairsBeyond();
+        } catch (const std::exception& e) {
+            std::cout << "FAILED: " << e.what() << '\n';
+            return 1;
+        }
+        return 0;
+    }
     if (argc == 2 && std::string(argv[1]) == "--learnt-again") {
         try {
             testLearntAgainNoted();
@@ -7962,7 +8238,7 @@ int main(int argc, char** argv) {
 #endif
         if (argc == 2 && std::string(argv[1]) == "--opponent-chain") {
             testOpponentChainShown();
-            testOpponentChainShown(true);
+            testOpponentChainOverHiddenPiece();
             return 0;
         }
         testTableText();
@@ -7978,6 +8254,7 @@ int main(int argc, char** argv) {
         testParamsOverlay();
         testUnknownPairsUnknown();
         testOtherSideAtItsFrame();
+        testOtherSidesNextPair();
         testPace();
         testPairsSeenOnce();
         testWindowBeforeRound();
@@ -7985,6 +8262,7 @@ int main(int argc, char** argv) {
         testChoiceAfterCorrection();
         testViewsOfBothSides();
         testOwnTimingWithCancels();
+        testOwnPairsBeyond();
         testSidesCountedApart();
         testOneColourSliding();
         testPutUnseenWindowHalfRead();
@@ -8072,7 +8350,7 @@ int main(int argc, char** argv) {
         testImageTail();
         testWaitWithFrameToSpare();
         testOpponentChainShown();
-        testOpponentChainShown(true);
+        testOpponentChainOverHiddenPiece();
         testOpponentSplitShown();
         testTurnApartFromMove();
         testLateHoldsNothingAway();

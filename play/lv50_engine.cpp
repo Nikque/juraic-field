@@ -16,8 +16,12 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <psapi.h>
 #elif defined(__linux__)
 #include <sched.h>
+#endif
+#ifdef __GLIBC__
+#include <malloc.h>
 #endif
 
 namespace play::lv50 {
@@ -63,6 +67,17 @@ int usableCpus() {
 #endif
     return all;
 }
+// 評価器から外した、大きい置き場。
+struct Given {
+    std::unique_ptr<net::lnet::Stripped> big;
+    explicit Given(std::unique_ptr<net::lnet::Stripped> b) : big(std::move(b)) {}
+    ~Given() {
+        big.reset();
+#ifdef __GLIBC__
+        malloc_trim(0); // （前に取った大きさを覚えていて、次のために持ち続ける分も、OS へ返す）
+#endif
+    }
+};
 // 考えるスレッドの数：物理コアの数から、画面と入力の分の1つを残す。多くて12。席が2つの時は分ける。
 // 使ってよい論理コアより多くしない（1つの木を分けて読むので、多いと待ち合って、読める量が減る）。
 int threadsOf(int seats) {
@@ -72,7 +87,8 @@ int threadsOf(int seats) {
 std::string settingsOf(int threads) {
     return "threads=" + std::to_string(threads) +
            ",bthreads=1,bwait=0,bknown=2,bsee=1,c=1.0,draws=16,keep=1,fan=2,slack=8,air=6,airline=20000,lend=0.6,lendcap=200,"
-           "ans=0.5,aexact=600,afull=900,fover=0.6,final=3,fbonus=0.02,qcost=0.01";
+           "ans=0.5,aexact=600,afull=900,fover=0.6,final=3,fbonus=0.02,qcost=0.01,calmend=1" +
+           (usableCpus() >= threads + 2 ? ",bmore=1" : ""); // （返しの続きの読みは、木のほかに1本使う。画面と入力の分も残して、論理コアが2つ余る時だけ）
 }
 
 // 勝率を書き出す席。
@@ -110,11 +126,11 @@ class Retired {
     std::vector<std::future<void>> going_;
 
 public:
-    void take(std::unique_ptr<MatchSeat> seat) {
+    void take(std::unique_ptr<MatchSeat> seat, std::unique_ptr<juraic::ai::Agent> spare) {
         std::lock_guard<std::mutex> hold(lock_);
         std::erase_if(going_, [](std::future<void>& f) { return f.wait_for(std::chrono::seconds(0)) == std::future_status::ready; });
         try {
-            going_.push_back(std::async(std::launch::async, [gone = std::shared_ptr<MatchSeat>(std::move(seat))]() mutable { gone.reset(); }));
+            going_.push_back(std::async(std::launch::async, [gone = std::shared_ptr<MatchSeat>(std::move(seat)), too = std::shared_ptr<juraic::ai::Agent>(std::move(spare))]() mutable { gone.reset(), too.reset(); }));
         } catch (...) { // （スレッドを作れない時は、ここで片づける）
         }
     }
@@ -143,10 +159,11 @@ public:
     }
     ~MatchAgent() override {
         seat_->suspend();
-        retired_.take(std::move(seat_));
+        retired_.take(std::move(seat_), std::move(spare_));
     }
     void startRound(int seat, uint64_t seed) override {
         away_ = false, me_ = seat, seed_ = seed;
+        if (spare_) spare_->startRound(seat, seed); // （控えの速さの計測は、代わる瞬間でなくここで済ませる）
         seat_->startRound(seat, seed);
     }
     uint8_t frame(const juraic::ai::Observation& o) override {
@@ -161,6 +178,7 @@ public:
     }
     void stop() { seat_->suspend(); }
     bool replaced() const { return away_; }
+    int64_t trials() const { return int64_t(seat_->room().counts().trials); }
     auto stats() const { return seat_->stats(); }
     // 前に呼んだ時からの組のうち、探索が間に合わなかった組（ネットワークの答えだけか、答えの無い組）が5つに1つ以上あるか（5組より少なければ見ない）。
     bool shortOfTime() {
@@ -185,6 +203,11 @@ std::shared_ptr<const Prepared> load(const fs::path& tables, const fs::path& wei
     std::string error;
     if (!seat::waysReady(error)) throw std::runtime_error(error);
     auto& model = dynamic_cast<net::LNet&>(*p->config.room.evaluator);
+    p->lender = std::make_shared<Lender>([all = p->config.room.evaluator, &model]() -> std::shared_ptr<void> {
+        auto big = model.strip();
+        if (!big) return nullptr;
+        return std::make_shared<Given>(std::move(big));
+    }, KEEP);
     std::ostringstream about;
     about << "網 " << model.name() << ' ' << net::lnet::isaName(model.isa()) << " 本数 " << p->config.room.params.threads << '\n';
     p->about = about.str();
@@ -230,7 +253,7 @@ std::unique_ptr<juraic::ai::Agent> makeMatchAgent(std::shared_ptr<Chance> chance
     const auto p = prepared();
     if (!p) return reason = "Lv50 の準備ができていません", nullptr;
     try {
-        auto config = p->config;
+        auto config = seatConfig(*p);
         config.room.params.threads = threadsOf(seats);
         reason.clear();
         auto made = std::make_unique<MatchAgent>(std::move(config), std::move(chance));
@@ -410,6 +433,147 @@ bool brokenRound(const Prepared& p, std::ostream& report) {
     report << "失敗し続ける局 組 " << moves << " 控えに替わった組 " << from << " 次のラウンドで戻った " << back << std::endl;
     return from >= 3 && from <= 4 && moves >= 12 && back;
 }
+
+// この処理が使っているメモリー（MB）。分からない OS では -1。
+double megabytes() {
+#ifdef _WIN32
+    PROCESS_MEMORY_COUNTERS_EX now{};
+    if (GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&now), sizeof now)) return double(now.PrivateUsage) / 1048576;
+#elif defined(__linux__)
+    std::ifstream in("/proc/self/status");
+    for (std::string line; std::getline(in, line);)
+        if (line.starts_with("RssAnon:")) return std::stod(line.substr(8)) / 1024;
+#endif
+    return -1;
+}
+
+// 席を作っては捨てる局：使い終わった置き場が返る事、返した後も同じ手を打つ事、返すのと席の始め・終わりがどう重なっても打ち続ける事。
+bool returnRounds(const Prepared& p, const std::string& wanted, std::ostream& report) {
+    using Millis = std::chrono::milliseconds;
+    using Clock = std::chrono::steady_clock;
+    Lender& lender = *p.lender;
+    const Millis kept = lender.rest(Millis(50));
+    const auto seat = [&](int threads, bool small) {
+        auto config = seatConfig(p);
+        config.room.params.threads = threads;
+        if (small) config.room.params.tableBits = 10; // （見るのは評価器の置き場。木は席ごとに作るので、小さくしておく）
+        return std::make_unique<MatchAgent>(std::move(config), std::make_shared<Chance>());
+    };
+    const auto waits = [&](int64_t from) { // from 回より多く返すまで待つ
+        const auto until = Clock::now() + std::chrono::seconds(60);
+        while (lender.returned() <= from && Clock::now() < until) std::this_thread::sleep_for(Millis(2));
+        return lender.returned() > from;
+    };
+    // 相手は何も押さない局を、実時間で frames フレーム打つ。戻り値：席を作り始めてから、WARM 回読むまでのミリ秒（届かなければ -1）。
+    constexpr int WARM = 100;
+    const auto play = [&](std::unique_ptr<MatchAgent>& agent, int threads, int frames, uint64_t round = 9, bool small = true) {
+        const auto from = Clock::now();
+        agent = seat(threads, small);
+        juraic::Round r = roundOf(round);
+        agent->startRound(1, 11);
+        juraic::ai::Observation seen;
+        double first = -1;
+        auto next = Clock::now();
+        for (int f = 0; (f < frames || (!small && first < 0 && f < 600)) && r.state == juraic::RoundState::Playing; ++f) {
+            juraic::ai::observe(r, 1, seen);
+            const uint8_t buttons[2] = {0, agent->frame(seen)};
+            juraic::PlayerEvents events[2];
+            r.step(buttons, events);
+            for (next += std::chrono::microseconds(16667); Clock::now() < next; std::this_thread::sleep_for(std::chrono::microseconds(200)))
+                if (first < 0 && agent->trials() >= WARM) first = std::chrono::duration<double, std::milli>(Clock::now() - from).count();
+        }
+        return first;
+    };
+    bool good = true;
+    const auto part = [&](bool ok, const char* name) {
+        if (!ok) report << "返す局 不合格 " << name << '\n';
+        good = good && ok;
+    };
+
+    const int threads = std::max(2, threadsOf(1));
+    int64_t count = lender.returned();
+    lender.lend().reset();
+    part(waits(count), "使っていない置き場が返らない");
+    const double low = megabytes();
+    std::unique_ptr<MatchAgent> one, two;
+    std::vector<double> anew{play(one, threads, 180, 9, false)}, again;
+    const double high = megabytes();
+    for (uint64_t k = 0; k < 3; ++k) {
+        if (k) anew.push_back(play(one, threads, 30, 20 + k, false));
+        // すぐ次の対戦を始めた時は、残っている物を使う
+        lender.rest(kept), count = lender.returned();
+        one.reset();
+        std::this_thread::sleep_for(Millis(300));
+        again.push_back(play(one, threads, 30, 10 + k, false));
+        part(lender.returned() == count, "すぐ次の対戦を始めたのに返した");
+        lender.rest(Millis(50));
+        one.reset();
+        part(waits(count), "席が無くなっても返らない");
+    }
+    std::sort(anew.begin(), anew.end()), std::sort(again.begin(), again.end());
+    const double left = megabytes();
+    part(low < 0 || left - low < (high - low) / 4, "メモリーが空かない");
+    report << "返す局 メモリー 初め " << low << " 対戦 " << high << " 返した後 " << left << " MB、" << WARM << " 回読むまで（3回の中央） 作り直し " << anew[1] << " 残っていた時 " << again[1] << " ミリ秒\n" << std::flush;
+
+    // 片方の席だけが終わっても、返さない
+    count = lender.returned();
+    play(one, 2, 5), play(two, 2, 5);
+    one.reset();
+    std::this_thread::sleep_for(Millis(300));
+    part(lender.returned() == count, "席が残っているのに返した");
+    two.reset();
+    part(waits(count), "2席とも終わっても返らない");
+
+    // 札を持たずに計算している決まった局の間に、何度も返す（計算と重なった時は外せず、合間なら外れる）
+    lender.rest(Millis(0)), count = lender.returned();
+    std::ostringstream played;
+    {
+        std::atomic<bool> over{false};
+        struct Taker {
+            std::atomic<bool>& over;
+            std::thread thread;
+            ~Taker() { over = true, thread.join(); }
+        } taker{over, std::thread([&] {
+                    while (!over) lender.lend().reset(), std::this_thread::sleep_for(Millis(3));
+                })};
+        part(sameRound(p, 1, played), "返しながらの決まった局");
+    }
+    part(wanted.starts_with(played.str()), "返すと手が変わる");
+    const int64_t among = lender.returned() - count;
+    part(among > 0, "決まった局の間に返していない");
+
+    // 席を次々に作っては捨てる：1本で（前の席の置き場を返している最中に、次の席を始める）、それから2本で
+    count = lender.returned();
+    std::atomic<int> bad{0};
+    const auto churn = [&](int who) {
+        for (int k = 0; k < 30; ++k) {
+            std::unique_ptr<MatchAgent> mine;
+            try {
+                play(mine, 2, (k * 5 + who * 3) % 8);
+                if (mine->replaced()) ++bad;
+            } catch (...) {
+                ++bad;
+            }
+            mine.reset();
+            if (who == 2) // （後始末は裏のスレッドがする）
+                while (lender.lent()) std::this_thread::sleep_for(std::chrono::microseconds(100));
+            std::this_thread::sleep_for(who == 2 ? std::chrono::microseconds(k % 5 * 400) : std::chrono::microseconds((k * 7 + who * 11) % 30 * 1000));
+        }
+    };
+    churn(2);
+    const int64_t single = lender.returned() - count;
+    part(single > 0, "次々に作る席の間に返していない");
+    {
+        net::Thread a([&] { churn(0); }), b([&] { churn(1); });
+        a.join(), b.join();
+    }
+    count = lender.returned(), lender.lend().reset();
+    part(!bad, "作っては捨てる席が打てない");
+    part(waits(count), "作っては捨てた後に返らない");
+    report << "返す局 決まった局の間に返した " << among << " 席を次々に作る間に返した " << single << (good ? " 合格\n" : " 不合格\n") << std::flush;
+    lender.rest(kept);
+    return good;
+}
 } // namespace
 
 int checkMatch(const fs::path& directory, const fs::path& file, int seconds) {
@@ -424,6 +588,7 @@ int checkMatch(const fs::path& directory, const fs::path& file, int seconds) {
         report << played.str() << std::flush;
         good = sameByOthers(*prepared(), directory / "lv50" / "net.lbin", played.str(), report) && good, report.flush();
         good = brokenRound(*prepared(), report) && good;
+        good = returnRounds(*prepared(), played.str(), report) && good;
         if (seconds > 0) good = liveRound(seconds * 60, report) && good;
     } catch (const std::exception& e) {
         report << "失敗 " << e.what() << '\n', good = false;

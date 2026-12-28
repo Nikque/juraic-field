@@ -117,6 +117,14 @@ int main() {
         foreground = w;
         acceptAll = true;
         check(s.hold({left}) && s.held()[left] && attempted.size() == 9, "full recovery restores the requested key");
+        // The arrow up of the menus is let go again as well, only when it was held as the window left the front.
+        check(s.hold({GameKeys::MENU_UP}) && s.held()[GameKeys::MENU_UP], "the arrow up is held");
+        foreground = nullptr;
+        check(s.hold({}) && !s.held()[GameKeys::MENU_UP], "the arrow up is let go away from the window");
+        foreground = w;
+        check(s.hold({}) && attempted.size() == 9 && (attempted.back().ki.dwFlags & KEYEVENTF_KEYUP) && (attempted.back().ki.dwFlags & KEYEVENTF_EXTENDEDKEY) &&
+              attempted.back().ki.wScan == KeySender::scanOf(GameKeys::MENU_UP), "the arrow up is let go once more in the window");
+        check(s.hold({left}) && attempted.size() == 1, "the keys are recovered once");
     }
 
     // The play's buttons while another window is in front (this program's own, from which the reading was begun, or a

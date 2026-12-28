@@ -4,7 +4,8 @@
 //   route_table_gen gen <set> <tier> <chunk> <file>    searches the fields of one chunk and writes what it found
 //   route_table_gen assemble <set> <kind> <radix> <table> <chunk file or directory>... [--partial]
 //   route_table_gen sample <table> <count> <seed>      searches keys drawn evenly from the table again, and from all
-//                                                      fields of its radix; counts those that differ
+//                                                      fields of its radix; counts those that differ (values the game
+//                                                      does not take, route::takenStraight, as not held)
 //
 // set: rec = the clock of Rules::cancel (recordedRules), both kinds; srec = that clock, the straight way only; def =
 // DEFAULT_TIMING, the straight way only; pic = the clock of Rules::cancel, whether the own way of the AI that plays from
@@ -237,7 +238,7 @@ int sample(const std::string& path, uint64_t count, uint64_t seed) {
             continue;
         }
         route::Value v;
-        if (!t.at(board, id, v)) {
+        if (!t.at(board, id, v) || (kind == route::Kind::Straight && !route::takenStraight(v, t.timing))) {
             ++absent;
             continue;
         }

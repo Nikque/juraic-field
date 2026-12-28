@@ -4,7 +4,8 @@
 //     read 2026-11-15), played with those rules, lock each pair in the frame and at the placement that model has;
 //  2. the ways of the search are never over later than the straight way, nor than the published buttons;
 //  3. they are over as soon as a search of every button without an estimate finds;
-//  4. a table of the ends, printed.
+//  4. without the cancel, the estimate of the search is never more than what a pair played with random buttons takes;
+//  5. a table of the ends, printed.
 #include "../ai/input.h"
 #include "../game/match.h"
 #include "../play/memory/primary_timing14.h"
@@ -217,16 +218,17 @@ static void testNotLaterThanPublished() {
 
 // ---- 3. as soon as every button of every frame, tried without an estimate ----
 static uint64_t stateOf(const PairControl& p) {
-    // (63 bits: every field of a pair on the way but `locked`, `queued` and `repeat` - no direction is held here)
+    // (63 bits: every field of a pair on the way but `locked`, `queued` and `repeat` - no direction is held here;
+    //  `restless` and `unrested` are 0 where `owned` is true)
     uint64_t k = uint64_t(p.x) & 7;
     const auto add = [&](uint64_t value, int bits) { k = k << bits | (value & ((uint64_t(1) << bits) - 1)); };
     add(uint64_t(p.y), 4), add(p.dir, 2), add(p.upper, 1), add(p.grounded, 1), add(p.moveWait, 2), add(p.landings, 4), add(p.quickLock, 2);
     add(uint64_t(p.gain), 8), add(p.groundFrames, 8), add(p.quickWindow, 6), add(p.held, 6);
-    add(p.turnWait, 3), add(p.quickFast, 4), add(p.owned, 1), add(p.ownFrames, 8);
+    add(p.turnWait, 3), add(p.quickFast, 4), add(p.owned || p.restless, 1), add(p.owned ? p.ownFrames : p.unrested, 8);
     return k;
 }
-// The soonest end of the landing animation at `target` with any buttons (a direction or a turn held is let go first, as
-// in the search), `none` when no way is over before that; -1 when more than `most` states came up (not known).
+// The soonest end of the landing animation at `target` with any buttons (a direction or a turn held is let go first, and no
+// more than FastestSearch::MOST_REST frames on the ground are counted, as in the search), `none` when no way is over before that; -1 when more than `most` states came up (not known).
 static int bruteEnd(const GameField& g, const PairControl& from, Placement target, const Timing& t, int none, size_t most, size_t& tried) {
     std::unordered_set<uint64_t> seen;
     std::vector<PairControl> layer{from}, next;
@@ -242,7 +244,7 @@ static int bruteEnd(const GameField& g, const PairControl& from, Placement targe
                         PairControl q = p;
                         stepPair(q, g, uint8_t(side | turn | down), t);
                         if (q.locked) {
-                            if (q.x == target.x && q.dir == target.dir) best = std::min(best, frames + std::max(t.landFrames - restedFrames(q, t), t.lockWait));
+                            if (q.x == target.x && q.dir == target.dir) best = std::min(best, frames + std::max(t.landFrames - std::min(restedFrames(q, t), 14), t.lockWait));
                         } else if (seen.insert(stateOf(q)).second) {
                             next.push_back(q);
                         }
@@ -285,6 +287,68 @@ static void testAsSoonAsAll(const Timing& t, int rows) {
               << states << " states with the estimate, " << tried << " without\n";
 }
 
+// ---- 4. the estimate, without the cancel ----
+// At any frame of a pair played with random buttons: no more frames to its lock and to the end of its landing than it takes
+// from there. Among the pairs: quick turns of a pair that lies in a groove and several of one that falls in a deep one, pairs
+// that stand up again and again until the last landing locks them (Timing::maxLandings) or that are left lying until they lock
+// by themselves, in the frame of a move too, and those moved or turned onto the ground.
+static void testEstimateBelow(const Timing& t) {
+    Rng rng(20261228, 11);
+    FastestSearch search;
+    int pairs = 0, asked = 0, laid = 0, last = 0;
+    for (int i = 0; i < 60000; ++i) {
+        GameField g;
+        const int flat = int(rng.below(11));
+        for (int x = 0; x < W; ++x) {
+            const int h = std::min(x == DEATH_X ? 11 : 13, rng.below(3) ? flat + int(rng.below(3)) : int(rng.below(14)));
+            for (int y = 0; y < (i % 6 == 5 ? x == DEATH_X ? h / 4 : std::max(h, 9 + int(rng.below(3))) : h); ++y) g.f.set(x, y, GARBAGE);
+        }
+        const bool spin = i % 3 == 0; // (dropped, then turned on the ground)
+        const bool lie = i % 6 == 1;  // (dropped, left lying, then moved)
+        const bool deep = i % 6 == 5; // (turned upside down again and again in a deep groove)
+        const int drop = int(rng.below(50)), hold = 1 + int(rng.below(5)), down = 2 + int(rng.below(8));
+        std::vector<PairControl> way{spawnPair(t)};
+        uint8_t b = 0;
+        for (int left = 0; !way.back().locked && way.size() < 2000; --left) {
+            const int f = int(way.size());
+            if (spin) {
+                b = f < drop || rng.below(60) == 0 ? BTN_DOWN : 0;
+                if (rng.below(2)) b |= rng.below(3) ? BTN_CW : BTN_CCW;
+                if (rng.below(4) == 0) b |= rng.below(2) ? BTN_LEFT : BTN_RIGHT;
+            } else if (lie) {
+                const PairControl& at = way.back();
+                b = at.grounded || at.y < 2 ? uint8_t(0) : BTN_DOWN;
+                if (at.grounded && at.groundFrames > 28 && rng.below(3) == 0) b = rng.below(2) ? BTN_LEFT : BTN_RIGHT;
+                if (at.grounded && at.groundFrames > 28 && rng.below(6) == 0) b |= rng.below(2) ? BTN_CW : BTN_CCW;
+            } else if (deep) {
+                b = uint8_t((rng.below(12) ? BTN_DOWN : 0) | (f % 2 ? BTN_CW : rng.below(3) ? BTN_CCW : 0));
+            } else if (left <= 0) {
+                left = int(rng.below(uint64_t(hold))) + 1, b = 0;
+                const int side = int(rng.below(4)), turn = int(rng.below(5));
+                if (side < 2) b |= side ? BTN_LEFT : BTN_RIGHT;
+                if (turn < 2) b |= turn ? BTN_CW : BTN_CCW;
+                if (rng.below(uint64_t(down)) == 0) b |= BTN_DOWN;
+            }
+            PairControl p = way.back();
+            stepPair(p, g, b, t);
+            way.push_back(p);
+        }
+        const PairControl& end = way.back();
+        check(end.locked, "a pair played with random buttons does not lock");
+        ++pairs, laid += restedFrames(end, t) > 0, last += end.landings >= t.maxLandings;
+        for (size_t f = 0; f + 1 < way.size(); f += 1 + size_t(rng.below(6))) {
+            int lock = 0;
+            const int left = int(way.size() - 1 - f), over = left + t.landAfterLock(restedFrames(end, t));
+            const int estimate = search.estimate(g, way[f], end.placement(), t, 100, &lock, true);
+            check(lock <= left && estimate <= over, "pair " + std::to_string(i) + ", frame " + std::to_string(f) + ": " + std::to_string(left) + " frames to the lock, estimate " +
+                                                        std::to_string(lock) + "; " + std::to_string(over) + " to the end of the landing, estimate " + std::to_string(estimate));
+            ++asked;
+        }
+    }
+    check(laid > 5000 && last > 1000, "the random buttons leave out pairs that lie (" + std::to_string(laid) + ") or that land until they lock (" + std::to_string(last) + ")");
+    std::cout << "the estimate without the cancel: " << asked << " states of " << pairs << " pairs (" << laid << " lay before their lock, " << last << " locked by their last landing), none above what was played\n";
+}
+
 // ---- the rule of the settings (Rules::cancel) ----
 static void testRule() {
     Rules rules;
@@ -296,7 +360,8 @@ static void testRule() {
     check(with.timing.landThenLock && with.timing.firstOwnLanding && with.timing.restBoth && with.timing.turnDropsRest && with.timing.turnLockFrames == 7 &&
               with.timing.lockWait == LOCK_WAIT_FLOOR && without.timing.lockWait == LOCK_WAIT_FLOOR && !with.timing.readyOnGround && with.timing.quickFallFrames == 8 && with.timing.quickFallUpOnly,
           "a round with the rule has not the rules read off the records of the real game");
-    check(with.timing.landFrames == without.timing.landFrames && with.timing.lockGain == without.timing.lockGain, "the rule changes the frame counts of the round");
+    // (the frame of the landing is one of those restedFrames counts with the rule only)
+    check(with.timing.landFrames == 16 && without.timing.landFrames == 15 && with.timing.lockGain == without.timing.lockGain, "the rule changes the frame counts of the round");
     // (a pair dropped with the down button: locked in the frame it lands without the rule, a frame later with it)
     const auto dropped = [](const Timing& t) {
         const GameField g;
@@ -429,6 +494,8 @@ static void testAirborneDownwardQuickTurn() {
     }
 }
 
+// (The frames of a record begin with the one the pair is in the hands in and not moved yet, and the next pair is counted to
+//  the same: the lock is in the last of them, as many frames less one after the first.)
 static void testRecordedTurns() {
     const Timing t = play::realgame::primaryTiming14(true);
     struct Frame { int x, y, upper, dir, buttons; };
@@ -476,7 +543,7 @@ static void testRecordedTurns() {
             stepPair(p, g, uint8_t(v.buttons), t);
         }
         check(p.locked, "実機記録と固定のフレームが一致");
-        check(int(std::size(frames)) + t.landAfterLock(restedFrames(p, t)) + t.checkFrames + t.nextFrames == 52, "実機記録と次の組までの時間が一致");
+        check(int(std::size(frames)) - 1 + t.landAfterLock(restedFrames(p, t)) + t.checkFrames + t.nextFrames == 52, "実機記録と次の組までの時間が一致");
     }
     {
         // 20261117-162513/primary-2 r0 p29: 実機で記録した盤面・入力・位置・固定。
@@ -514,7 +581,7 @@ static void testRecordedTurns() {
             stepPair(p, g, uint8_t(v.buttons), t);
         }
         check(p.locked, "実機記録と固定のフレームが一致");
-        check(int(std::size(frames)) + t.landAfterLock(restedFrames(p, t)) + t.checkFrames + t.nextFrames == 40, "実機記録と次の組までの時間が一致");
+        check(int(std::size(frames)) - 1 + t.landAfterLock(restedFrames(p, t)) + t.checkFrames + t.nextFrames == 40, "実機記録と次の組までの時間が一致");
     }
     {
         // 20261117-162513/primary-2 r6 p27: 実機で記録した盤面・入力・位置・固定。
@@ -552,7 +619,7 @@ static void testRecordedTurns() {
             stepPair(p, g, uint8_t(v.buttons), t);
         }
         check(p.locked, "実機記録と固定のフレームが一致");
-        check(int(std::size(frames)) + t.landAfterLock(restedFrames(p, t)) + t.checkFrames + t.nextFrames == 46, "実機記録と次の組までの時間が一致");
+        check(int(std::size(frames)) - 1 + t.landAfterLock(restedFrames(p, t)) + t.checkFrames + t.nextFrames == 46, "実機記録と次の組までの時間が一致");
     }
     {
         // 20261117-162513/primary-2 r6 p41: 実機で記録した盤面・入力・位置・固定。
@@ -590,7 +657,7 @@ static void testRecordedTurns() {
             stepPair(p, g, uint8_t(v.buttons), t);
         }
         check(p.locked, "実機記録と固定のフレームが一致");
-        check(int(std::size(frames)) + t.landAfterLock(restedFrames(p, t)) + t.checkFrames + t.nextFrames == 41, "実機記録と次の組までの時間が一致");
+        check(int(std::size(frames)) - 1 + t.landAfterLock(restedFrames(p, t)) + t.checkFrames + t.nextFrames == 41, "実機記録と次の組までの時間が一致");
     }
     {
         // 20261117-162513/primary-2 r8 p42: 実機で記録した盤面・入力・位置・固定。
@@ -621,7 +688,7 @@ static void testRecordedTurns() {
             stepPair(p, g, uint8_t(v.buttons), t);
         }
         check(p.locked, "実機記録と固定のフレームが一致");
-        check(int(std::size(frames)) + t.landAfterLock(restedFrames(p, t)) + t.checkFrames + t.nextFrames == 35, "実機記録と次の組までの時間が一致");
+        check(int(std::size(frames)) - 1 + t.landAfterLock(restedFrames(p, t)) + t.checkFrames + t.nextFrames == 35, "実機記録と次の組までの時間が一致");
     }
     {
         // 20261117-162513/primary-2 r9 p7: 実機で記録した盤面・入力・位置・固定。
@@ -655,7 +722,7 @@ static void testRecordedTurns() {
             stepPair(p, g, uint8_t(v.buttons), t);
         }
         check(p.locked, "実機記録と固定のフレームが一致");
-        check(int(std::size(frames)) + t.landAfterLock(restedFrames(p, t)) + t.checkFrames + t.nextFrames == 37, "実機記録と次の組までの時間が一致");
+        check(int(std::size(frames)) - 1 + t.landAfterLock(restedFrames(p, t)) + t.checkFrames + t.nextFrames == 37, "実機記録と次の組までの時間が一致");
     }
     {
         // 20261117-162513/primary-2 r11 p34: 実機で記録した盤面・入力・位置・固定。
@@ -690,7 +757,7 @@ static void testRecordedTurns() {
             stepPair(p, g, uint8_t(v.buttons), t);
         }
         check(p.locked, "実機記録と固定のフレームが一致");
-        check(int(std::size(frames)) + t.landAfterLock(restedFrames(p, t)) + t.checkFrames + t.nextFrames == 43, "実機記録と次の組までの時間が一致");
+        check(int(std::size(frames)) - 1 + t.landAfterLock(restedFrames(p, t)) + t.checkFrames + t.nextFrames == 43, "実機記録と次の組までの時間が一致");
     }
     {
         // 20261117-162513/primary-2 r11 p46: 実機で記録した盤面・入力・位置・固定。
@@ -758,7 +825,7 @@ static void testRecordedTurns() {
             stepPair(p, g, uint8_t(v.buttons), t);
         }
         check(p.locked, "実機記録と固定のフレームが一致");
-        check(int(std::size(frames)) + t.landAfterLock(restedFrames(p, t)) + t.checkFrames + t.nextFrames == 77, "実機記録と次の組までの時間が一致");
+        check(int(std::size(frames)) - 1 + t.landAfterLock(restedFrames(p, t)) + t.checkFrames + t.nextFrames == 77, "実機記録と次の組までの時間が一致");
     }
     {
         // 20261117-162513/primary-2 r11 p47: 実機で記録した盤面・入力・位置・固定。
@@ -884,7 +951,7 @@ static void testRecordedTurns() {
             stepPair(p, g, uint8_t(v.buttons), t);
         }
         check(p.locked, "実機記録と固定のフレームが一致");
-        check(int(std::size(frames)) + t.landAfterLock(restedFrames(p, t)) + t.checkFrames + t.nextFrames == 50, "実機記録と次の組までの時間が一致");
+        check(int(std::size(frames)) - 1 + t.landAfterLock(restedFrames(p, t)) + t.checkFrames + t.nextFrames == 50, "実機記録と次の組までの時間が一致");
     }
     {
         // 20261117-135519/primary r3 p32: 実機で記録した盤面・入力・位置・固定。
@@ -922,7 +989,7 @@ static void testRecordedTurns() {
             stepPair(p, g, uint8_t(v.buttons), t);
         }
         check(p.locked, "実機記録と固定のフレームが一致");
-        check(int(std::size(frames)) + t.landAfterLock(restedFrames(p, t)) + t.checkFrames + t.nextFrames == 46, "実機記録と次の組までの時間が一致");
+        check(int(std::size(frames)) - 1 + t.landAfterLock(restedFrames(p, t)) + t.checkFrames + t.nextFrames == 46, "実機記録と次の組までの時間が一致");
     }
     {
         // 20261117-134022/primary-26 r5 p34: 実機で記録した盤面・入力・位置・固定。
@@ -976,7 +1043,7 @@ static void testRecordedTurns() {
             stepPair(p, g, uint8_t(v.buttons), t);
         }
         check(p.locked, "実機記録と固定のフレームが一致");
-        check(int(std::size(frames)) + t.landAfterLock(restedFrames(p, t)) + t.checkFrames + t.nextFrames == 38, "実機記録と次の組までの時間が一致");
+        check(int(std::size(frames)) - 1 + t.landAfterLock(restedFrames(p, t)) + t.checkFrames + t.nextFrames == 38, "実機記録と次の組までの時間が一致");
     }
     {
         // 20261117-135519/primary r0 p22: 実機で記録した盤面・入力・位置・固定。
@@ -1011,7 +1078,7 @@ static void testRecordedTurns() {
             stepPair(p, g, uint8_t(v.buttons), t);
         }
         check(p.locked, "実機記録と固定のフレームが一致");
-        check(int(std::size(frames)) + t.landAfterLock(restedFrames(p, t)) + t.checkFrames + t.nextFrames == 44, "実機記録と次の組までの時間が一致");
+        check(int(std::size(frames)) - 1 + t.landAfterLock(restedFrames(p, t)) + t.checkFrames + t.nextFrames == 44, "実機記録と次の組までの時間が一致");
     }
     {
         // 20261117-135519/primary r3 p65: 実機で記録した盤面・入力・位置・固定。
@@ -1044,7 +1111,7 @@ static void testRecordedTurns() {
             stepPair(p, g, uint8_t(v.buttons), t);
         }
         check(p.locked, "実機記録と固定のフレームが一致");
-        check(int(std::size(frames)) + t.landAfterLock(restedFrames(p, t)) + t.checkFrames + t.nextFrames == 41, "実機記録と次の組までの時間が一致");
+        check(int(std::size(frames)) - 1 + t.landAfterLock(restedFrames(p, t)) + t.checkFrames + t.nextFrames == 41, "実機記録と次の組までの時間が一致");
     }
     {
         // 20261117-135519/primary r3 p68: 実機で記録した盤面・入力・位置・固定。
@@ -1075,7 +1142,7 @@ static void testRecordedTurns() {
             stepPair(p, g, uint8_t(v.buttons), t);
         }
         check(p.locked, "実機記録と固定のフレームが一致");
-        check(int(std::size(frames)) + t.landAfterLock(restedFrames(p, t)) + t.checkFrames + t.nextFrames == 39, "実機記録と次の組までの時間が一致");
+        check(int(std::size(frames)) - 1 + t.landAfterLock(restedFrames(p, t)) + t.checkFrames + t.nextFrames == 39, "実機記録と次の組までの時間が一致");
     }
 }
 
@@ -1099,8 +1166,12 @@ static void testGroundCountBound() {
         const std::string where = mirror ? " (列3の段から列2へ)" : " (列2の段から列3へ)";
         PairControl q = p;
         for (const uint8_t b : buttons) stepPair(q, g, b, t);
-        const int over = int(buttons.size()) + t.landAfterLock(restedFrames(q, t)); // (the lock in the fourth frame, then the landing)
-        check(q.locked && ai::FastestSearch::ends(g, p, buttons, t, 100) == over, "段を下りる4フレームの入力が固定と着地で終わらない" + where);
+        const int played = int(buttons.size()) + t.landAfterLock(restedFrames(q, t)); // (the lock in the fourth frame, then the landing)
+        check(q.locked && ai::FastestSearch::over(g, p, buttons, t, 100) == played, "段を下りる4フレームの入力が固定と着地で終わらない" + where);
+        // (the pair lay 18 frames: the game waits for 1 frame of the landing, the ways are compared with 2)
+        const int over = ai::FastestSearch::ends(g, p, buttons, t, 100);
+        check(restedFrames(q, t) == 18 && played == 5 && over == 6, "18フレーム寝た組の着地の残りが、進み方で1・道の比べ方で2でない" + where);
+        check(ai::FastestSearch().estimate(g, p, target, t, 100, nullptr, true) <= played, "進み方で数えた見積もりが実際より遅い" + where);
         ai::FastestSearch search;
         const int estimate = search.estimate(g, p, target, t, 100);
         check(estimate <= over, "接地中に数えた落下を見積もりが数えない: " + std::to_string(estimate) + where);
@@ -1204,6 +1275,45 @@ static void testRow14PushBound() {
     std::cout << "14段目で押される組: 回転待ちのない向きの変化を下限が数える\n";
 }
 
+// ---- a pair that lies, turned by a quick turn to stand on its child (Timing::riseKeepsRest, the rules of the records) ----
+// Six pairs of the records, each on its field with the buttons that end as soon as it did: it lies on a column, slides into the
+// one beside it, and the last thing before the lock is the quick turn that takes its child below. The next pair came as the
+// clock of the landing made it that had begun with the first lying; with a clock begun anew at that turn it is later.
+static void testTurnedOntoChild() {
+    struct Case {
+        int heights[W], column, check; // check: the frame of the check for a chain, the first frame of the pair being 0
+        std::vector<uint8_t> buttons;
+    };
+    constexpr uint8_t D = BTN_DOWN, L = D | BTN_LEFT, R = D | BTN_RIGHT, C = D | BTN_CCW, A = D | BTN_CW;
+    const std::vector<Case> cases = {
+        {{12, 10, 11, 9, 7, 11}, 1, 18, {A, C, L, A, C, D, D, D, D, D, D, D}},
+        {{10, 11, 7, 8, 9, 8}, 0, 18, {A, uint8_t(C | BTN_LEFT), D, D, L, A, C, D, D, D, D, D, D, D}},
+        {{1, 1, 10, 11, 10, 9}, 5, 20, {A, uint8_t(C | BTN_RIGHT), D, D, R, D, D, D, R, A, C, D, D, D, D, D, D, D}},
+        {{1, 3, 10, 11, 10, 13}, 4, 18, {A, uint8_t(C | BTN_RIGHT), D, D, R, A, C, D, D, D, D, D, D, D}},
+        {{1, 1, 10, 9, 10, 7}, 3, 19, {D, A, C, D, R, A, C, D, D, D, D, D, D, D}},
+        {{14, 13, 11, 10, 12, 12}, 3, 18, {A, C, R, A, C, D, D, D, D, D, D, D}},
+    };
+    Timing t = recordedRules(Timing{}), anew = t;
+    t.lockWait = anew.lockWait = 1, anew.riseKeepsRest = false;
+    for (size_t i = 0; i < cases.size(); ++i) {
+        GameField g;
+        for (int x = 0; x < W; ++x) {
+            for (int y = 0; y < std::min(13, cases[i].heights[x]); ++y) g.f.set(x, y, GARBAGE);
+            if (cases[i].heights[x] == 14) g.row14[size_t(x)] = GARBAGE;
+        }
+        PairControl p = spawnPair(t);
+        for (const uint8_t b : cases[i].buttons) stepPair(p, g, b, t);
+        const std::string where = " (" + std::to_string(i + 1) + " 組目)";
+        check(p.locked && p.x == cases[i].column && p.dir == DOWN, "子を下に回した組が目標で固定しない" + where);
+        const int lock = int(cases[i].buttons.size()) - 1, got = lock + t.lockToCheck(0, 0, restedFrames(p, t));
+        check(got == cases[i].check, "子を下に回した組の確かめが " + std::to_string(got) + " フレーム (記録は " + std::to_string(cases[i].check) + ")" + where);
+        PairControl q = spawnPair(anew);
+        for (const uint8_t b : cases[i].buttons) stepPair(q, g, b, anew);
+        check(lock + anew.lockToCheck(0, 0, restedFrames(q, anew)) > got, "回転で数え直しても確かめが遅くならない" + where);
+    }
+    std::cout << "横たわって子を下に回した組: " << cases.size() << " 組の確かめのフレームが記録と同じ\n";
+}
+
 int main(int argc, char** argv) {
     std::cout << std::unitbuf; // (every line out at once: a run that is stopped still tells how far it came)
     if (argc > 1 && std::string(argv[1]) == "real") {
@@ -1218,6 +1328,7 @@ int main(int argc, char** argv) {
         testSplitAtLimit();
         testQuickFirstEndsTurnBound();
         testRow14PushBound();
+        testTurnedOntoChild();
         if (argc > 1 && std::string(argv[1]) == "rules") {
             std::cout << "実機の回転規則: 成功\n";
             return 0;
@@ -1226,6 +1337,7 @@ int main(int argc, char** argv) {
         testNeverLater(TM);
         testNeverLater(OM);
         testNotLaterThanPublished();
+        testEstimateBelow(TM);
         testAsSoonAsAll(TM, 2);
         testAsSoonAsAll(OM, 1);
         printBeside();

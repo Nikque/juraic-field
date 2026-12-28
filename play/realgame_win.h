@@ -28,6 +28,7 @@
 #include "realgame_follow.h"
 #include "realgame_log.h"
 #include "realgame_menu.h"
+#include "realgame_character.h"
 #include "realgame_pace.h"
 #include "realgame_input_win.h"
 #include "realgame_pad_win.h"
@@ -328,6 +329,21 @@ struct RealGameMode {
     const realgame::MenuLayout menus = realgame::measuredMenus();
     realgame::Menu menu = realgame::Menu::None; // as last read
     realgame::MenuPresser presser;
+    // The character of the AI's seat: on the screen of the characters its cursor is brought to it before A is pressed
+    // (play/realgame_character.h), by presses of a direction made only where A might be pressed, and let go as soon as it
+    // might not. They are not counted as presses of A.
+    realgame::CharacterCursor characterCursor; // as last read
+    realgame::CharacterPicker picker;
+    bool movePress = false; // the press under way is of a direction
+    decltype(&GetForegroundWindow) frontWindow = GetForegroundWindow; // (a test has its own)
+    // By keys, menus are pressed only where the keyboard was shown to be 2P's alone and with the game in front.
+    bool menuKeysOpen() const { return automaticMenuInput() && (!pad.byKeys() || frontWindow() == capture.window()); }
+    static USHORT moveBits(realgame::CharacterStep s) {
+        return s == realgame::CharacterStep::Up     ? XUSB_GAMEPAD_DPAD_UP
+               : s == realgame::CharacterStep::Down ? XUSB_GAMEPAD_DPAD_DOWN
+               : s == realgame::CharacterStep::Left ? XUSB_GAMEPAD_DPAD_LEFT
+                                                    : XUSB_GAMEPAD_DPAD_RIGHT;
+    }
     std::wstring padError; // (the pad could not be plugged in as reading began)
 
     // The AI presses the buttons of the real game's offline versus only: the driver of the pictures holds nothing until the
@@ -508,7 +524,7 @@ struct RealGameMode {
         const Hold hold(state);
         if (!pad.running() && !pad.start(error)) return false;
         presser.cancel();
-        pressLeft = PRESS_WAIT + PRESS_HOLD, pressBits = PRESS_BUTTON_BITS[pressButton];
+        pressLeft = PRESS_WAIT + PRESS_HOLD, pressBits = PRESS_BUTTON_BITS[pressButton], movePress = false;
 #if JURAIC_REALGAME_MEMORY
         handPress = true;
 #endif
@@ -529,7 +545,7 @@ struct RealGameMode {
         if (pressLeft >= 0) pad.hold(0);
         pressLeft = -1;
         presser.cancel();
-        padSeat2CharacterPress = false;
+        padSeat2CharacterPress = false, movePress = false;
 #if JURAIC_REALGAME_MEMORY
         handPress = false;
         primary.resend(); // (the pad was the press's: the play's buttons go to it again)
@@ -561,13 +577,16 @@ struct RealGameMode {
         //  pad's seat is gone)
         if (padSeat2CharacterPress && (pressLeft < 0 || why == 3 || menu != realgame::Menu::Characters ||
             virtualPadSeat2.menuForPress(menu, otherPadsForSeat2(), now) != realgame::Menu::Characters)) stopPress();
+        // (a direction, by keys too)
+        if (movePress && (pressLeft < 0 || why == 3 || menu != realgame::Menu::Characters || !menuKeysOpen())) stopPress();
         realgame::SentRecord sent{0, 0, why};
         if (pressLeft >= 0) {
             --pressLeft;
             const USHORT buttons = pressLeft >= 0 && pressLeft < PRESS_HOLD ? pressBits : USHORT(0);
             const bool delivered = pad.hold(buttons);
-            if (buttons) presser.noteDelivery(delivered);
-            if (pressLeft < 0) presser.cancel(), padSeat2CharacterPress = false;
+            if (buttons && !movePress) presser.noteDelivery(delivered);
+            if (buttons == XUSB_GAMEPAD_A && delivered && menu == realgame::Menu::Characters) picker.confirmed();
+            if (pressLeft < 0) presser.cancel(), padSeat2CharacterPress = false, movePress = false;
             held.by = 2;
 #if JURAIC_REALGAME_MEMORY
             handPress = pressLeft >= 0;
@@ -680,7 +699,7 @@ struct RealGameMode {
         pad.setWay(to);
         padError.clear();
         if (reading == Reading::On && padOnReading && !pad.start(padError)) padError = L"入力方式を開始できません: " + padError;
-        presser = realgame::MenuPresser{};
+        presser = realgame::MenuPresser{}, picker = {};
         if (played) restartWanted = true;
         record.event(tracker.frame, std::string("the buttons go by ") + RealPad::WAY_RECORD_NAMES[pad.way()]);
     }
@@ -719,10 +738,25 @@ struct RealGameMode {
         // (what the reading had as the driver of the pictures takes over, for the record)
         const std::string detail = "seat read " + (s.seatReadUs && now >= s.seatReadUs ? std::to_string(now - s.seatReadUs) : std::string("-1")) +
                                    " us ago, " + std::to_string(primaryLost) + " checks without the seat";
+        modelFromMemory(now);
         beginDriver(std::move(spareAgent));
         primaryFallback = true, primaryLost = 0, ++primaryFallbacks;
         pad.press(0);
         record.event(tracker.frame, "the memory is not read (" + s.reader.state + ") and " + seatName() + " has a pair in its hands: the driver of the pictures takes over (" + detail + ")");
+    }
+    // The driver of the pictures takes over: the base of the pair in the hands of each side, in its model, is made anew
+    // from the memory's last read of that seat where it is still that pair's base and the screen shows the same.
+    void modelFromMemory(uint64_t now) {
+        std::array<std::string, 2> why{"no sample of the memory", "no sample of the memory"};
+        std::string read = "-";
+        int taken = 0;
+        if (const auto sample = primary.sample(); sample && now >= sample->observedUs) {
+            const int64_t readFrame = realgame::frameAt(int64_t(sample->observedUs) * 10);
+            taken = follow.useMemorySample(*sample, readFrame, why);
+            read = std::to_string(now - sample->observedUs) + " us ago, frame " + std::to_string(readFrame);
+        }
+        const auto side = [&](int s) { return std::string(s == driver.me ? "own " : "other ") + ((taken >> s & 1) ? "made anew" : "kept: " + why[size_t(s)]); };
+        record.event(tracker.frame, "the model of the pictures: " + side(driver.me) + "; " + side(1 - driver.me) + "; the memory read " + read);
     }
     // The driver of the pictures has taken over: true once the memory is read again in a round - the driver stops, its
     // agent is the spare one again, and the pad is the memory's play's.
@@ -828,6 +862,7 @@ struct RealGameMode {
         pad.aim(w, windowProgram(w)); // (keys go to this window, and are those of this program's settings)
         if (padOnReading && !pad.running() && !pad.start(padError)) padError = L"入力方式を開始できません: " + padError;
         menu = realgame::Menu::None, presser = realgame::MenuPresser{};
+        picker = {}, characterCursor = {};
         keyboardSeat2 = {};
         const realgame::Layout table = layout; // (the capture's own copy: it reads on its thread)
         recordError.clear();
@@ -922,6 +957,7 @@ struct RealGameMode {
     }
 
 private:
+    friend struct RealGameModeTest; // (tests/realgame_character_tests.cpp hands over what the pictures show)
 #if JURAIC_REALGAME_MEMORY
     void refreshMemory() {
         // One transition record per seat/status/pair/generation. The frame and
@@ -1002,6 +1038,7 @@ private:
         bool padSeat2 = false;      // the screen of the players with a pad in the row of 2P
         // (realgame::playersScreen, realgame::virtualPadShownInSeat2; a screen read that is none of those menus)
         bool playersForPadSeat2 = false, solePadShownInSeat2 = false, leftPadSeat2Menus = false;
+        realgame::CharacterCursor characterCursor; // of the AI's seat, on the screen of the characters
     };
     // Which pictures the play follows and when it drives the pad (play/realgame_pace.h), and the time the pad is to be
     // driven by when no picture comes (for the wait of the thread of the play, which takes `lock` and not `state`).
@@ -1067,6 +1104,8 @@ private:
             if (DEBUG_PARTS) film.note(tracker, frame);
             if (t.menu != menu) record.event(frame, std::string("menu: ") + realgame::menuName(t.menu));
             menu = t.menu;
+            characterCursor = t.characterCursor;
+            picker.screen(menu);
             menuFor = menu == realgame::Menu::None ? 0 : menuFor + 1;
             const bool seat2WasOpen = keyboardSeat2.open(frame);
             keyboardSeat2.step(t.keyboardSeat2, t.padSeat2, menu == realgame::Menu::Characters || menu == realgame::Menu::Decided, frame);
@@ -1076,7 +1115,7 @@ private:
             }
             // (an assignment read anew: the presses of its screen of the characters begin anew)
             if (!seat2WasOpen && keyboardSeat2.open(frame)) {
-                presser = realgame::MenuPresser{};
+                presser = realgame::MenuPresser{}, picker = {};
                 record.event(frame, "the screen of the players: the keyboard is 2P's alone");
             }
         }
@@ -1085,10 +1124,23 @@ private:
         auto menuForPress = pad.byKeys() && menu == realgame::Menu::PlayersWaiting ? realgame::Menu::None : menu;
         // (by the virtual pad, on the screen of the characters only once the pad is known to be 2P's)
         if (!pad.byKeys()) menuForPress = virtualPadSeat2.menuForPress(menuForPress, otherPadsForSeat2(), pace.last());
-        if (!now.empty() && automaticMenuInput() && pad.running() && pressLeft < 0 &&
-            (!pad.byKeys() || (GetForegroundWindow() == capture.window() && presser.presses < 2)) &&
-            presser.step(menuForPress)) {
-            pressLeft = PRESS_HOLD, pressBits = XUSB_GAMEPAD_A;
+        const bool mayPress = !now.empty() && pad.running() && pressLeft < 0 && menuKeysOpen() && (!pad.byKeys() || presser.presses < 2);
+        // (the cursor is brought to the AI's character first)
+        if (mayPress && menuForPress == realgame::Menu::Characters) {
+            const realgame::CharacterStep to = picker.step(characterCursor, now.back().frame);
+            if (to != realgame::CharacterStep::Confirm) menuForPress = realgame::Menu::None;
+            if (realgame::isMove(to)) {
+                pressLeft = PRESS_HOLD, pressBits = moveBits(to), movePress = true;
+                padSeat2CharacterPress = !pad.byKeys();
+#if JURAIC_REALGAME_MEMORY
+                handPress = true;
+#endif
+                record.event(now.back().frame, std::string("the pad of 2P presses ") + realgame::stepName(to) + ": its cursor in row " +
+                                                   std::to_string(characterCursor.tile.row + 1) + ", column " + std::to_string(characterCursor.tile.column + 1));
+            }
+        }
+        if (mayPress && pressLeft < 0 && presser.step(menuForPress)) {
+            pressLeft = PRESS_HOLD, pressBits = XUSB_GAMEPAD_A, movePress = false;
             padSeat2CharacterPress = !pad.byKeys() && menuForPress == realgame::Menu::Characters;
 #if JURAIC_REALGAME_MEMORY
             handPress = true; // (the thread of the play by the memory first does not let the key go)
@@ -1223,6 +1275,7 @@ private:
         t.playersForPadSeat2 = realgame::playersScreen(p, menuTable);
         t.solePadShownInSeat2 = realgame::virtualPadShownInSeat2(p, menuTable);
         t.leftPadSeat2Menus = t.menu == realgame::Menu::None && !t.playersForPadSeat2 && realgame::mainMenuScreen(p);
+        if (t.menu == realgame::Menu::Characters) t.characterCursor = realgame::readCharacterCursor(p, seat);
         record.offer(p, t.frame);
         if (DEBUG_PARTS) film.take(p, t.frame, t.reading, table), topFilm.take(p, t.frame, t.reading, table);
         std::lock_guard<std::mutex> hold(lock);

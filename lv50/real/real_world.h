@@ -14,6 +14,7 @@
 //
 // 2つの席の時計は同じ番号（同じ0から始まる）。相手の時計は遅れて届くことがあり、World は両方が分かっている所（小さい方の時計）まで
 // 事実で進め、その先は自席の事実だけを当てて、相手は「新しい手を打たない」として進める。
+#include "net/rival_reach.h"
 #include "net/search.h"
 #include "play/memory/primary_play14.h"
 #include <deque>
@@ -59,18 +60,20 @@ inline Tray trayOf(const Incoming& in) { return {in.confirmed, in.pending, in.fl
 // 固定の前の盤 before に組 pair を置いて連鎖させると after になる置き方。
 struct Solved {
     int id = -1;       // 選んだ置き方。-1：無い
+    uint32_t ids = 0;  // after になる置き方の全部（ビット）
     int answers = 0;   // 結果（ちぎり・波の長さ・点）の違う答えの数。1：盤だけで決まる
     bool byPose = false; // 答えが2つ以上あり、最後に見えた位置で決めた
     int split = 0, lockY = 0, waves = 0;
     std::array<int16_t, 20> frames{}; // 波ごとのフレーム数
     int first = 0;                    // 最初の波の点
+    int spread = 0;                   // 答えが2つ以上ある時の、連鎖の長さ（全部の波のフレーム数）の違い
 };
 inline Solved solvePut(const GameField& before, Pair pair, const GameField& after, const Rules& rules, const Timing& timing, int last) {
     struct Way1 {
         int id, split, waves, points, frames, top;
     };
     std::array<Way1, PLACEMENTS> found{};
-    int count = 0;
+    int count = 0, shortest = 0, longest = 0;
     const unsigned legal = legalPlacements(before);
     for (int id = 0; id < PLACEMENTS; ++id) {
         if (!(legal >> id & 1)) continue;
@@ -80,13 +83,17 @@ inline Solved solvePut(const GameField& before, Pair pair, const GameField& afte
         Incoming none;
         ChainState chain;
         WaveReport w;
-        int frames = 0;
-        while (chainWave(core, none, rules, 70, chain, w)) frames = frames * 31 + w.frames(timing);
-        if (core.field == after) found[size_t(count++)] = {id, r.split, chain.chains, core.scoring.score, frames, r.lockY};
+        int frames = 0, total = 0;
+        while (chainWave(core, none, rules, 70, chain, w)) frames = frames * 31 + w.frames(timing), total += w.frames(timing);
+        if (!(core.field == after)) continue;
+        shortest = count ? std::min(shortest, total) : total, longest = std::max(longest, total);
+        found[size_t(count++)] = {id, r.split, chain.chains, core.scoring.score, frames, r.lockY};
     }
     Solved s;
+    s.spread = longest - shortest;
     int best = -1;
     for (int k = 0; k < count; ++k) {
+        s.ids |= 1u << found[size_t(k)].id;
         bool fresh = true;
         for (int j = 0; j < k; ++j)
             fresh = fresh && !(found[size_t(j)].split == found[size_t(k)].split && (found[size_t(j)].top >= 12) == (found[size_t(k)].top >= 12) && found[size_t(j)].waves == found[size_t(k)].waves &&
@@ -121,13 +128,15 @@ struct PairFact {
     bool scoreRead = false, bonusRead = false, bonus = false;
     int score = 0, pool = 0;
     bool late = false; // 出た標本が抜けて、動き始めてから見えた（点に下入力の分が混じるので、照らし合わせに使わない）
+    bool joined = false; // 途中から見た相手の組：出たフレームは分からない（lo は、どの置き方もとっくに打ち終えられるほど前）
     int total = -1;    // 固定を見た標本の点（最初の波の分を除く）
     // 置いた手
     bool put = false;
     Solved solved;
     Pair hand{}; // 置いた組の色
-    int64_t lockLo = -1, lock = -1; // 固定のフレーム（標本が続いていれば同じ）
+    int64_t lockLo = -1, lock = -1, lockHi = -1; // 固定のフレーム（標本が続いていれば同じ。lockLo〜lockHi の間の、一番ありそうな所が lock）
     int64_t check = -1;             // 最初の波か着地の終わりのフレーム：固定と着地の時計から
+    int64_t soonest = -1, latest = -1; // 同：標本の間のどこで横たわり、固定したとしても、soonest より早くも、latest より遅くもならない
     int64_t seenLo = -1, seenHi = -1; // 同：見えた物から（標本が続いていれば lo == hi）
     int64_t notBefore = -1;           // 同：この前にはまだ終わっていない（続いた標本で、終わりの印がまだ見えない）
     bool blind = false;               // 標本の抜けの間に、終わりの印が過ぎたかもしれない
@@ -137,7 +146,13 @@ struct PairFact {
     int fell = 0;
     int64_t fellAt = -1; // 降り始めが見えた標本の時計（降ったフレームは、その2つ前）
     std::optional<std::array<uint8_t, W>> order;
-    int64_t next = -1; // 降り始めの列の数から出した、次の組の S（-1：出せない）
+    std::optional<std::array<uint8_t, W>> coming; // 降る前に読めた、この手の後（降らなければ、その次）に降る列の順（乱数の読み取りが入の時だけ）
+    int64_t next = -1; // 降り始めの列の数から、または盤が静かになった標本から出した、次の組の S（-1：出せない）
+    // 降り始めか、盤が静かになった標本で分かる（置いた所を見ていない組でも）：D はこのフレームか、その前（-1：まだ）。次の組が出る時の盤（降った物も
+    // 入る。列が決まらない物があれば、無い）と、その時に上に残っている、降る事が決まっているおじゃま（-1：読めていない）
+    int64_t done = -1;
+    std::optional<GameField> still;
+    int left = -1;
 };
 // 予告に見えた攻め：見えたフレーム（受けた席の時計）。
 struct ShownFact {
@@ -157,7 +172,14 @@ struct Sim {
     World w;
     View rival;
     int64_t rivalAt = -1;
+    int late = -1, lateCount = 0; // 相手の手の遅れの、この局で一番大きい物と、測れた組の数（net/search.h の Root::rivalDelay・rivalPairs）
+    env::Lates lates;             // 同じ物の、遅れごとの数
+    std::array<int, 2> loose{};   // いま着地・連鎖・降りの途中の手の終わりが、World の時刻よりどれだけ早い事があり得るか（見えた幅の分）
+    int over = 0;                 // 同じ物の、相手の手の終わりがどれだけ遅い事があり得るか
+    int64_t last = -1;            // 相手の次の組が出るのは、遅くてもいつか（-1：まだ、出るのを待つ間でない）
+    int wide = 0;                 // 相手のいまの組が出たのは、spawnFrame から何フレーム後までの事があり得るか（見えた幅の分）
     std::array<int, FIXES> fixes{};
+    int delay() const { return late < 0 ? -1 : late + wide; } // いまの組の spawnFrame から数えた時の、遅れ（Root::rivalDelay）
     int rebuilt() const {
         int n = 0;
         for (int k = int(Fix::TIMES); k < FIXES; ++k) n += fixes[size_t(k)];
@@ -190,10 +212,9 @@ public:
     explicit RealWorld(int me, bool cancel = true, bool lobby = true, int next = NEXT) : me_(me) {
         base_ = play::realgame::primaryRules14(cancel);
         clock_ = play::realgame::primaryTiming14(cancel);
-        // 木と World の時計：道の表は quickDownDrag = 0 の時計で作ってある。World の物理はこの値を使わない。
-        // 着地の残りの下限は、自己対戦の時計（net::Setup::make の Real）と同じ1F。道は下限2で選ぶ（net/world_impl.h の routeTiming）。
+        // 木と World の時計。着地の残りの下限は、自己対戦の時計（net::Setup::make の Real）と同じ1F。
         // 次の組まで 11F にすると makeFeat の glob.gap が立つが、重みはこの欄を見ない（学習で0にしてある）。
-        treeClock_ = clock_, treeClock_.quickDownDrag = 0, treeClock_.nextFrames = next, treeClock_.lockWait = 1;
+        treeClock_ = clock_, treeClock_.nextFrames = next, treeClock_.lockWait = 1;
         observer_ = PrimaryObserver14(base_, clock_);
         clear();
     }
@@ -237,6 +258,27 @@ public:
     int me() const { return me_; }
     uint32_t game() const { return game_; }
     int64_t tick(int seat) const { return track_[size_t(seat)].tick; }
+    // 相手の組 pair が、手元に見えていた最後の標本の時計（まだ見えていない組なら、相手の最後の標本の時計）。組は、それより前のフレームには固定していない。
+    int64_t heldAt(int pair) const {
+        const Track& t = track_[size_t(1 - me_)];
+        const PairFact* f = t.pairs > pair ? fact(1 - me_, pair) : nullptr; // （もう置いたが、置き先がまだ解けていない組）
+        return f && f->put ? f->lockLo : t.tick;
+    }
+    // 相手の組 pair が手にある間の、最後に見えた姿と、その組を置く盤（降った物も入る。列が決まらない物があれば、空）。
+    const GameField* rivalHand(int pair, env::InHand& hand) const {
+        const Track& t = track_[size_t(1 - me_)];
+        if (!t.poseRead || !t.beforeSure || (t.operating ? t.pairs : t.pairs - 1) != pair) return nullptr;
+        hand.pose = t.pose, hand.at = t.poseAt, hand.rested = int(std::max<int64_t>(0, t.poseAt - t.aloft));
+        return &t.before;
+    }
+    // 相手の空中の組の見え方を、根に書く。at：いま席が見ているフレーム。それより先まで進めた根は、そこまで固定が見えなかった時の物で、
+    // それまでに相手の時計の遅れが1フレーム増えても作り直さずに済むように、1フレーム早く見ておく。
+    void sight(Root& root, int64_t at) const {
+        const World& w = root.world;
+        const int64_t now = w.d.frame - 1;
+        root.rivalBehind = int(std::clamp<int64_t>(std::min(now, at) - heldAt(w.d.player[1 - me_].nextPair - 1) + (now > at), -600, 600));
+        if (root.rivalBehind >= env::HELD_LAST) root.past = pastOf(now - root.rivalBehind - 1);
+    }
     // 両席の事実がそろっているフレーム（小さい方の時計の標本で見えている所）。
     int64_t bothKnown() const { return std::min(track_[0].tick, track_[1].tick) - 1; }
     const PairFact* fact(int seat, int pair) const {
@@ -244,12 +286,19 @@ public:
         return pair >= 0 && size_t(pair) < f.size() ? &f[size_t(pair)] : nullptr;
     }
     int pairInPlay(int seat) const { return track_[size_t(seat)].pairs; }
+    // World w の席 seat に次に降る端数の列の順。読めた後に、w の中でもう降っていれば、無い。
+    std::optional<std::array<uint8_t, W>> comingOrder(const World& w, int seat) const {
+        const Track& t = track_[size_t(seat)];
+        const ai::DuelPlayer& p = w.d.player[seat];
+        const PairFact* f = fact(seat, t.orderFor);
+        if (!f || !f->coming) return {};
+        const int next = p.nextPair - (p.phase == ai::DuelPhase::Spawn ? 0 : 1); // 次の降りの前に置く組
+        return next == t.orderFor || (next == t.orderFor + 1 && !p.dropped) ? f->coming : std::nullopt;
+    }
     bool holding(int seat) const { return track_[size_t(seat)].operating; }
     int knownPairs() const { return count_; }
     const Pair* pairs() const { return pairs_.data(); }
     const Setup& setup() const { return *setup_; }
-    // 実機の本当の時計（quickDownDrag = 32）。決めた手のボタンはこちらで作る。
-    const Timing& trueTiming() const { return trueClock_; }
 
     // 両席の事実がそろっている所（小さい方の時計）まで済ませた姿。
     Sim settled() const {
@@ -313,6 +362,32 @@ public:
         return true;
     }
 
+    // now() の World を、呼ぶ側が先へ進めた物 w（自席は、手を置くなど変えてあってよい）の、相手の次の組の出るフレームを直す：World だけを進めると、
+    // 見えた幅の分（Sim::loose）が落ちて、出るのが遅くなる。まだ出ていなければ、幅を w に書く（World::loose。木が、出た時に引く）。
+    // 戻り値：幅を持ったまま、同じフレームまで進めた姿。
+    Sim lead(World& w) const {
+        Sim s = settled();
+        run(s, std::max(track_[size_t(me_)].tick, w.d.frame - 1));
+        ai::DuelPlayer& q = w.d.player[1 - me_];
+        const ai::DuelPlayer& p = s.w.d.player[1 - me_];
+        if (w.d.state != RoundState::Playing || s.w.d.state != RoundState::Playing || s.w.d.frame != w.d.frame || !(p.field == q.field)) return s;
+        const bool out = p.phase == ai::DuelPhase::Control, waits = q.phase == ai::DuelPhase::Spawn;
+        if (out && q.phase == ai::DuelPhase::Control && p.nextPair == q.nextPair) q.spawnFrame = p.spawnFrame;
+        else if (out && waits && p.nextPair == q.nextPair + 1) q = p, w.known = std::max(w.known, std::min(count_, windowKnown(w.d)));
+        else if (waits && p.phase == ai::DuelPhase::Spawn && p.nextPair == q.nextPair) q.at = std::min(q.at, p.at);
+        w.loose = p.phase == q.phase && !out ? int16_t(s.loose[size_t(1 - me_)]) : int16_t(0);
+        return s;
+    }
+    // フレーム upTo まで済ませた姿（Root::past）。自席の手にある組を、その後に置いたと分かっていれば、置いておく（時刻は本当の物）。
+    World pastOf(int64_t upTo) const {
+        Sim s = check_;
+        run(s, upTo);
+        s.w.d.frame = std::min(s.w.d.frame, upTo + 1); // （途中から作り直した所より前には戻せない：相手の組はその前から手にあるので、時計だけを戻す）
+        if (const ai::DuelPlayer& p = s.w.d.player[me_]; s.w.d.state == RoundState::Playing && p.phase == ai::DuelPhase::Control)
+            if (const PairFact* f = fact(me_, p.nextPair - 1); f && f->put && f->solved.id >= 0) place(s, me_, *f);
+        return s.w;
+    }
+
     // 席 seat の次の出現まで、いま分かっている事だけで進めた見込み（どちらの席も新しい手を打たない）。
     struct Ahead {
         bool ok = false;
@@ -356,18 +431,22 @@ public:
 private:
     struct Track {
         bool have = false, operating = false, beforeSure = false, poseRead = false, slid = false;
+        bool busy = false; // 前の標本で、組が手に無く、盤が動いていた
+        int falls = 0;     // 続けて「降っている」印だった標本の数（標本が抜けた後の初めの1つは、2と数える）
         int64_t tick = -1;
         int pairs = 0, garbage = -1;
         uint32_t phase = 0;
         GameField before;
         Pair hand{};
         PairControl pose;
-        int64_t lay = -1, ground = -1, poseAt = -1;
+        int64_t lay = -1, ground = -1, poseAt = -1; // lay：横たわり始めた時計
+        int64_t aloft = -1; // 着地の時計がまだ動いていないと分かる、最後の標本の時計（標本の間で段に触れると、横たわるのが見えないまま動き出す）
         bool restless = false;
         int scoreAt = -1, scoreLast = -1; // 組が出た時と、前の標本の点
         int flying = 0, landed = 0, confirmed = -1;
         bool trayRead = false;
         PrimaryObserver14::FallColumns fall;
+        int orderFor = -1; // 次に降る列の順が最後に読めたのは、どの組の後の降りの分か（PairFact::coming）
         std::vector<PairFact> pair;
         std::vector<ShownFact> shown;
         std::vector<LedgerFact> ledger;
@@ -382,14 +461,18 @@ private:
 
     int me_;
     Rules base_;
-    Timing clock_, treeClock_, trueClock_;
+    Timing clock_, treeClock_;
     std::vector<std::unique_ptr<Setup>> setups_; // 渡した根の World が指しているので、消さずに同じ物を使い回す（色の並び×通信の有無だけある）
     Setup* setup_ = nullptr;
     std::array<Track, 2> track_;
     std::vector<Pair> pairs_;
     std::vector<uint8_t> learned_;
     int count_ = 0; // 抜けなく分かっている組の数
-    std::array<std::vector<Pair>, 2> own_; // 席ごとに、窓か手の中で見た組
+    struct Own { // 席ごとに、窓か手の中で見た組と、続けて同じに読めた標本の数（2まで）
+        Pair pair{EMPTY, EMPTY};
+        int times = 0;
+    };
+    std::array<std::vector<Own>, 2> own_;
     int clashes_ = 0; // 両席の組が違った標本の続き（2つで separate_。合った標本で戻る）
     bool clash_ = false, same_ = false, listBad_ = false; // この標本で：違った・合った・先の列を捨てた
     bool listedSome_ = false; // 先の列だけで知った組を持っているかもしれない
@@ -452,7 +535,7 @@ private:
         // 初めから：どちらの席もまだ組を持っていない（または1組目がちょうど出た）
         const bool opening = track_[0].pairs == 0 && track_[1].pairs == 0 && track_[size_t(me_)].tick <= clock_.firstSpawn && track_[size_t(1 - me_)].tick <= clock_.firstSpawn;
         if (!opening) {
-            joined_ = true;
+            joined_ = true, check_.late = -1, check_.lateCount = 0, check_.lates = {};
             if (!restart()) return false;
             ++counts.joined;
         } else {
@@ -473,7 +556,6 @@ private:
         const Rules& rules = base_;
         Rules mine = rules;
         if (colour_ != std::array<bool, MAX_COLORS + 1>{}) PrimaryObserver14::coloursInPlay(colour_, mine);
-        trueClock_ = network_ ? juraic::overNetwork(clock_) : clock_;
         const Timing timing = network_ ? juraic::overNetwork(treeClock_) : treeClock_;
         for (const auto& one : setups_)
             if (one->rules.palette == mine.palette && one->rules.marginSeconds == mine.marginSeconds && one->timing == timing) {
@@ -509,9 +591,11 @@ private:
         const auto differ = [](const Pair& a, const Pair& b) { return a.axis != b.axis || a.child != b.child; };
         if (sure) {
             for (auto& own : own_)
-                if (int(own.size()) <= index) own.resize(size_t(index) + 1, Pair{EMPTY, EMPTY});
-            own_[size_t(i)][size_t(index)] = p;
-            if (const Pair& his = own_[size_t(1 - i)][size_t(index)]; his.axis) (differ(his, p) ? clash_ : same_) = true;
+                if (int(own.size()) <= index) own.resize(size_t(index) + 1);
+            // 比べるのは、両席とも2標本続けて同じに読めた組だけ（1標本だけの読み違いは、読み直すまで残るので、もう片方の席の標本ごとに「違う」と数えてしまう）
+            Own& own = own_[size_t(i)][size_t(index)];
+            own = {p, differ(own.pair, p) ? 1 : std::min(own.times + 1, 2)};
+            if (const Own& his = own_[size_t(1 - i)][size_t(index)]; own.times >= 2 && his.times >= 2) (differ(his.pair, p) ? clash_ : same_) = true;
         }
         if (int(pairs_.size()) <= index) pairs_.resize(size_t(index) + 1, Pair{Cell(1), Cell(1)}), learned_.resize(size_t(index) + 1, 0);
         uint8_t& known = learned_[size_t(index)];
@@ -586,7 +670,8 @@ private:
             PairFact& f = t.at(pairs);
             const bool born = seat.placed && PrimaryObserver14::appearing(p);
             f.hi = c, f.lo = !begun || next || same ? c : was + 1;
-            if (!begun && !born) f.lo = f.hi = c; // （途中から：時刻は分からない）
+            // （途中から：時刻は分からない。出た所のまま見えていても、下を押さない組は何フレームかそこにいる）
+            if (!begun && i != me_) f.joined = true, f.lo = std::max(std::min<int64_t>(c, clock_.firstSpawn), c - LONGEST);
             f.board = field, f.boardSure = fallen.sure;
             f.late = begun && !next && !same && !born;
             if (seat.score && !f.late) f.scoreRead = true, f.score = int(seat.score->total), f.pool = int(seat.score->pool);
@@ -594,7 +679,7 @@ private:
             // 実機は全消しの点を、全消しになった時に点と端数へ入れて、次の連鎖まで印を立てておく。Duel は次の連鎖の最初の波で足す。
             if (f.scoreRead && f.bonusRead && f.bonus && f.pool >= base_.allClearBonus) f.score -= base_.allClearBonus, f.pool -= base_.allClearBonus;
             t.scoreAt = seat.score ? int(seat.score->total) : -1;
-            t.lay = t.ground = -1, t.restless = false, t.pose = PairControl{}, t.poseRead = false;
+            t.lay = t.ground = -1, t.aloft = f.lo - 1, t.restless = false, t.pose = PairControl{}, t.poseRead = false;
             t.before = field, t.beforeSure = fallen.sure;
             step.spawned |= 1 << i;
         }
@@ -632,14 +717,33 @@ private:
                 f.blind = f.blind || (begun && !next && !same && f.check < c - 1);
                 if (next && !f.blind && p.phase == 0) f.notBefore = c;
             }
-            // 降り始め：個数が増えた標本。または、連鎖の終わりの次の標本で確定が減った（全部が13段の列の上で消えて、個数が増えない）。
+            // 盤が静かになった：次の組は、忙しかった最後の標本の NEXT − 1 後の標本で手に入る（着地・連鎖・降りの、どの後でも）。忙しい最後の標本の印は、
+            // いつも確かめ（8）か降り（10）：ほかの印の後の静かと、降り始めの見えていない1つだけの降りの印は、読み違いと見る。降り始めから出した時刻はそのまま
+            const bool ends = t.phase == 8 || (t.phase == 10 && (f.fellAt >= 0 ? f.next < 0 : t.falls > 1));
+            if (next && t.busy && !p.fieldActive && ends) {
+                f.next = c - 1 + NEXT - 1, f.done = c - 2, f.left = seat.trayKnown ? seat.trayConfirmed : -1;
+                if (fallen.sure) f.still = field;
+            }
+            // 降り始め：降っている印で個数が増えた標本（抜けた後は、印が済んでいる事もある）。または、連鎖の終わりの次の標本で確定が減った（全部が13段の列の上で消えて、個数が増えない）。
             const int gone = seat.trayKnown && t.confirmed > seat.trayConfirmed ? t.confirmed - seat.trayConfirmed : 0;
             const int more = seat.counted && t.garbage >= 0 ? seat.garbagePieces - t.garbage : 0;
-            if (f.put && f.fellAt < 0 && (more > 0 || (gone > 0 && t.phase == 8))) {
+            if (f.fellAt < 0 && (f.put ? (more > 0 && (p.phase == 10 || !next)) || (gone > 0 && t.phase == 8) : next && more > 0 && p.phase == 10 && t.phase != 10)) {
                 f.fell = std::max(more, 0), f.fellAt = c;
                 f.order = fallOrder(seat, std::max(gone, f.fell));
                 if (next) f.next = fallNext(seat, std::max(gone, f.fell), c);
+                if (f.next >= 0 && fallen.sure) f.done = c - 2, f.still = field, f.left = seat.trayKnown ? seat.trayConfirmed : -1;
                 step.fell |= 1 << i;
+            }
+        }
+        // 次に降る列の順：着地の終わりの標本までは、これから降る分の物。降り始めの標本から、その次の分の物（実機の記録：243回の降りの全部）
+        if (!play::realgame::primaryGarbageRandom14.load(std::memory_order_relaxed)) {
+            if (t.orderFor >= 0) t.at(t.orderFor).coming.reset(), t.orderFor = -1;
+        } else if (seat.garbageRandom && seat.garbageCursor) {
+            const PairFact* f = p.operating ? nullptr : fact(i, pairs - 1);
+            const bool after = p.operating || !f || f->fellAt >= 0; // pairs - 1 番の組の後の降りは、もう済んだ（か、始まっている）
+            if (after || p.phase != 10) {
+                t.orderFor = after ? pairs : pairs - 1;
+                t.at(t.orderFor).coming = play::realgame::primaryGarbageOrder14(*seat.garbageRandom, *seat.garbageCursor);
             }
         }
         // 予告に攻めが見えた（増えた分）
@@ -653,7 +757,8 @@ private:
         }
         t.confirmed = seat.trayKnown ? seat.trayConfirmed : -1;
         t.scoreLast = seat.score ? int(seat.score->total) : -1;
-        t.have = true, t.tick = c, t.operating = p.operating, t.pairs = pairs, t.phase = p.phase;
+        t.have = true, t.tick = c, t.operating = p.operating, t.pairs = pairs, t.phase = p.phase, t.busy = !p.operating && p.fieldActive;
+        t.falls = !t.busy || p.phase != 10 ? 0 : next ? t.falls + 1 : same ? std::max(t.falls, 1) : 2;
         t.garbage = seat.counted ? seat.garbagePieces : -1;
     }
     // 相手の時計は、操作中は2F ずつ届く（標本が1つ抜けると4F）。見えた2つの所と点から、横たわったのが見えなかった間のフレームかを決める。
@@ -683,7 +788,7 @@ private:
     void lock(int i, Track& t, const PrimarySeat14& seat, PairFact& f, int64_t c) {
         ++counts.puts[i];
         f.put = true;
-        f.lock = c - 1, f.lockLo = std::min<int64_t>(t.tick, c - 1);
+        f.lock = f.lockHi = c - 1, f.lockLo = std::min<int64_t>(t.tick, c - 1);
         if (!t.beforeSure) ++counts.unsureBefore[i];
         solve(i, t, seat, f, c);
         if (f.solved.answers > 1) f.solved.byPose ? ++counts.byPose[i] : ++counts.many[i];
@@ -717,6 +822,15 @@ private:
         const int rested = from >= 0 ? int(std::clamp<int64_t>(f.lock + 1 - from + 1, 2, 255)) : 1; // （横たわる所が無いまま固定：固定のフレームだけ）
         f.rested = from >= 0 ? rested : 0;
         f.check = f.lock + (f.solved.split > 0 ? timing.lockToCheck(f.solved.split, f.solved.lockY) : std::max(1, timing.landFrames - rested) + timing.checkFrames);
+        // 一番早い終わり：同じ盤になる置き方のどれかで打ち、着地の時計が aloft のすぐ後に動き出した時（固定した後の残りの最短は1F：lockWait）。
+        // 一番遅い終わり：固定が一番遅く、着地の時計も固定のフレームに動き出した時。
+        f.soonest = f.latest = f.check;
+        for (uint32_t left = f.solved.ids; left; left &= left - 1) {
+            GameField g = t.before;
+            const PlaceResult r = juraic::place(g, placement(std::countr_zero(left)), t.hand);
+            f.soonest = std::min(f.soonest, r.split > 0 ? f.lockLo + timing.lockToCheck(r.split, r.lockY) : std::max(f.lockLo + 1, timing.firstOwnLanding ? t.aloft + timing.landFrames - 1 : 0) + timing.checkFrames);
+            f.latest = std::max(f.latest, f.lockHi + (r.split > 0 ? timing.lockToCheck(r.split, r.lockY) : timing.landFrames - 1 + timing.checkFrames));
+        }
         f.soft = seat.score && t.scoreAt >= 0 ? std::max(0, int(seat.score->total) - t.scoreAt) : 0;
         // （標本が抜けて、固定を見た標本でもう最初の波が始まっている：その波の点を除く）
         const int begunWave = seat.pose.phase == 1 && f.solved.waves > 0 ? f.solved.first : 0;
@@ -747,6 +861,7 @@ private:
             q.upper = false;
             within = !cells.canStepDown(q) && own(q);
         }
+        if (!within || (t.lay < 0 && t.aloft == c - 1 && !lies)) t.aloft = c;
         if (t.restless) t.lay = -1;
         else if (turned && timing.turnDropsRest) t.lay = lies ? c : -1;
         else if (t.lay < 0) t.lay = lies ? c : -1;
@@ -810,6 +925,7 @@ private:
                 if (i == frozen) continue;
                 ai::DuelPlayer& p = w.d.player[i];
                 const Track& t = track_[size_t(i)];
+                int above = -1; // 観測で分かった、降った後に上に残っているおじゃま（PairFact::left。前の標本までの内訳より後の物）
                 // 置いた手
                 if (p.phase == ai::DuelPhase::Control) {
                     const int k = p.nextPair - 1;
@@ -821,10 +937,25 @@ private:
                     }
                 }
                 // 降る列（この手の後に降る物）
-                if (const PairFact* f = fact(i, p.nextPair - 1); f && f->put) {
-                    if (p.phase == ai::DuelPhase::Check || p.phase == ai::DuelPhase::Settle) w.d.nextGarbageOrder[size_t(i)] = f->order;
-                    else if (p.phase == ai::DuelPhase::Spawn && f->next >= w.d.frame && f->next != p.at) p.at = f->next, ++s.fixes[size_t(Fix::SpawnAt)];
+                if (const PairFact* f = fact(i, p.nextPair - 1); f && (f->put || f->done >= 0)) {
+                    if (f->done >= w.d.frame) until = std::min(until, f->done + 1);
+                    // （もう終わった手の、まだ途中：途中から作り直した時の終わりは、早くてもの見込みなので、遅い事がある。置き先の分からない手は、まだ手にある）
+                    const bool lost = p.phase == ai::DuelPhase::Control && f->put && f->solved.id < 0;
+                    if ((lost || p.phase == ai::DuelPhase::Check || p.phase == ai::DuelPhase::Settle) && f->still && f->done >= 0 && w.d.frame > f->done && f->next >= w.d.frame) {
+                        if (lost) ++p.moves;
+                        end(s, i, f->next, f->next, *f->still), above = f->left;
+                    }
+                    if (p.phase == ai::DuelPhase::Check || p.phase == ai::DuelPhase::Settle) w.d.nextGarbageOrder[size_t(i)] = f->order ? f->order : f->coming;
+                    else if (p.phase == ai::DuelPhase::Spawn && f->next >= w.d.frame) {
+                        if (f->next != p.at) p.at = f->next, ++s.fixes[size_t(Fix::SpawnAt)];
+                        if (f->still && !(p.field == *f->still)) p.field = *f->still, above = f->left, ++s.fixes[size_t(Fix::Board)];
+                        if (w.d.frame == f->done + 1) above = f->left;
+                        s.loose[size_t(i)] = 0;
+                        if (i != me_) s.over = 0, s.last = p.at;
+                    }
                 }
+                if (i != me_) earliest(s, i);
+                else if (p.phase == ai::DuelPhase::Spawn && t.pairs == p.nextPair && !t.operating && p.at <= t.tick) p.at = t.tick + 1, ++s.fixes[size_t(Fix::SpawnAt)]; // （最後の標本で、まだ出ていない）
                 // 次の組が出た事実：時刻が合わなければ合わせる。まだ前の手の途中なら打ち切る。
                 if (p.phase != ai::DuelPhase::Dead) {
                     const int k = p.nextPair;
@@ -843,6 +974,7 @@ private:
                     if (f.frame + 1 == w.d.frame) setLedger(s, i, f);
                     else if (f.frame + 1 > w.d.frame) until = std::min(until, f.frame + 1);
                 }
+                if (above >= 0) p.incoming.confirmed = std::min(p.incoming.confirmed, above);
             }
             if (w.d.frame > upTo) break;
             const int64_t next = nextEvent(w.d);
@@ -851,11 +983,47 @@ private:
             step(s, until);
         }
     }
+    // 相手の次の組が出るのを待つ間：出るフレームに幅が残っていれば、その中で一番早いフレームにする（出た組の「早くてもいつ」を、遅く数えない）。
+    // 早くできるのは、前の手の終わりの見えた幅の分まで。出たのが見えていれば、見えた幅（lo〜hi）の中。まだ見えていなければ、最後の標本より後。
+    // World がもうその先まで進んでいる分は loose に残し、出た時に spawnFrame から引く（step）。
+    void earliest(Sim& s, int i) const {
+        ai::DuelPlayer& p = s.w.d.player[i];
+        int& loose = s.loose[size_t(i)];
+        if (p.phase != ai::DuelPhase::Spawn) return;
+        const Track& t = track_[size_t(i)];
+        const PairFact* f = fact(i, p.nextPair);
+        const bool seen = f && f->hi >= 0;
+        if (p.field.dead()) loose = 0; // （次の組は無い。局の終わりは早めない）
+        if (s.last < 0) s.last = p.at + s.over;
+        int64_t first = p.at - loose;
+        if (seen) first = first > f->hi ? f->lo : std::max(first, f->lo);
+        else if (t.pairs == p.nextPair && !t.operating) first = std::max(first, t.tick + 1);
+        p.at = std::max(s.w.d.frame, first), s.last = std::max(s.last, p.at);
+        loose = int(p.at - first);
+    }
+    // 相手に6個より少なく降り、降った列がまだ分からない時：降る時間は列で変わるので、一番早い列・遅い列に降った時との差だけ、次の組は早い事も遅い事も
+    // あり得る。before：降る前の盤。
+    void fallsUnseen(Sim& s, const GameField& before) const {
+        const ai::DuelPlayer& p = s.w.d.player[1 - me_];
+        if (p.phase != ai::DuelPhase::Spawn || p.settleFrame != s.w.d.frame - 1 || p.dropped <= 0 || p.dropped >= W) return;
+        if (const PairFact* f = fact(1 - me_, p.nextPair - 1); f && (f->order || f->coming)) return;
+        const Timing& timing = setup_->timing;
+        int heights[W], frames[W];
+        before.heights(heights);
+        for (int x = 0; x < W; ++x) frames[x] = heights[x] < 13 ? timing.garbageCell[heights[x]][x] : 0;
+        std::sort(frames, frames + W);
+        const int soonest = frames[p.dropped - 1] ? frames[p.dropped - 1] + timing.garbageShake[p.dropped] : 0; // （全部が13段の列に落ちて消える時は、降っても降らなくても、見える盤は同じ）
+        const int64_t takes = p.at - p.settleFrame - timing.nextFrames;
+        s.loose[size_t(1 - me_)] += int(std::max<int64_t>(0, takes - soonest));
+        s.over += int(std::max<int64_t>(0, frames[W - 1] + timing.garbageShake[p.dropped] - takes));
+    }
     void step(Sim& s, int64_t until) const {
         World& w = s.w;
         const int fly[2] = {w.d.player[0].incoming.flyCount, w.d.player[1].incoming.flyCount};
+        const GameField before = w.d.player[1 - me_].field;
         const int bits = advanceUntil(w, until);
         const int64_t frame = w.d.frame - 1;
+        fallsUnseen(s, before);
         for (int i = 0; i < 2; ++i) {
             // 予告に見えた攻め：到着は、受けた席の時計で見えた標本の24F後
             Incoming& in = w.d.player[i].incoming;
@@ -882,8 +1050,16 @@ private:
             }
         }
         window(w);
-        if (bits >> (1 - me_) & 1) s.rival = view(w, 1 - me_), s.rivalAt = frame;
+        if (const int i = 1 - me_; bits >> i & 1) {
+            int64_t& S = w.d.player[i].spawnFrame;
+            S = std::max(S - std::exchange(s.loose[size_t(i)], 0), std::min<int64_t>(S, clock_.firstSpawn)); // （局の最初の組より早く出る組は無い）
+            const PairFact* f = fact(i, w.d.player[i].nextPair - 1);
+            s.wide = int(std::max<int64_t>(0, (f && f->hi >= 0 ? f->hi : std::exchange(s.last, -1)) - S)), s.last = -1;
+            s.rival = view(w, i), s.rivalAt = S;
+        }
     }
+    static constexpr int SURE = 4; // 相手の時計が1回に進む幅（置いた後は4F ずつ）
+    static constexpr int LONGEST = 100; // 道の表の一番遅い確かめより長い（見ていない物の時刻の幅に使う）
     static constexpr int LAG = 12, EARLY = 30; // 相手の時計の遅れ、固定が標本の抜けの中にあった時に早まる分（波の長さ55F より短く）
     // 固定のフレーム。標本の抜けの中なら、着地の終わりの3F以上前（着地の残り1F＋確かめ2F）。
     static int64_t lockOf(const PairFact& f) { return f.seenHi < 0 ? f.lock : std::min(f.lock, std::max(f.lockLo, f.seenHi - 3)); }
@@ -894,6 +1070,14 @@ private:
         if (const int64_t at = f.seenLo >= 0 ? std::clamp(check, f.seenLo, f.seenHi) : std::max(check, f.notBefore); at != check) check = at, ++s.fixes[size_t(Fix::CheckAt)];
         check = std::max(check, w.d.frame);
         const int64_t S = p.spawnFrame;
+        // 終わりは、見えた幅の中（まだ見えていなければ、固定と着地の時計から）で、どれだけ早い事があり得るか。
+        // 同じ盤になる置き方が2つ以上あれば、連鎖の長さの違いの分も。
+        if (i != me_) s.over = int(std::max<int64_t>(0, (f.seenHi >= 0 ? f.seenHi : f.latest) - check)) + f.solved.spread, s.last = -1;
+        s.loose[size_t(i)] = int(std::max<int64_t>(0, check - (f.seenLo >= 0 ? f.seenLo : std::max(f.notBefore, f.soonest)))) + f.solved.spread;
+        // 相手の手の遅れ：出た時の盤が分かり、着地の終わりが SURE フレームより狭い幅で見えた組だけ（連鎖の長さが決まらない組は、終わりも決まらない）。
+        // 出たのは幅の一番早い方（earliest）、終わりは遅い方で数えるので、本当の遅れより小さくは測らない。
+        if (i != me_ && !f.late && !f.joined && !f.solved.spread && f.boardSure && p.field == f.board && f.seenLo >= 0 && f.seenHi - f.seenLo < SURE && env::wayTables.ready)
+            if (const int late = env::lateBy(p.field, f.solved.ids, int(f.seenHi - S), *setup_); late >= 0) s.late = std::max(s.late, late), ++s.lateCount, s.lates.add(late);
         // （net/world.h の putWay と同じ。色だけは、番号から引かずに見た色を使う）
         const int64_t lock = std::max(S, lockOf(f));
         w.before[i] = {true, p.field, p.scoring, p.chain, p.moves, S, lock, f.solved.id};
@@ -904,13 +1088,19 @@ private:
     }
     // 前の手の途中（または置き先の分からない手）のまま次の組が出た：盤と確定を観測に合わせて、出現の手前まで進める。
     void finish(Sim& s, int i, const PairFact& f) const {
+        if (s.w.d.player[i].phase == ai::DuelPhase::Control) ++s.w.d.player[i].moves;
+        end(s, i, f.hi, f.lo, f.board);
+    }
+    // 前の手はもう終わっている：次の組は S（早くて lo）に出る。盤は board。
+    void end(Sim& s, int i, int64_t S, int64_t lo, const GameField& board) const {
         ai::Duel& d = s.w.d;
         ai::DuelPlayer& p = d.player[i];
-        if (p.phase == ai::DuelPhase::Control) ++p.moves;
         Incoming& other = d.player[1 - i].incoming;
         if (p.chain.chains && !other.chainDone) confirmChain(other);
-        p.chain = {}, p.phase = ai::DuelPhase::Spawn, p.at = std::max(d.frame, f.hi), p.settleFrame = d.frame - 1;
-        p.field = f.board;
+        p.chain = {}, p.phase = ai::DuelPhase::Spawn, p.at = std::max(d.frame, S), p.settleFrame = d.frame - 1;
+        p.field = board;
+        s.loose[size_t(i)] = int(p.at - lo);
+        if (i != me_) s.over = 0, s.last = -1;
         s.w.before[i].on = false;
         ++s.fixes[size_t(Fix::Force)];
     }
@@ -988,24 +1178,32 @@ private:
             if (o.player[i].phase == Phase::Control) {
                 const Track& t = track_[size_t(i)];
                 const PairFact* f = fact(i, t.pairs);
-                air[i] = {f && f->hi >= 0 ? f->hi : -1, t.scoreAt >= 0 ? std::max(0, o.player[i].scoring.score - t.scoreAt) : 0};
+                air[i] = {f && f->hi >= 0 ? i == me_ ? f->hi : f->lo : -1, t.scoreAt >= 0 ? std::max(0, o.player[i].scoring.score + (o.player[i].scoring.allClear ? base_.allClearBonus : 0) - t.scoreAt) : 0};
             }
         const auto kept = check_.fixes;
+        const int late = check_.late, lateCount = check_.lateCount;
+        const env::Lates lates = check_.lates;
         check_ = Sim{};
+        check_.lates = lates;
+        check_.late = late, check_.lateCount = lateCount, check_.loose = {LONGEST, LONGEST}, check_.over = 1 << 20; // （いま途中の手の時刻は、分からない。連鎖の残りの長さも）
+        if (const PairFact* f = fact(1 - me_, track_[size_t(1 - me_)].pairs); f && f->hi >= 0) check_.wide = int(f->hi - f->lo);
         const ai::Duel d(o);
         check_.w = worldFromDuel(*setup_, d, pairs_.data(), count_, hidden(), air);
-        // 観測の番号（D と予告の時刻が1つ後ろ）を、ここの番号へ。標本 c の姿には、フレーム c − 1 が D だった席の「降り」がまだ入っていないので、
-        // フレーム c − 1 から始める（その席の D だけが、そこで進む）。
+        // 標本 c の姿には、フレーム c − 1 が D だった席の「降り」がまだ入っていないので、フレーム c − 1 から始める（その席の D だけが、そこで進む）。
+        // 観測の番号はここの番号と同じ。D がフレーム c − 1 だった席は Observation::overdue が 1 で、予告の時刻は観測の物（Duel は次のフレームより前の物を次のフレームに置く）。
         check_.w.d.frame = o.frame - 1;
-        for (ai::DuelPlayer& p : check_.w.d.player) {
-            if (p.phase == ai::DuelPhase::Check || p.phase == ai::DuelPhase::Settle) p.at = std::max(p.at - 1, check_.w.d.frame);
+        for (int i = 0; i < 2; ++i) {
+            ai::DuelPlayer& p = check_.w.d.player[i];
+            if (p.phase == ai::DuelPhase::Check || p.phase == ai::DuelPhase::Settle) p.at = std::max(p.at - d.overdue[i], check_.w.d.frame);
             Incoming& in = p.incoming;
-            const auto earlier = [&](auto& list, int count) {
-                for (int k = 0; k < count; ++k) list[size_t(k)].at = std::max(list[size_t(k)].at - 1, int32_t(check_.w.d.frame));
-            };
-            earlier(in.fly, in.flyCount), earlier(in.air, in.airCount), earlier(in.own, in.ownCount);
-            if (in.confirmAt >= 0) in.confirmAt = std::max(in.confirmAt - 1, check_.w.d.frame);
-            if (p.scoring.allClear && p.scoring.pool >= base_.allClearBonus) p.scoring.score -= base_.allClearBonus, p.scoring.pool -= base_.allClearBonus;
+            in = o.ledgers.on ? o.ledgers.incoming[i] : o.player[i].incoming;
+        }
+        // 相手が組を持っている：出た所は標本の抜けの間（か、局に加わる前）で、見ていない。初めて見えたこの標本の姿を、相手から見える姿として控える
+        // （根を作るたびに「いま出た」と置くと、自席がその後に動いた分が、相手の決めた時の姿に混じる）。
+        if (const ai::DuelPlayer& q = check_.w.d.player[1 - me_]; q.phase == ai::DuelPhase::Control) {
+            World seen = check_.w;
+            seen.d.player[1 - me_].spawnFrame = seen.d.frame - 1;
+            check_.rival = view(seen, 1 - me_), check_.rivalAt = q.spawnFrame;
         }
         check_.fixes = kept, ++check_.fixes[size_t(Fix::Restart)];
         for (Track& t : track_) t.ledger.clear();
@@ -1014,12 +1212,14 @@ private:
     }
     void fill(Root& root, const Sim& s) const {
         root = Root{};
-        root.world = s.w, root.seat = me_;
+        root.world = s.w, root.seat = me_, root.world.loose = int16_t(s.loose[size_t(1 - me_)]);
         const ai::DuelPlayer& q = s.w.d.player[1 - me_];
         if (q.phase == ai::DuelPhase::Control && q.spawnFrame != s.w.d.frame - 1) {
             root.rivalInAir = true;
             root.rivalKnown = s.rivalAt >= 0 && s.rivalAt == q.spawnFrame;
             if (root.rivalKnown) root.rivalView = s.rival;
+            root.rivalDelay = s.delay(), root.rivalPairs = s.lateCount;
+            sight(root, track_[size_t(me_)].tick);
         }
     }
 };

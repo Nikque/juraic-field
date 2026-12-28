@@ -77,7 +77,7 @@ public:
         return took;
     }
     // Holds buttons of the pad as they are (XUSB_GAMEPAD_*), for the menus of the real game: by keys, A is the key
-    // that says yes in the menus, B the one that goes back, Start the key of the pause.
+    // that says yes in the menus, B the one that goes back, Start the key of the pause, the cross up the arrow up.
     bool hold(USHORT buttons) {
         if (!byKeys()) return (!buttons || !keys.releasePending()) && pad.hold(buttons);
         const GameKeys& k = keys.keys;
@@ -85,6 +85,7 @@ public:
         if (buttons & XUSB_GAMEPAD_DPAD_LEFT) held.push_back(k.left);
         if (buttons & XUSB_GAMEPAD_DPAD_RIGHT) held.push_back(k.right);
         if (buttons & XUSB_GAMEPAD_DPAD_DOWN) held.push_back(k.down);
+        if (buttons & XUSB_GAMEPAD_DPAD_UP) held.push_back(GameKeys::MENU_UP);
         if (buttons & XUSB_GAMEPAD_A) held.push_back(GameKeys::MENU_OK);
         if (buttons & XUSB_GAMEPAD_B) held.push_back(GameKeys::MENU_BACK);
         if (buttons & XUSB_GAMEPAD_START) held.push_back(k.pause);
@@ -106,6 +107,7 @@ private:
         if (is(menus ? GameKeys::MENU_OK : k.turnLeft)) b |= XUSB_GAMEPAD_A;
         if (is(menus ? GameKeys::MENU_BACK : k.turnRight)) b |= XUSB_GAMEPAD_B;
         if (menus && is(k.pause)) b |= XUSB_GAMEPAD_START;
+        if (menus && is(GameKeys::MENU_UP)) b |= XUSB_GAMEPAD_DPAD_UP;
         return USHORT(b);
     }
     int way_ = WAY_KEYS;

@@ -750,6 +750,89 @@ static void testDuelCancel() {
               << ownSame << " of " << ownCases << ", later " << ownLate << '\n';
 }
 
+// (f1) Without the cancel, player 0 alone moving, his pair with random buttons: it lies before it locks or not, after a step
+//      of its fall or a move or a turn onto the ground (PairControl::unrested), or on its child after a kick up from the
+//      floor (PairControl::restless: no frame of its landing gone by), and is torn or not (Timing::lockLag). The Duel
+//      told of the lock and of the frames the pair lay (restedFrames), and a Duel made from what is seen in a frame after the
+//      lock, have the next pair in the frame of the Round.
+static void testDuelLain() {
+    Rng rng(20261228, 7);
+    int cases = 0, chains = 0, seen = 0, torn[2]{}, lain[2]{}, slid = 0, kicked = 0;
+    for (int i = 0; i < 6000; ++i) {
+        Round r;
+        r.start(Rules{}, uint64_t(i) + 1);
+        const Timing& t = r.timing;
+        Player& p = r.player[0];
+        const int flat = int(rng.below(10));
+        for (int x = 0; x < W; ++x) addGarbage(p.field, x, rng.below(3) ? flat + int(rng.below(2)) : int(rng.below(x == DEATH_X ? 11 : 13)));
+        if (i % 3 == 0) { // (three pieces of the pair's colour lying on the garbage: some pairs fire)
+            const int from = int(rng.below(4));
+            for (int x = from; x < from + 3; ++x) {
+                int h[W];
+                p.field.heights(h);
+                if (h[x] < 11) p.field.f.set(x, h[x], r.tsumo.pair(0).axis);
+            }
+            Wave w;
+            if (findWaveFor(p.field.f, w, 4)) continue;
+        }
+        PlayerEvents e[2];
+        const uint8_t none[2] = {0, 0};
+        while (!aboutToSpawn(p)) r.step(none, e);
+        const Observation before = ai::observe(r, 0); // (a Duel reads the rules and the clock of what it was made from)
+        Observation after;
+        ai::Duel d(before), later;
+        for (int k = 0; k < 2; ++k) d.garbageRng[k] = r.garbageRng[k];
+        const uint32_t down = 2 + uint32_t(rng.below(8)), hold = 1 + uint32_t(rng.below(5));
+        const int look = int(rng.below(60));
+        int left = 0, soft = 0, rested = 0, split = 0;
+        uint8_t b = 0;
+        int64_t lock = -1, next = -1, told = -1, watched = -1;
+        bool fired = false, slidOn = false, restless = false;
+        int lay = 0; // the frames the pair has stood where it was kicked up to
+        for (int f = 0; f < 3000 && next < 0 && p.phase != Phase::Dead; ++f) {
+            if (--left < 0) {
+                left = int(rng.below(hold)), b = 0;
+                const uint32_t side = uint32_t(rng.below(4)), turn = uint32_t(rng.below(5));
+                if (side < 2) b |= side ? BTN_LEFT : BTN_RIGHT;
+                if (turn < 2) b |= turn ? BTN_CW : BTN_CCW;
+                if (rng.below(down) == 0) b |= BTN_DOWN;
+            }
+            const uint8_t buttons[2] = {lock < 0 ? b : uint8_t(0), 0};
+            r.step(buttons, e);
+            if (f && e[0].spawned) next = r.frame - 1;
+            if (told < 0 && (d.run(r.frame) & 1) && f) told = d.player[0].spawnFrame;
+            if (watched == -2 && (later.run(r.frame) & 1)) watched = later.player[0].spawnFrame;
+            if (lock < 0) soft += e[0].control.dropBonus;
+            if (lock < 0) lay = e[0].control.kicked ? 0 : lay + 1;
+            fired = fired || e[0].waveStarted;
+            if (e[0].locked) {
+                lock = r.frame - 1, slidOn = p.pair.unrested > 0, restless = p.pair.restless, rested = restedFrames(p.pair, t), split = p.placed.split;
+                d.place(0, p.pair.placement(), p.colors, lock, soft, rested);
+            }
+            if (lock >= 0 && next < 0 && watched == -1 && r.frame - 1 - lock >= look && p.phase != Phase::Dead) {
+                after = ai::observe(r, 0), later = ai::Duel(after), watched = -2, ++seen;
+                for (int k = 0; k < 2; ++k) later.garbageRng[k] = r.garbageRng[k];
+            }
+        }
+        const std::string at = " (random buttons " + std::to_string(i) + ", rested " + std::to_string(rested) + ", split " + std::to_string(split) + ")";
+        check(lock >= 0, "the pair did not lock" + at);
+        if (next < 0) continue; // (no next pair)
+        check(told == next, "the next pair in frame " + std::to_string(next) + ", duel " + std::to_string(told) + at);
+        check(watched == -1 || watched == next, "the next pair in frame " + std::to_string(next) + ", the duel made after the lock " + std::to_string(watched) + at);
+        // (kicked up as it lay, neither turned nor moved since: all of the landing after the lock, however long it lay)
+        if (restless && lay > 1 && !split && !fired) {
+            ++kicked;
+            check(next - lock == t.lockToCheck(0, 0) + t.nextFrames, "a pair kicked up from the floor has a landing cut short" + at);
+        }
+        ++cases, chains += fired, slid += slidOn;
+        ++(split ? torn : lain)[rested > 0];
+    }
+    std::cout << "duel without the cancel, random buttons: " << cases << " pairs in the frames of the round (" << chains << " fired, " << slid
+              << " moved or turned onto the ground, " << kicked << " lain where they were kicked up to; locked as they land and lain: " << lain[0] << ' ' << lain[1] << ", torn " << torn[0] << ' ' << torn[1] << "), "
+              << seen << " seen on the way\n";
+    check(cases > 4000 && chains > 50 && slid > 100 && kicked > 20 && lain[0] > 300 && lain[1] > 300 && torn[0] > 300 && torn[1] > 300 && seen > 2000, "the test of random buttons is not exercised");
+}
+
 // (f2) The rival read with FASTEST_BOUND (Rules::cancel). Player 0, the rival, on garbage up to eleven high, puts his
 //      first pair upright on three pieces of its axis's colour (it fires) or on garbage (it does not). The truth is the
 //      Round, his pair moved with the buttons of the straight way: the frame of its first wave up to his next pair, or none.
@@ -1282,6 +1365,61 @@ static bool sameBuild(const ai::BuildResult& a, const ai::BuildResult& b) {
     bool same = a.best == b.best && a.alive == b.alive && a.nodes == b.nodes;
     for (int id = 0; id < PLACEMENTS; ++id) same = same && a.sum[id] == b.sum[id] && a.points[id] == b.points[id];
     return same;
+}
+
+// Two fields that differ can have one key (ai::fieldKey): the beam search keeps both. Roots from which two pairs make
+// such fields, searched three pairs deep with room for every field: the placements tried are those counted here with the
+// fields themselves compared. (Columns from the left, each from the bottom.)
+static void testFieldsOfOneKey() {
+    struct Case {
+        const char *root, *one, *other;
+        Pair pair[3];
+    };
+    static const Case CASES[] = {
+        {"22422,4233442,1,3442213,241311232,41433", "22422,42334422,11,344221312,241311232,41433", "22422,4233442,11,3442213221,241311232,41433", {{2, 1}, {2, 1}, {3, 4}}},
+        {"124133,12244241,2,41241211,33431,2432241", "124133,12244241,23,41241211231,33431,2432241", "124133,122442412,23,4124121113,33431,2432241", {{2, 3}, {3, 1}, {4, 4}}},
+        {"23321,4124232,24124,2421213,124313213,1143132", "23321,4124232,241242,2421213422,124313213,1143132", "23321,41242324,241242,242121322,124313213,1143132", {{2, 4}, {2, 2}, {1, 3}}},
+        {"414231443,21221,3,34413,43332142,34212232", "414231443,21221,32,34413432,43332142,34212232", "414231443,212214,32,3441323,43332142,34212232", {{2, 4}, {3, 2}, {1, 1}}},
+    };
+    const auto read = [](const char* text) {
+        GameField g;
+        for (int x = 0, y = 0; *text; ++text) {
+            if (*text == ',') ++x, y = 0;
+            else g.f.set(x, y++, Cell(*text - '0'));
+        }
+        return g;
+    };
+    const Rules rules;
+    ai::Params p;
+    p.beamWidth = 2000, p.beamDepth = 3, p.beamQueues = 1, p.beamThirdMax = 12;
+    ai::Builder builder;
+    for (const Case& c : CASES) {
+        const std::string at = std::string(" (") + c.root + ")";
+        const GameField root = read(c.root), one = read(c.one), other = read(c.other);
+        check(!(one == other) && ai::fieldKey(one) == ai::fieldKey(other), "two fields that differ no longer have one key: other ones are to be tested" + at);
+        std::vector<GameField> layer{root};
+        int64_t tried = 0;
+        for (int depth = 0; depth < 3; ++depth) {
+            std::vector<GameField> next;
+            for (const GameField& g : layer)
+                for (unsigned legal = ai::differentFields(legalPlacements(g), c.pair[depth]); legal; legal &= legal - 1) {
+                    ++tried;
+                    GameField child = g;
+                    place(child, placement(std::countr_zero(legal)), c.pair[depth]);
+                    ai::Trial chain;
+                    ai::resolveBuildChild(child.f, rules, TM, chain);
+                    if (!child.dead() && std::find(next.begin(), next.end(), child) == next.end()) next.push_back(child);
+                }
+            if (depth == 1)
+                check(std::find(next.begin(), next.end(), one) != next.end() && std::find(next.begin(), next.end(), other) != next.end(),
+                      "the two fields of one key are not made" + at);
+            layer.swap(next);
+        }
+        for (const int reach : {0, 1}) {
+            p.reach = reach;
+            check(builder.search(root, c.pair, 3, rules, TM, p, 1).nodes == tried, "a field is lost to another of the same key" + at);
+        }
+    }
 }
 
 // The same search twice, and on 1, 3 and 6 threads: the same answer. The
@@ -2322,8 +2460,9 @@ static void testTear() {
     const ai::BuildResult on = builder.search(g, &pair, 1, rules, TM, p, 1);
     // lying on columns 1 and 2: the axis piece rests on row 4, the other falls three cells
     const int torn = placementId({0, RIGHT}), flat = placementId({2, RIGHT}), upright = placementId({0, UP});
-    const int frames = TM.splitFrames(3, 3); // (the fall of three cells, 28 frames, then the landing of that piece, 14, for the 16 of a pair)
-    check(frames == 28 + 14 - 16, "a fall of three cells after the lock takes " + std::to_string(frames) + " frames");
+    // (the fall of three cells, 28 frames, from the frame after the lock, then the landing of that piece, 14, for the 15 of a pair)
+    const int frames = TM.splitFrames(3, 3);
+    check(frames == 1 + 28 + 14 - 15 && frames == TM.split[3], "a fall of three cells after the lock takes " + std::to_string(frames) + " frames");
     check(off.value[torn] - on.value[torn] == 7 * frames,
           "a torn pair costs " + std::to_string(off.value[torn] - on.value[torn]) + ", not " + std::to_string(7 * frames));
     check(off.value[flat] == on.value[flat] && off.value[upright] == on.value[upright], "a pair that is not torn costs time");
@@ -3603,9 +3742,9 @@ static void testSecondChoice() {
     }
     {
         // While the own field is busy only with what falls on it (garbage, the pair put landing: Observation::busyLeft
-        // without busyChain) a choice is begun as when its pair is Timing::nextFrames + 1 frames away, however many
+        // without busyChain) a choice is begun as when its pair is Timing::nextFrames frames away, however many
         // frames it still is; with a chain of its own, or the field quiet, `ahead` frames before the pair.
-        const auto begun = [&](ai::Thinking thinking, int busy, bool chain, int ahead = 12) {
+        const auto begun = [&](ai::Thinking thinking, int busy, bool chain, int ahead = 12, int wait = 40, int above = 0) {
             ThinkProbe a;
             a.ahead = ahead, a.thinking = thinking, a.fixed = placementId({0, UP});
             Round r;
@@ -3613,7 +3752,7 @@ static void testSecondChoice() {
             a.startRound(0, 5);
             ai::Observation o = ai::observe(r, 0);
             Player& self = o.player[o.me];
-            self.phase = Phase::Next, self.wait = 40;
+            self.phase = Phase::Next, self.wait = wait, self.incoming.confirmed = above;
             o.busyLeft[o.me] = busy, o.busyChain[o.me] = chain;
             a.frame(o);
             a.wait();
@@ -3623,6 +3762,9 @@ static void testSecondChoice() {
               "no choice begun while garbage falls 40 frames before the pair");
         check(begun(ai::Thinking::Free, 30, true) == 0 && begun(ai::Thinking::Free, 0, false) == 0 && begun(ai::Thinking::Free, 30, false, 10) == 0,
               "a choice begun 40 frames before the pair: during a chain of the own, with the field quiet, or begun 10 frames before");
+        // (as a chain of the own ends: at once, but with garbage sure above the field as that falls, on the field it leaves)
+        check(begun(ai::Thinking::Free, 1, true, 12, 12) == 1 && begun(ai::Thinking::Free, 1, true, 12, 12, 6) == 0 && begun(ai::Thinking::Free, 50, false, 12, 50) == 1,
+              "a choice begun as a chain of the own ends, on the field garbage is about to fall on");
     }
     {
         // The ways of the real game (taps held two frames, spareFrame, the ways over soonest): a pair that waits for its
@@ -3892,7 +4034,7 @@ struct SwitchProbe : ai::X3Agent {
     const ai::PlanSet& plans() const { return mine; }
 };
 // The clock of a first choice against the frames of the real game (realGameRules: the pause before a pair is
-// Timing::nextFrames, 10 frames, and the choice begins in its first frame). On a clock of frames - the frame the
+// Timing::nextFrames, 11 frames, and the choice begins in its first frame). On a clock of frames - the frame the
 // choice is begun in starts at 0 ms, frame n at n * 1000 / 60 ms - a choice that searches until its clock stops it,
 // and then takes afterClock ms more (the most measured on a slow test machine), is made before the frame its
 // pair appears in, however many frames of the pause are left; with a pause longer than its time, with the pair
@@ -5807,7 +5949,7 @@ static void testPressureFollowUp() {
 
     o.player[1].wait = 150;
     int64_t firstCheck = -1, nextPair = -1;
-    check(reacting.revealed(o, firstCheck, nextPair) && firstCheck == 187 && nextPair == 189,
+    check(reacting.revealed(o, firstCheck, nextPair) && firstCheck == 186 && nextPair == 189,
           "the exact first wave is visible before a decision made at spawn");
     p.thinkAhead = 12;
     Probe ahead(p);
@@ -6158,7 +6300,7 @@ static void testConfirmedOffsetCoverage() {
             check(ai::toPairOf(projected, 1, o.frame + 6000), "the running chain must resolve");
             const int arriving = projected.player[0].incoming.confirmed;
             check(projected.player[1].chain.chains == 15 && arriving == 1697 &&
-                  projected.player[1].spawnFrame == 2892, "the running fifteen-chain must confirm 1697 pieces");
+                  projected.player[1].spawnFrame == 2893, "the running fifteen-chain must confirm 1697 pieces");
             ai::Plan first;
             first.count = 1;
             first.id[0] = 15;
@@ -7088,6 +7230,7 @@ static void testKnownAnswerWindow(int pictureWait = 0, bool cancel = false) {
         return ai::answer_window::prefer(view,ours,theirs,answer,&immediate,confirmed,legalPlacements(view.self().field),8,profile,1,stop);
     };
     const auto deadlineOpen = [] { return false; };
+    // (88 frames to the end of the wave: the soonest the answer that begins with a torn pair is in time)
     if (pictureWait) {
         const int held[2]{};
         ai::PictureRoutes routes(2,held,true,true,false);
@@ -7424,8 +7567,8 @@ int main(int argc, char** argv) {
             check(raw.lv38TakeSmall == 1 && raw.lv38CutAhead == 2 &&
                   ai::configuredParams("lv38ex", explicitOff).lv38TakeSmall == 0, "named defaults and explicit options");
             testKnownAnswerWindow();
-            testKnownAnswerWindow(86, false);
-            testKnownAnswerWindow(86, true);
+            testKnownAnswerWindow(88, false);
+            testKnownAnswerWindow(88, true);
             testOpenSetup();
             std::cout << "picture37 checks passed\n";
             return 0;
@@ -7452,6 +7595,7 @@ int main(int argc, char** argv) {
         }
         if (argc == 2 && std::string(argv[1]) == "eval-focus") {
             testQuickTrials();
+            testFieldsOfOneKey();
             testBuild();
             benchDetect();
             return 0;
@@ -7481,6 +7625,7 @@ int main(int argc, char** argv) {
         testDuelOrder();
         testDuelTall();
         testDuelCancel();
+        testDuelLain();
         testRivalSeenCheck();
         testDuelOwnSeat();
         testDuelWildWait();
@@ -7494,6 +7639,7 @@ int main(int argc, char** argv) {
         testInputStraight();
         testInputHigh(argc > 1 ? std::atoi(argv[1]) : 2000);
         testDetect();
+        testFieldsOfOneKey();
         testBuild();
         testValue();
         testGaze();
@@ -7564,8 +7710,8 @@ int main(int argc, char** argv) {
         testSideResponse();
         testCommittedAnswerExchange();
         testKnownAnswerWindow();
-        testKnownAnswerWindow(86, false);
-        testKnownAnswerWindow(86, true);
+        testKnownAnswerWindow(88, false);
+        testKnownAnswerWindow(88, true);
         testKnownPartialBuild();
         testOpenSetup();
         testPokeAgainstStoredAllClear();

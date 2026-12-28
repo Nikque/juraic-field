@@ -26,6 +26,7 @@ namespace play {
 struct GameKeys {
     int left = 203, right = 205, down = 208, turnRight = 45, turnLeft = 44, pause = 1;
     static constexpr int MENU_OK = 28, MENU_BACK = 1; // (Enter, Esc)
+    static constexpr int MENU_UP = 200;               // (the arrow up: the settings file has no key of its own for it)
 
     // The settings file of a program: config.ini in the folder of the program's name under the person's local files.
     static std::filesystem::path fileOf(const std::wstring& program) {
@@ -101,7 +102,7 @@ public:
         const std::lock_guard<std::mutex> one(setting);
         target = window, how = way, keys = GameKeys{};
         keysRead = keys.read(GameKeys::fileOf(program));
-        down = {}, lost = false, sent = 0, away = 0, refused = 0, on = true;
+        down = {}, lost = lostUp = false, sent = 0, away = 0, refused = 0, on = true;
         return true;
     }
     // Lets go every key held. A key the system does not take as let go is kept, and let go again before anything else is
@@ -181,6 +182,7 @@ private:
     How how = SCAN;
     std::atomic<bool> on{false};
     bool lost = false; // keys were held as the real game's window left the front: all are let go once it is back
+    bool lostUp = false; // ... the arrow up of the menus among them
     std::array<bool, 256> down{}; // (the keys the system took as down)
     std::vector<INPUT> pendingReleases; // (keys the system did not take as let go as the keys stopped, as they were sent)
     mutable std::mutex setting;
@@ -202,7 +204,7 @@ private:
             std::vector<INPUT> ups;
             std::vector<int> upKeys;
             for (int k = 1; k < 256; ++k)
-                if (down[size_t(k)]) ups.push_back(inputOf(k, false)), upKeys.push_back(k), lost = true;
+                if (down[size_t(k)]) ups.push_back(inputOf(k, false)), upKeys.push_back(k), lost = true, lostUp = lostUp || k == GameKeys::MENU_UP;
             const UINT taken = ups.empty() ? 0 : sendInput_(UINT(ups.size()), ups.data(), sizeof(INPUT));
             for (UINT i = 0; i < taken; ++i) down[size_t(upKeys[i])] = false;
             return wanted.empty() && taken == ups.size();
@@ -215,6 +217,7 @@ private:
                 events.push_back({k, false});
                 afterRelease[size_t(k)] = false;
             }
+            if (lostUp) events.push_back({GameKeys::MENU_UP, false}), afterRelease[size_t(GameKeys::MENU_UP)] = false;
             lostEvents = events.size();
         }
         for (int k = 1; k < 256; ++k)
@@ -242,7 +245,7 @@ private:
             for (size_t i = 0; i < taken && i < events.size(); ++i) down[size_t(events[i].first)] = events[i].second;
             all = taken == inputs.size();
         }
-        if (taken >= lostEvents) lost = false;
+        if (taken >= lostEvents) lost = lostUp = false;
         return all && down == next;
     }
 };

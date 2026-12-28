@@ -880,6 +880,12 @@ int main() {
         check(s && s->listedKnown && s->listed[0].axis == juraic::Cell(4) && s->listed[0].child == juraic::Cell(3) && s->listed[1].axis == juraic::Cell(2) &&
                   s->listed[7].child == juraic::Cell(2),
               "asked for: the pairs after the window's three, by the list the window's pairs stand in");
+        // (the 128 pairs from the pair in play: the last of them is the pair before it in the list, the next would be the pair in play again)
+        f.put(lists + 0x238 + 36, uint8_t(3)), f.put(lists + 0x238 + 37, uint8_t(0));
+        s = readPrimarySeat14(b, 0, f.read);
+        bool whole = s && s->listedKnown && s->listed.size() == 125 && s->listed[124].axis == juraic::Cell(1) && s->listed[124].child == juraic::Cell(2);
+        for (size_t k = 1; whole && k < 124; ++k) whole = s->listed[k].axis == juraic::Cell(2) && s->listed[k].child == juraic::Cell(2);
+        check(whole, "... all the pairs of the list, round its end up to the pair before the one in play");
         check(samePrimarySeat14(s, readPrimarySeat14(b, 0, f.read)), "... the same read twice");
         f.put(lists + 0x238 + 39, uint8_t(3));
         s = readPrimarySeat14(b, 0, f.read);
@@ -898,7 +904,7 @@ int main() {
         f.put(Fixture::operate(0) + 0xa0, uint32_t(117));
         s = readPrimarySeat14(b, 0, f.read);
         check(s && s->pose.lockedPairs == 117 && s->listedKnown && s->listed[7].axis == juraic::Cell(2), "the pairs beyond the window up to the 128th of the list");
-        // (at 118 the eight go round to the first pair of the list: 3 1)
+        // (at 118 the eighth is the first pair of the list again: 3 1)
         f.put(lists + 0x238, uint8_t(2)), f.put(lists + 0x238 + 1, uint8_t(3));
         for (int i = 0; i < 6; ++i) f.put(lists + 0x238 + 236 + uint64_t(i), window[i]);
         f.put(Fixture::operate(0) + 0xa0, uint32_t(118));

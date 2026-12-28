@@ -10,7 +10,7 @@
 // 作り
 //   ・行列の掛け算は全部16ビットの整数。入力の刻みは、その時の最大の値から毎回決める（前もっての較正が要らず、範囲の外に出ない）。
 //     32ビットの和がどの入力でも溢れない事は、重みを詰める時に保証する。
-//   ・盤の幹の 3×3 の畳み込みは、Winograd の形にして掛け算を減らす。
+//   ・盤の幹の 3×3 の畳み込みは、Winograd の形にして掛け算を減らす。4色で同じ重みの幹では、4色に共通の分（4色の和と共通の面から）を1回だけ掛ける。
 //   ・幹の結果は、色を並べ替えた後の盤を鍵にして覚える（両席で同じ重み）。覚えが有っても無くても、答えは1ビットも変わらない。
 //   ・注意の重み・正規化の層・曲がりの関数は float。
 //   ・席ごとの形（重みの部品 side=k）：先頭 k 段では、自分の列は自分の列だけ、相手の列は相手の列だけを見る。状況の印は全部を見る。
@@ -332,7 +332,7 @@ struct Options {
     bool force = false;    // isa を指定する（機械に無い組なら断る）
     Isa isa = Isa::Avx2;
     int remember = 2048;   // 覚える盤の数（スレッドごと）。0 なら覚えない
-    int rememberSide = 512;  // 席ごとの形で覚える列の答えの数（スレッドごと）。0 か remember が 0 なら覚えない
+    int rememberSide = 1024; // 席ごとの形で覚える列の答えの数（スレッドごと。1つ約28KB）。0 か remember が 0 なら覚えない
     bool int8 = LV50_INT8;              // 注意の層を8ビットで掛ける
     bool int8Policy = LV50_INT8_POLICY; // 手の口の隠れ層を8ビットで掛ける
 };
@@ -343,6 +343,11 @@ struct Counts {
     int64_t asks = 0, solves = 0;            // 4色で同じ重みの幹で、置き方の骨格を盤だけの番号の覚えに聞いた数と、計算した数
 };
 
+// 外した置き場（壊すと、メモリーを返す）。
+struct Stripped {
+    virtual ~Stripped() = default;
+};
+
 struct Engine {
     virtual ~Engine() = default;
     virtual void eval(const Feat* in, int n, Eval* out, Sight* sight) = 0; // sight：空でなければ、火力の口も計算する（口のある重みだけ）
@@ -351,6 +356,8 @@ struct Engine {
     virtual void share(int threads) = 0;                // 盤の覚えを、全部のスレッドで共有する物も持つ（2回目からは何もしない）
     virtual const crew::SharedStore* shared() const = 0; // その覚え（無ければ空）
     virtual const crew::SharedStore* sharedColumns() const = 0; // 席ごとの列の答えの分
+    // スレッドごとの置き場と共有の覚えを外して渡す（次の計算と share で作り直す。答えは変わらない）。空：計算している最中で、外せない
+    virtual std::unique_ptr<Stripped> strip() = 0;
 };
 
 // ---- 命令の組 -----------------------------------------------------------------------------------------------------
@@ -400,6 +407,11 @@ struct V128 {
     static LV50_INLINE I pack(I a, I b) { return _mm_packs_epi32(a, b); }
     static LV50_INLINE I add16(I a, I b) { return _mm_add_epi16(a, b); }
     static LV50_INLINE I sub16(I a, I b) { return _mm_sub_epi16(a, b); }
+    static LV50_INLINE I add32(I a, I b) { return _mm_add_epi32(a, b); }
+    static LV50_INLINE I or32(I a, I b) { return _mm_or_si128(a, b); }
+    // 16ビットの和 sum ＝ a＋b が溢れた筋に、0 でない印を付ける
+    static LV50_INLINE I lost(I a, I b, I sum) { return _mm_xor_si128(sum, _mm_adds_epi16(a, b)); }
+    static LV50_INLINE bool any(I a, I b) { return !_mm_testz_si128(a, b); } // a と b の両方に立つビットがあるか
     static LV50_INLINE I pair(const int16_t* p) {
         int x;
         std::memcpy(&x, p, 4);
@@ -466,6 +478,11 @@ struct V256 {
     static LV50_INLINE I pack(I a, I b) { return _mm256_permute4x64_epi64(_mm256_packs_epi32(a, b), 0xD8); }
     static LV50_INLINE I add16(I a, I b) { return _mm256_add_epi16(a, b); }
     static LV50_INLINE I sub16(I a, I b) { return _mm256_sub_epi16(a, b); }
+    static LV50_INLINE I add32(I a, I b) { return _mm256_add_epi32(a, b); }
+    static LV50_INLINE I or32(I a, I b) { return _mm256_or_si256(a, b); }
+    // 16ビットの和 sum ＝ a＋b が溢れた筋に、0 でない印を付ける
+    static LV50_INLINE I lost(I a, I b, I sum) { return _mm256_xor_si256(sum, _mm256_adds_epi16(a, b)); }
+    static LV50_INLINE bool any(I a, I b) { return !_mm256_testz_si256(a, b); } // a と b の両方に立つビットがあるか
     static LV50_INLINE I pair(const int16_t* p) {
         int x;
         std::memcpy(&x, p, 4);
@@ -526,6 +543,11 @@ struct V512 {
     }
     static LV50_INLINE I add16(I a, I b) { return _mm512_add_epi16(a, b); }
     static LV50_INLINE I sub16(I a, I b) { return _mm512_sub_epi16(a, b); }
+    static LV50_INLINE I add32(I a, I b) { return _mm512_add_epi32(a, b); }
+    static LV50_INLINE I or32(I a, I b) { return _mm512_or_si512(a, b); }
+    // 16ビットの和 sum ＝ a＋b が溢れた筋に、0 でない印を付ける
+    static LV50_INLINE I lost(I a, I b, I sum) { return _mm512_xor_si512(sum, _mm512_adds_epi16(a, b)); }
+    static LV50_INLINE bool any(I a, I b) { return _mm512_test_epi32_mask(a, b) != 0; } // a と b の両方に立つビットがあるか
     static LV50_INLINE I pair(const int16_t* p) {
         int x;
         std::memcpy(&x, p, 4);
@@ -600,6 +622,11 @@ struct V256 {
     static LV50_INLINE I pack(I a, I b) { return _mm256_permute4x64_epi64(_mm256_packs_epi32(a, b), 0xD8); }
     static LV50_INLINE I add16(I a, I b) { return _mm256_add_epi16(a, b); }
     static LV50_INLINE I sub16(I a, I b) { return _mm256_sub_epi16(a, b); }
+    static LV50_INLINE I add32(I a, I b) { return _mm256_add_epi32(a, b); }
+    static LV50_INLINE I or32(I a, I b) { return _mm256_or_si256(a, b); }
+    // 16ビットの和 sum ＝ a＋b が溢れた筋に、0 でない印を付ける
+    static LV50_INLINE I lost(I a, I b, I sum) { return _mm256_xor_si256(sum, _mm256_adds_epi16(a, b)); }
+    static LV50_INLINE bool any(I a, I b) { return !_mm256_testz_si256(a, b); } // a と b の両方に立つビットがあるか
     static LV50_INLINE I pair(const int16_t* p) {
         int x;
         std::memcpy(&x, p, 4);
@@ -674,6 +701,11 @@ struct V512 {
     }
     static LV50_INLINE I add16(I a, I b) { return _mm512_add_epi16(a, b); }
     static LV50_INLINE I sub16(I a, I b) { return _mm512_sub_epi16(a, b); }
+    static LV50_INLINE I add32(I a, I b) { return _mm512_add_epi32(a, b); }
+    static LV50_INLINE I or32(I a, I b) { return _mm512_or_si512(a, b); }
+    // 16ビットの和 sum ＝ a＋b が溢れた筋に、0 でない印を付ける
+    static LV50_INLINE I lost(I a, I b, I sum) { return _mm512_xor_si512(sum, _mm512_adds_epi16(a, b)); }
+    static LV50_INLINE bool any(I a, I b) { return _mm512_test_epi32_mask(a, b) != 0; } // a と b の両方に立つビットがあるか
     static LV50_INLINE I pair(const int16_t* p) {
         int x;
         std::memcpy(&x, p, 4);
@@ -745,6 +777,11 @@ struct VNeon {
     static LV50_INLINE I pack(I a, I b) { return vreinterpretq_s32_s16(vcombine_s16(vqmovn_s32(a), vqmovn_s32(b))); }
     static LV50_INLINE I add16(I a, I b) { return vreinterpretq_s32_s16(vaddq_s16(vreinterpretq_s16_s32(a), vreinterpretq_s16_s32(b))); }
     static LV50_INLINE I sub16(I a, I b) { return vreinterpretq_s32_s16(vsubq_s16(vreinterpretq_s16_s32(a), vreinterpretq_s16_s32(b))); }
+    static LV50_INLINE I add32(I a, I b) { return vaddq_s32(a, b); }
+    static LV50_INLINE I or32(I a, I b) { return vorrq_s32(a, b); }
+    // 16ビットの和 sum ＝ a＋b が溢れた筋に、0 でない印を付ける
+    static LV50_INLINE I lost(I a, I b, I sum) { return veorq_s32(sum, vreinterpretq_s32_s16(vqaddq_s16(vreinterpretq_s16_s32(a), vreinterpretq_s16_s32(b)))); }
+    static LV50_INLINE bool any(I a, I b) { return vmaxvq_u32(vreinterpretq_u32_s32(vandq_s32(a, b))) != 0; } // a と b の両方に立つビットがあるか
     static LV50_INLINE I pair(const int16_t* p) {
         int32_t x;
         std::memcpy(&x, p, 4);
@@ -772,6 +809,7 @@ public:
     void share(int threads) override { engine_->share(threads); }
     const crew::SharedStore* shared() const { return engine_->shared(); }
     const crew::SharedStore* sharedColumns() const { return engine_->sharedColumns(); }
+    std::unique_ptr<lnet::Stripped> strip() { return engine_->strip(); }
 #define LV50_SHARED_COLUMNS 1
     bool load(const std::filesystem::path& path, std::string& error, const lnet::Options& options = {}) {
         lnet::Isa best;

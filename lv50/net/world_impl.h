@@ -9,8 +9,9 @@
 //
 // 使う順：advance → 組が出た席ごとに view → put → advance …。両席が同時に出た時、view と put の順は結果に効かない。
 //
-// 口（world.h）に足した物：waysFit・setExactWays・rateStep・windowKnown・showWindow・worldFromDuel。名前空間 env は、このファイルの中だけの物。
+// 口（world.h）に足した物：waysFit・rateStep・windowKnown・showWindow・worldFromDuel。名前空間 env は、このファイルの中だけの物。
 #include "ai/route_tables.h"
+#include "net/way_search.h"
 #include "net/way_table.h"
 #include <algorithm>
 #include <array>
@@ -19,6 +20,7 @@
 #include <cstring>
 #include <filesystem>
 #include <unordered_map>
+#include <utility>
 
 namespace juraic::net {
 
@@ -32,7 +34,8 @@ inline Setup Setup::make(Physics p) {
     s.rules.marginStepSeconds = 32;
     Timing t = DEFAULT_TIMING;
     t.nextFrames = p == Physics::RealOld ? 10 : 11;
-    if (p == Physics::Real) t.lockWait = 1, t = overNetwork(t);
+    t.lockWait = p == Physics::Real ? 1 : 2;
+    if (p == Physics::Real) t = overNetwork(t);
     s.timing = recordedRules(t);
     s.physics = p;
     return s;
@@ -67,7 +70,6 @@ struct WayTables {
     bool ready = false;
 };
 inline WayTables wayTables;
-inline bool exactWays = false;
 
 // 14段目の駒が、13段に届かない列の上に浮いている列（ビット x）。連鎖の後に残る。
 inline unsigned floatingColumns(const GameField& field) {
@@ -77,14 +79,8 @@ inline unsigned floatingColumns(const GameField& field) {
         columns |= unsigned(field.row14[size_t(x)] && std::popcount(unsigned(occupied.column(x)) & 0x1fffu) < 13) << x;
     return columns;
 }
-// 浮いた駒を外した盤。表の鍵にするためだけに使う。
-inline GameField withoutFloating(const GameField& field) {
-    GameField g = field;
-    for (unsigned left = floatingColumns(field); left; left &= left - 1) g.row14[size_t(std::countr_zero(left))] = EMPTY;
-    return g;
-}
 
-// 経路に効かない値を、表の時計の値にそろえた時計。残った値が表と全部同じなら、表が使える。
+// 経路に効かない値を、表の時計の値にそろえた時計。残った値が表のどれかの時計と全部同じなら、表が使える。
 inline Timing routeTiming(Timing t) {
     const Timing r = ai::route::clockTiming(ai::route::Clock::Recorded);
     t.preFrames = r.preFrames; // （道は、前もって押したボタンの無い、出た瞬間の組から数える）
@@ -92,9 +88,6 @@ inline Timing routeTiming(Timing t) {
     t.attackFlight = r.attackFlight, t.attackOffset = r.attackOffset;
     t.nextSlide = r.nextSlide, t.nextShown = r.nextShown, t.firstSpawn = r.firstSpawn;
     t.floatingConfirm = r.floatingConfirm, t.floatingBase = r.floatingBase, t.floatingPerRow = r.floatingPerRow;
-    // 着地の下限1（実機の時計）でも、道は下限2で探す（表と同じ。下限1で探すと、枝刈りが緩んで状態の上限に当たり、遅い道になる手がある）。
-    // 選んだ道の時刻は、渡された下限1で数える。
-    if (t.lockWait == 1) t.lockWait = r.lockWait;
     t.earlyConfirm = r.earlyConfirm, t.quickConfirm = r.quickConfirm;
     t.garbageConfirmBase = r.garbageConfirmBase, t.garbageConfirmPerRow = r.garbageConfirmPerRow;
     t.confirmAfterLanding = r.confirmAfterLanding;
@@ -111,11 +104,13 @@ inline Timing routeTiming(Timing t) {
     return t;
 }
 
-// 時計ごとの答え（表が使えるか）と、表に無い盤で探した道の控え。スレッドごとに、最後の時計の分だけ持つ。
+// 表に無い盤で見つけた道の控え。
 struct Found {
-    std::array<ai::route::Value, PLACEMENTS> fastest{}, straight{};
+    struct Way {
+        int16_t end = 0, lock = 0, soft = 0;
+    };
+    std::array<Way, PLACEMENTS> way{};
     unsigned known = 0;
-    unsigned asked = 0, open = 0; // 道の有る無しだけを確かめた手と、うち道のある手
 };
 struct FieldKey {
     uint64_t low, high, top;
@@ -127,10 +122,17 @@ struct FieldHash {
         return size_t(splitmix64(s));
     }
 };
+inline FieldKey fieldKey(const GameField& field) {
+    const FieldBits occupied = field.f.occupied();
+    uint64_t top = 0;
+    for (int x = 0; x < W; ++x) top |= uint64_t(field.row14[size_t(x)] != EMPTY) << x;
+    return {occupied.low(), occupied.high(), top};
+}
+// 時計ごとの答え（表のどの時計か）と、表に無い盤の道の控え。スレッドごとに、最後の時計の分だけ持つ。
 struct WayClock {
-    Timing given{}, route{};
-    int speed = 0;
-    bool have = false, fits = false;
+    Timing given{}, route{}; // route：道を探す時計
+    int speed = 0, table = -1; // table：表の中の時計の番号（-1：表が使えない）
+    bool have = false, searches = false; // searches：WaySearch が使える（動きの決まりが、表の時計のどれかと同じ）
     std::unordered_map<FieldKey, Found, FieldHash> found;
 };
 inline WayClock& wayClock(const Timing& timing, int speed) {
@@ -140,43 +142,63 @@ inline WayClock& wayClock(const Timing& timing, int speed) {
     const Timing route = routeTiming(timing);
     if (!c.have || c.speed != speed || !(c.route == route)) c.found.clear();
     std::memcpy(&c.given, &timing, sizeof(Timing));
-    c.route = route, c.speed = speed, c.have = true;
-    c.fits = speed == ai::route::SPEED && route == ai::route::clockTiming(ai::route::Clock::Recorded);
+    c.route = route, c.speed = speed, c.have = true, c.table = -1, c.searches = false;
+    for (int k = 0; k < WayTable::CLOCKS && speed == ai::route::SPEED; ++k) {
+        Timing held = WayTable::clock(k);
+        if (route == held) c.table = k;
+        held.lockWait = route.lockWait;
+        c.searches = c.searches || route == held;
+    }
     return c;
 }
 
-inline Found& foundOf(WayClock& c, const GameField& field) {
-    const FieldBits occupied = field.f.occupied();
-    unsigned top = 0;
-    for (int x = 0; x < W; ++x) top |= unsigned(field.row14[size_t(x)] != EMPTY) << x;
-    if (c.found.size() >= 1u << 16) c.found.clear();
-    return c.found[FieldKey{occupied.low(), occupied.high(), top}];
-}
-// 浮いた駒のある盤で、手 id に本当に道があるか（まっすぐの道を1回探す。約60マイクロ秒）。
-inline bool hasWay(WayClock& c, const GameField& field, int id) {
-    Found& f = foundOf(c, field);
-    if (!(f.asked >> id & 1)) {
-        f.asked |= 1u << id;
-        f.open |= unsigned(ai::heldPlacementInput(field, spawnPair(c.route), placement(id), c.route, c.speed).frames > 0) << id;
+// 表が使えない時（表のどれとも違う時計）と、表に無い盤（穴のある盤）の道の数え物（全部のスレッドの合計）。
+struct WayCounts {
+    std::atomic<int64_t> asked{0}, searched{0}, cut{0}; // 尋ねた手、探した手、うち一番早い道と決め切れなかった手
+};
+inline WayCounts wayCounts;
+// 上の、1つの手の探索の手順の上限。決め切れなかった時は、見つけてある道（無ければ、まっすぐの道）を使う：必ずできる道なので、本当の時刻より
+// 早くはならない。
+inline constexpr int WAY_STATES = 30000;
+
+// 表に頼らない、手 id の道。
+inline void openWay(const WayClock& c, const GameField& field, int id, FoundWay& way) {
+    way = {};
+    if (!(legalPlacements(field) >> id & 1)) return;
+    static thread_local WaySearch search;
+    const PairControl from = spawnPair(c.route);
+    const Placement target = placement(id);
+    search.maxStates = WAY_STATES;
+    ++wayCounts.asked, ++wayCounts.searched;
+    if (c.searches && search.find(field, from, target, c.route, way)) {
+        wayCounts.cut += search.gaveUp;
+        return;
     }
-    return f.open >> id & 1;
+    static thread_local ai::InputPlanner straight;
+    static thread_local ai::InputPath path;
+    straight.waitQuickLock = true;
+    ++wayCounts.cut, way = {};
+    if (!straight.plan(field, from, target, c.route, c.speed, path)) return;
+    way.buttons = path.buttons, way.lock = path.frames(), way.soft = path.softDropRows;
+    way.end = ai::FastestSearch::over(field, from, way.buttons, c.route, c.speed);
 }
 
-// 表を作った時と同じ探し方（ai/route_tables.h の compute）。
-inline void searchWay(WayClock& c, const GameField& field, int id, ai::route::Value& fastest, ai::route::Value& straight) {
-    Found& f = foundOf(c, field);
-    if (!(f.known >> id & 1)) {
-        const PairControl from = spawnPair(c.route);
-        const ai::SpawnInput s = ai::heldPlacementInput(field, from, placement(id), c.route, c.speed);
-        f.straight[size_t(id)] = {int16_t(s.frames), int16_t(s.soft), int16_t(s.rested)};
-        if (s.frames) {
-            const ai::FastestWay w = ai::searchFastestEnd(field, from, placement(id), c.route, c.speed, ai::FASTEST_READ_STATES);
-            f.fastest[size_t(id)] = {int16_t(w.end), int16_t(w.lock), int16_t(w.soft)};
-        }
-        f.known |= 1u << id;
+// 盤 field の手 id の道（end 0：道が無い）。
+inline Found::Way foundWay(WayClock& c, const GameField& field, int id) {
+    if (uint32_t board; c.table >= 0 && wayTables.ready && WayTable::boardIndex(field, board)) {
+        const WayTable::Values& held = wayTables.table.at(board, id, c.table); // （無い番号は、置けないか、浮いた駒のせいで道が無い）
+        return {held.end, held.lock, held.soft};
     }
-    fastest = f.fastest[size_t(id)], straight = f.straight[size_t(id)];
+    if (c.found.size() >= 1u << 16) c.found.clear();
+    Found& f = c.found[fieldKey(field)];
+    if (!(f.known >> id & 1)) {
+        static thread_local FoundWay way;
+        openWay(c, field, id, way);
+        f.way[size_t(id)] = {int16_t(way.end), int16_t(way.lock), int16_t(way.soft)}, f.known |= 1u << id;
+    }
+    return f.way[size_t(id)];
 }
+inline bool hasWay(WayClock& c, const GameField& field, int id) { return foundWay(c, field, id).end > 0; }
 
 } // namespace env
 
@@ -185,63 +207,82 @@ inline bool loadWays(const std::filesystem::path& folder, std::string& error) {
     auto& t = env::wayTables;
     t.ready = false;
     if (!t.table.open((folder.empty() ? std::filesystem::path(WAY_FOLDER) : folder) / "ways.bin", error)) return false;
-    // （表の中の見本を探し直し、このソースの規則で作られた表である事を確かめる）
+    // （表の中の見本を探し直し、流して、このソースの規則で作られた表である事を確かめる）
     for (const WayTable::Probe& p : t.table.probes()) {
-        const GameField field = route::boardOf(p.board, route::STATES);
-        const auto& held = t.table.at(p.board, int(p.id));
-        if (route::compute(route::Kind::Fastest, route::Clock::Recorded, field, int(p.id)) != route::Value{held.end, held.lock, held.soft} ||
-            route::compute(route::Kind::Straight, route::Clock::Recorded, field, int(p.id)) != route::Value{held.frames, held.held, held.rested})
-            return error = "ways.bin：見本が探し直した値と違う（別の規則で作られた表）", false;
+        const GameField field = WayTable::boardOf(p.board);
+        const auto& held = t.table.at(p.board, int(p.id), int(p.clock));
+        const Timing clock = WayTable::clock(int(p.clock));
+        const Placement target = placement(int(p.id));
+        WaySearch search;
+        FoundWay way;
+        PairControl from = spawnPair(clock);
+        bool same = search.find(field, from, target, clock, way) && way.end == held.end && way.lock == held.lock && way.soft == held.soft;
+        const std::vector<uint8_t> buttons = t.table.path(held);
+        same = same && ai::FastestSearch::over(field, from, buttons, clock, route::SPEED) == held.end;
+        for (const uint8_t b : buttons) stepPair(from, field, b, clock);
+        if (!same || from.x != target.x || from.dir != target.dir) return error = "ways.bin：見本が探し直した値と違う（別の規則で作られた表）", false;
     }
     return t.ready = true;
 }
 
-// 14段目の駒が浮いた盤の道。既定（false）は、浮いた駒を外して表を引く：対局の盤で 96.6〜97.0% の手が探した道と同じ、
-// 違う手の8割は 1〜4F 早く出る。道の無い手（置けない番号・浮いた駒の下へ子を上にして入れない手）には、道を返さない。
-// true は1つずつ探す（1盤 40〜110ミリ秒）：毎フレームの対局と照らす試験だけで使う。
-inline void setExactWays(bool on) { env::exactWays = on; }
-
 // この規則と時計で、道の表が使えるか（使えない時も wayOf は探して答えるが、遅い）。
 inline bool waysFit(const Setup& setup) {
-    return env::wayTables.ready && env::wayClock(setup.timing, setup.rules.speedPercent).fits;
+    return env::wayTables.ready && env::wayClock(setup.timing, setup.rules.speedPercent).table >= 0;
 }
 
-// exact：浮いた駒のある盤でも、道の表でなく盤そのものを探す。
-inline Way envWayOf(const GameField& field, int id, const Setup& setup, bool exact) {
-    const Timing& timing = setup.timing;
-    env::WayClock& clock = env::wayClock(timing, setup.rules.speedPercent);
-    ai::route::Value fastest, straight; // {end, lock, soft}、{frames, soft, rested}
-    uint32_t board;
-    const bool tables = clock.fits && env::wayTables.ready, whole = tables && ai::route::boardIndex(field, ai::route::STATES, board);
-    if (whole || (tables && !exact && ai::route::boardIndex(env::withoutFloating(field), ai::route::STATES, board))) {
-        if (!whole) {
-            // 浮いた駒が道をふさぐ手：置けない番号と、浮いた駒の列へ子を上にして入る手の一部
-            if (!(legalPlacements(field) >> id & 1)) return {};
-            if (id < W && (env::floatingColumns(field) >> id & 1) && !env::hasWay(clock, field, id)) return {};
-        }
-        // （表は、置ける置き方を全部持っている。無い番号は置けない）
-        const auto& held = env::wayTables.table.at(board, id);
-        fastest = {held.end, held.lock, held.soft}, straight = {held.frames, held.held, held.rested};
-    } else {
-        env::searchWay(clock, field, id, fastest, straight);
-    }
-    if (straight.a <= 0 && fastest.a <= 0) return {};
-    GameField settled = field;
-    const PlaceResult r = juraic::place(settled, placement(id), Pair{GARBAGE, GARBAGE});
-    // まっすぐの道と、それより早く終わる道（あれば）の、早い方。1つの道の固定・下入力の点・確かめを組で使う。
-    constexpr int NONE = 1 << 14;
-    const int straightLock = straight.a > 0 ? straight.a - 1 : NONE, fastestLock = fastest.a > 0 ? fastest.b - 1 : NONE;
-    const int straightCheck = straight.a > 0 ? straightLock + timing.lockToCheck(r.split, r.lockY, r.split ? 0 : straight.c) : NONE;
-    const int fastestCheck = fastest.a <= 0 ? NONE
-                             : r.split      ? fastestLock + timing.lockToCheck(r.split, r.lockY)
-                                            : fastest.a - 1 + timing.checkFrames;
-    if (fastestCheck < straightCheck) return {int16_t(fastestCheck), int16_t(fastestLock), fastest.c};
-    return {int16_t(straightCheck), int16_t(straightLock), straight.b};
+namespace env {
+// 道の終わり・固定（出たフレームを1とする）・下入力の点を、置いた形 r の確かめ・固定（出たフレームからの差）に直す。
+inline Way playedWay(int end, int lock, int soft, const PlaceResult& r, const Timing& timing) {
+    return {int16_t(r.split ? lock - 1 + timing.lockToCheck(r.split, r.lockY) : end - 1 + timing.checkFrames), int16_t(lock - 1), int16_t(soft)};
 }
+} // namespace env
 
 inline Way wayOf(const GameField& field, int id, const Setup& setup) {
-    return envWayOf(field, id, setup, env::exactWays);
+    const Timing& timing = setup.timing;
+    const env::Found::Way way = env::foundWay(env::wayClock(timing, setup.rules.speedPercent), field, id);
+    if (way.end <= 0) return {};
+    GameField settled = field;
+    return env::playedWay(way.end, way.lock, way.soft, juraic::place(settled, placement(id), Pair{GARBAGE, GARBAGE}), timing);
 }
+
+// 出た瞬間の組 pose を手 id に置く、wayOf の時刻どおりの操作の列（下を離すフレームのある道もある。組が下がれる間に、何も押さないフレームは無い）。
+// 道の無い手と、pose が出た瞬間の姿でない時は false（下を押したままなのはよい）。
+inline bool tableWay(const GameField& field, int id, const Setup& setup, const PairControl& pose, std::vector<uint8_t>& buttons) {
+    env::WayClock& clock = env::wayClock(setup.timing, setup.rules.speedPercent);
+    PairControl from = spawnPair(clock.route);
+    from.held = uint8_t(pose.held & BTN_DOWN);
+    if (clock.table < 0 || !env::wayTables.ready || !(from == pose)) return false;
+    if (uint32_t board; WayTable::boardIndex(field, board)) {
+        buttons = env::wayTables.table.path(env::wayTables.table.at(board, id, clock.table));
+    } else {
+        static thread_local FoundWay way;
+        env::openWay(clock, field, id, way);
+        buttons = way.buttons;
+    }
+    return !buttons.empty();
+}
+
+// 1つの盤の手をいくつも聞く時の wayOf（答えは同じ）。道の表の盤の番号を、盤ごとに1回だけ引く。
+class WaysHere {
+public:
+    explicit WaysHere(const Setup& setup) : setup_(setup), table_(waysFit(setup) ? env::wayClock(setup.timing, setup.rules.speedPercent).table : -1) {}
+    // field は、次の look まで生きている事。
+    void look(const GameField& field) { field_ = &field, whole_ = table_ >= 0 && WayTable::boardIndex(field, board_); }
+    // r：その手を置いた形（placeAtHeights の答え）。
+    Way of(int id, const PlaceResult& r) const {
+        if (!whole_) return wayOf(*field_, id, setup_);
+        const auto& held = env::wayTables.table.at(board_, id, table_);
+        if (held.end <= 0) return {};
+        return env::playedWay(held.end, held.lock, held.soft, r, setup_.timing);
+    }
+
+private:
+    const Setup& setup_;
+    const GameField* field_ = nullptr;
+    uint32_t board_ = 0;
+    int table_ = -1; // 表の中の時計の番号（−1：使えない）
+    bool whole_ = false;
+};
 
 // ---- 見えない物 -------------------------------------------------------------------------------------------------
 
@@ -290,7 +331,7 @@ inline void plain(ai::Duel& d) {
     d.fullGarbageOrder = false, d.tallPaths = 0;
     for (int i = 0; i < 2; ++i) {
         d.nextGarbageOrder[size_t(i)].reset();
-        d.wait[i] = 0, d.fastestSeat[i] = 0, d.firstMoves[i] = 0, d.fastestStates[i] = 0, d.inHand[i] = {};
+        d.wait[i] = 0, d.fastestSeat[i] = 0, d.firstMoves[i] = 0, d.fastestStates[i] = 0, d.overdue[i] = 0, d.inHand[i] = {};
     }
 }
 
@@ -309,9 +350,58 @@ inline Way heldWay(Way way, int64_t spawn, int64_t now) {
     if (const int64_t late = now - (spawn + way.lock); late > 0) way.lock = int16_t(way.lock + late), way.check = std::max(way.check, int16_t(way.lock + HELD_LAST));
     return way;
 }
-// まだ手元に見えていられる、一番遅い固定（S からの差）。
-inline int noticeLock(const Way& way, int late) { return std::min<int>(way.lock + late, way.check - 1); }
-inline int lastLock(const Way& way) { return noticeLock(heldWay(way, 0, 0), 8); }
+// 木が席 seat の空中の組を進める時の道（held は World::held）。網の入力も、同じ式で「早くてもいつ」を数える。
+inline Way airWay(int held, int seat, const Way& way, int64_t spawn, int64_t now) { return held == seat ? heldWay(way, spawn, now) : notBefore(way, spawn, now); }
+// その確かめになる手が、まだ手元に見えていられる一番遅い固定（S からの差）。ちぎる手は、固定から確かめまでがいつも同じ。
+inline int lastLock(const Way& way) { return way.check - way.lock > HELD_SPLIT ? way.lock : way.check - HELD_LAST; }
+// 固定が見えるのが late フレーム遅れる時の、見えるフレーム（S からの差）。heldWay の答えの way に使う。heldWay は、まだ見えている組の確かめを
+// 今 + HELD_LAST より早くは数えないので、見えるフレームもその分より後にはしない。
+inline int noticeLock(const Way& way, int late) { return std::min<int>(way.lock + late, lastLock(way)); }
+
+// 盤 before に組 pair を置くと盤 after（消える前）になる置き方（ビット）。
+inline uint32_t putsTo(const GameField& before, Pair pair, const GameField& after) {
+    uint32_t ids = 0;
+    for (unsigned left = legalPlacements(before); left; left &= left - 1) {
+        const int id = std::countr_zero(left);
+        GameField g = before;
+        juraic::place(g, placement(id), pair);
+        if (g == after) ids |= 1u << id;
+    }
+    return ids;
+}
+// 盤 before に置き方 ids のどれかで置いた手の、道の表からの遅れ：check（出たフレームから、実際の確かめまで）−表の確かめ。
+// ids が2つ以上なら（ぞろ目の2つの向きなど）、一番早い物で数える。-1：測れない（表の時刻が正確でない時計か、どの置き方にも道が無い）。
+inline int lateBy(const GameField& before, uint32_t ids, int check, const Setup& setup) {
+    if (!waysFit(setup)) return -1;
+    int soonest = 0;
+    for (uint32_t left = ids; left; left &= left - 1)
+        if (const Way way = wayOf(before, std::countr_zero(left), setup); way.check > 0 && (!soonest || way.check < soonest)) soonest = way.check;
+    return soonest ? std::max(0, check - soonest) : -1;
+}
+// 席 seat の手の遅れの、この局で一番大きい物を、毎フレームの観測から測る。使うのは、出た時の盤・組・固定した後の盤・確かめのフレームだけ
+// （落ちている組の位置と、押しているボタンは見ない）。出た所と固定した所を、続いたフレームで見た組だけを数える。
+class Lateness {
+public:
+    void see(const ai::Observation& o, int seat, const Setup& setup) {
+        const Player& p = o.player[seat];
+        const bool next = o.frame == frame_ + 1;
+        if (p.phase == Phase::Control) {
+            if (!next || last_ != Phase::Control || pair_ != p.nextPair) sure_ = next && last_ == Phase::Next, pair_ = p.nextPair, spawn_ = o.frame - 1, board_ = p.field;
+        } else if (next && last_ == Phase::Control && sure_ && pair_ == p.nextPair && (p.phase == Phase::Split || p.phase == Phase::Land)) {
+            if (const int late = lateBy(board_, putsTo(board_, p.colors, p.field), int(ai::Duel(o).player[seat].at - spawn_), setup); late >= 0) most_ = std::max(most_, late), ++pairs_;
+        }
+        frame_ = o.frame, last_ = p.phase;
+    }
+    int most() const { return most_; }   // -1：まだ1組も測れていない
+    int pairs() const { return pairs_; } // 測れた組の数
+
+private:
+    int most_ = -1, pairs_ = 0, pair_ = -1;
+    int64_t frame_ = -2, spawn_ = 0;
+    Phase last_ = Phase::Dead;
+    bool sure_ = false;
+    GameField board_;
+};
 
 // 相手の組が空中で、置き先がまだ見えない。
 inline bool unseen(const World& w, int seat) {
@@ -403,6 +493,7 @@ inline int advanceUntil(World& w, int64_t until) {
         if (w.order[i] && !w.d.nextGarbageOrder[size_t(i)]) w.order[i].reset();
         if (w.before[i].on && !env::unseen(w, i)) w.before[i].on = false;
         if (!(spawned >> i & 1)) continue;
+        if (i == w.held) w.d.player[i].spawnFrame -= std::exchange(w.loose, int16_t(0)); // （出たと決まっている一番早いフレームから数える）
         // 見えていない組が手に出た：その組までは見える（窓の分は伸ばさない）。
         while (w.known < w.d.player[i].nextPair) {
             env::Drawn::add(w.d, w.known, env::guessPair(w, w.known));
@@ -446,6 +537,8 @@ inline View view(const World& w, int seat) {
     v.seat = seat;
     v.S = w.d.player[seat].spawnFrame;
     v.setup = w.setup;
+    v.held = w.held;
+    v.loose = other == w.held && w.d.player[other].phase != ai::DuelPhase::Control ? w.loose : 0;
     v.pub = w.d;
     env::plain(v.pub);
     for (Rng& r : v.pub.garbageRng) r = Rng(0);
@@ -465,6 +558,7 @@ inline View view(const World& w, int seat) {
         v.aheadCount = std::clamp(w.known - first, 0, View::AHEAD);
         for (int k = 0; k < v.aheadCount; ++k) v.ahead[k] = pairAt(w, first + k);
     }
+    v.order = w.order[seat], v.opOrder = w.order[other];
     for (int k = 0; k < BAND; ++k) v.band[k] = shown(first + k);
     const bool air = q.phase == ai::DuelPhase::Control;
     v.opSpawn = air ? q.spawnFrame : 0;
@@ -505,10 +599,25 @@ struct KeyMixer {
         return {splitmix64(s), splitmix64(t)};
     }
 };
+// 盤の全部（13段と14段目）を鍵に入れる。ai::fieldKey の64ビットだけでは、違う盤が同じ値になる事がある。
+inline void addField(KeyMixer& m, const GameField& g) {
+    uint64_t top = 0;
+    for (const Cell c : g.row14) top = top << 3 | c;
+    for (const FieldBits& plane : g.f.plane) m.add(plane.low()), m.add(plane.high());
+    m.add(top);
+}
 } // namespace env
 
 inline Key viewKey(const View& v) { return viewKey(v, false); }
 namespace env {
+// まだ誰の手にも無い組の軸と子の並びを、並びを見ない鍵（viewKey の anyOrder）と同じ、決まった並びにする。
+inline void plainOrder(View& v) {
+    const auto plain = [](Pair& p) {
+        if (p.axis > p.child) std::swap(p.axis, p.child);
+    };
+    for (int k = 1; k < BAND; ++k) plain(v.band[k]);
+    for (int k = 1; k < 3; ++k) plain(v.opPairs[k]);
+}
 inline bool calm(const View& v) {
     const ai::DuelPlayer &own = v.pub.player[v.seat], &op = v.pub.player[1 - v.seat];
     if (own.incoming.total() || op.incoming.total()) return false;
@@ -545,10 +654,7 @@ inline Key viewKey(const View& v, bool anyOrder, int slack) {
     for (const Pair& p : v.opPairs) pairs = pairs << 6 | coded(p, &p == v.opPairs);
     m.add(pairs);
     for (const ai::DuelPlayer* p : {&own, &op}) {
-        uint64_t top = 0;
-        for (const Cell c : p->field.row14) top = top << 3 | c;
-        for (const FieldBits& plane : p->field.f.plane) m.add(plane.low()), m.add(plane.high());
-        m.add(top);
+        env::addField(m, p->field);
         const Incoming &in = p->incoming, &rival = (p == &own ? op : own).incoming;
         // （chainDone は、まだ着いていない物か、走っている連鎖がある時だけ意味を持つ）
         const bool pending = in.flyCount || in.airCount || rival.ownCount || (p == &own && running && op.chain.chains);

@@ -57,10 +57,14 @@ struct PairControl {
     // What records of the real game show (Timing::liftWaits, quickRise): both 0 with those rules off.
     bool lifted = false;   // kicked up from the floor and still to make its next half step by itself: the down button does nothing
     uint8_t rise = 0;      // frames left in the lower half of the cell a quick turn took the axis up to (it neither falls nor lies)
-    bool restless = false; // kicked up from the floor as it lay and not turned since: no clock of the landing animation (Timing::liftEndsRest)
+    bool restless = false; // kicked up from the floor as it lay and neither turned nor moved since: no clock of the landing animation (Timing::liftEndsRest)
 
     uint8_t liftFall = 0; // the fall counted before a floor kick; a turn that ends the wait of the lift goes on from it
     bool locking = false; // the lock is decided: only the wait of the last turn is left
+    // The frames of groundFrames in which the landing animation did not run (restedFrames): that of a landing made by a move
+    // or a turn onto what the pair lies on, with no step down, and those lain while `restless`. 0 with
+    // Timing::firstOwnLanding (ownFrames is its count).
+    uint8_t unrested = 0;
 
     int childX() const { return dir == RIGHT ? x + 1 : dir == LEFT ? x - 1 : x; }
     int childY() const { return dir == UP ? y + 1 : dir == DOWN ? y - 1 : y; }
@@ -74,13 +78,33 @@ struct ControlEvents {
 };
 
 namespace detail {
+#ifdef JURAIC_WAYS_GEN
+// tools/lv50_ways_gen.cpp: what the cells asked for say of the heights (0 to 13, and 14 = 13 high with a piece in the 14th
+// row): every field with all its columns from lo to hi gives the same answers, when the cells of the 14th row asked for are
+// as they were found: free (open) or with a piece (shut).
+struct Asked {
+    int lo[W], hi[W];
+    unsigned open = 0, shut = 0; // (bit x)
+    void clear() {
+        for (int x = 0; x < W; ++x) lo[x] = 0, hi[x] = 13;
+        open = shut = 0;
+    }
+};
+inline thread_local Asked asked{};
+#endif
 struct Cells {
     uint16_t occ[W];
     const GameField& g;
     explicit Cells(const GameField& field) : g(field) { field.f.occupied().columns(occ); }
     bool free(int x, int y) const {
         if (x < 0 || x >= W || y < 0 || y > ROW_14) return false;
-        return y == ROW_14 ? !g.row14[size_t(x)] : !(occ[x] >> y & 1);
+        const bool open = y == ROW_14 ? !g.row14[size_t(x)] : !(occ[x] >> y & 1);
+#ifdef JURAIC_WAYS_GEN
+        if (y == ROW_14) (open ? asked.open : asked.shut) |= 1u << x;
+        else if (open && y < asked.hi[x]) asked.hi[x] = y;
+        else if (!open && y >= asked.lo[x]) asked.lo[x] = y + 1;
+#endif
+        return open;
     }
     bool canStepDown(const PairControl& p) const {
         if (p.upper) return true;
@@ -191,6 +215,7 @@ inline void land(PairControl& p, bool down, const Timing& t, ControlEvents& e) {
         // Every landing starts the grace period again; the last one allowed locks at once.
         p.grounded = true;
         p.groundFrames = 0;
+        p.unrested = 0;
         e.landed = true;
         if (!t.floorKickLimit && ++p.landings >= t.maxLandings) p.locked = true;
     }
@@ -213,7 +238,7 @@ inline ControlEvents stepPair(PairControl& p, const detail::Cells& c, uint8_t bu
     p.queued = 0;
 
     if (p.owned && p.ownFrames < 255) ++p.ownFrames;
-    const bool wasLifted = p.lifted;
+    const bool wasLifted = p.lifted, wasRestless = p.restless;
     const bool layBefore = p.grounded && !p.upper && !c.canStepDown(p);
     if (p.quickWindow) {
         --p.quickWindow;
@@ -278,7 +303,7 @@ inline ControlEvents stepPair(PairControl& p, const detail::Cells& c, uint8_t bu
         }
     }
 
-    if (t.groundDropReady && e.moved && !e.kicked) p.restless = false;
+    if ((t.groundDropReady || !t.firstOwnLanding) && e.moved && !e.kicked) p.restless = false;
 
     // During a horizontal move the down key does nothing (two frames per
     // column); the pair keeps falling at its own speed.
@@ -336,6 +361,12 @@ inline ControlEvents stepPair(PairControl& p, const detail::Cells& c, uint8_t bu
         // Quick drop: straight down to where the pair comes to rest, locked in this frame
         // (also in the frame of a move). No points for the rows: whether the real game
         // gives any has not been measured.
+        // (the frames the pair has lain, as with the down key: this one counts for a pair that lies already, and one
+        //  that falls from here lands anew)
+        if (!t.firstOwnLanding) {
+            if (c.canStepDown(p)) p.grounded = false;
+            else if (p.grounded && p.groundFrames < 255) ++p.groundFrames;
+        }
         while (c.canStepDown(p)) {
             if (p.upper) p.upper = false;
             else p.y = int8_t(p.y - 1), p.upper = true;
@@ -349,7 +380,7 @@ inline ControlEvents stepPair(PairControl& p, const detail::Cells& c, uint8_t bu
         if (lay && p.groundFrames < 255) ++p.groundFrames;
         detail::land(p, mayLock, t, e);
         if (t.groundDropReady && down && !p.lifted) p.gain = HALF_STEP - 1;
-        if (!lay && !p.locked) ++p.groundFrames;
+        if (!lay && !p.locked) ++p.groundFrames, p.unrested = !t.firstOwnLanding;
         // (Timing::readyOnGround: lying over its axis's own column with the down button held, the pair steps in the
         //  frame it is moved off a ledge)
         if (t.readyOnGround && (buttons & BTN_DOWN) && p.gain < HALF_STEP - 1 &&
@@ -424,6 +455,10 @@ inline ControlEvents stepPair(PairControl& p, const detail::Cells& c, uint8_t bu
         }
     }
     if (!p.lifted) p.liftFall = 0;
+    // (Timing::liftEndsRest: kicked up from the floor, no clock of the landing animation until the pair is turned or moved; that
+    //  frame is the first of it, as the frame of a landing is)
+    if (!p.grounded) p.unrested = 0;
+    else if (!t.firstOwnLanding && (wasRestless || p.restless)) p.unrested = p.groundFrames;
     if (p.locking && !p.turnWait) p.locked = true;
     const bool turnWasWaiting = p.turnWait != 0;
     if (p.turnWait) --p.turnWait;
@@ -437,7 +472,8 @@ inline ControlEvents stepPair(PairControl& p, const detail::Cells& c, uint8_t bu
             if (t.restBoth && (q.dir == LEFT || q.dir == RIGHT)) return !c.free(q.x, q.y - 1) && !c.free(q.childX(), q.y - 1);
             return q.dir == DOWN ? !c.free(q.x, q.y - 2) : !c.free(q.x, q.y - 1);
         };
-        const bool lies = !held && !c.canStepDown(p) && own(p);
+        //  (Timing::riseKeepsRest: a pair that lay and was turned to stand on its child goes on lying in that frame)
+        const bool lies = (!held || (t.riseKeepsRest && p.owned && p.dir == DOWN)) && !c.canStepDown(p) && own(p);
         bool within = lies; // (lying so, or half a step above where it would)
         if (!lies && p.upper) {
             PairControl q = p;
@@ -485,10 +521,10 @@ struct Lever {
 };
 
 // The frames of the landing animation a locked pair has behind it (game/player.h takes them off Timing::landFrames):
-// those it lay on the ground since its last landing - with Timing::firstOwnLanding, since it first lay with its axis's
-// own column under it.
+// those it lay on the ground since its last landing, the frame of the landing left out however the pair came to lie - with
+// Timing::firstOwnLanding, since it first lay with its axis's own column under it, that frame counted.
 inline int restedFrames(const PairControl& p, const Timing& t) {
-    const int frames = t.firstOwnLanding ? (p.owned ? int(p.ownFrames) : 0) : int(p.groundFrames);
+    const int frames = t.firstOwnLanding ? (p.owned ? int(p.ownFrames) : 0) : int(p.groundFrames) - int(p.unrested);
     // The frame of the lock is the first frame of the landing animation, after a floor kick as well.
     return t.floorKickLimit && p.locked && frames < 1 ? 1 : frames;
 }

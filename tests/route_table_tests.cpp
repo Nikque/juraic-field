@@ -4,7 +4,9 @@
 //  3. with tables loaded, what they give is what the search gives - on fields of other colours too, for keys the tables
 //     hold and for those they do not -, and only for the clock, speed and limit a table was made for;
 //  4. a table whose probes the search here does not give again, that is cut short, of another version or made for
-//     something else, and a folder with no table, leave none taken (and the ways searched as without tables).
+//     something else, and a folder with no table, leave none taken (and the ways searched as without tables);
+//  5. of the straight ways of the clock without the cancel, those whose pair lies before its lock are searched, whatever a
+//     table has for them (route::takenStraight).
 #include "../ai/route_tables.h"
 #include <cstdio>
 #include <filesystem>
@@ -109,6 +111,26 @@ static void testLookups() {
         }
     const auto seen = route::stats();
     check(seen.hits > 0 && seen.misses > 0, "some keys were in the tables and some not");
+    // A clock with other frames before the next pair and another least of a landing left is served alike: they change no
+    // way (route::tableClock); each held is searched as well.
+    Timing rows = recorded;
+    rows.nextFrames = 10, rows.lockWait = 2;
+    check(rows.nextFrames != recorded.nextFrames && rows.lockWait != recorded.lockWait && route::clockTiming(route::Clock::Recorded) == rows &&
+              route::tableFor(route::Kind::Fastest, rows, 100) && route::tableFor(route::Kind::Fastest, rows, 100) == route::tableFor(route::Kind::Fastest, recorded, 100),
+          "the tables are not for both clocks");
+    route::setChecking(true);
+    k = 0;
+    int compared = 0;
+    for (size_t i = 0; i < fields.size(); ++i)
+        for (int id = 0; id < PLACEMENTS; ++id, ++k) {
+            const SpawnInput s = tallSpawnInput(fields[i], placement(id), rows, 100);
+            check(s.frames == straight[k].frames && s.soft == straight[k].soft && s.rested == straight[k].rested, "a straight way by the other clock");
+            const FastestWay f = fastestEnd(fields[i], spawnPair(rows), 0, placement(id), rows, 100, 50000);
+            check(f.lock == fastest[k].lock && f.soft == fastest[k].soft && (f.end == fastest[k].end || fastest[k].end - fastest[k].lock < 2), "a fastest way by the other clock");
+            compared += f.end > 0;
+        }
+    route::setChecking(false);
+    check(compared > 0 && route::stats().hits == 2 * seen.hits && route::stats().wrong == 0, "the tables were not looked up by both clocks alike");
     // Not for another clock, speed or limit.
     const auto before = route::stats().hits;
     tallSpawnInput(fields[0], placement(0), recorded, 90);
@@ -118,6 +140,40 @@ static void testLookups() {
     route::unload();
     tallSpawnInput(fields[0], placement(0), recorded, 100);
     check(route::stats().hits == 0, "unloaded: nothing is looked up");
+    std::filesystem::remove_all(dir);
+}
+
+// A pair moved onto a column twelve high beside the one it lies over: the frames it lies are searched, not taken.
+static void testLaidSearched() {
+    const Timing& t = DEFAULT_TIMING;
+    const route::Clock clock = route::Clock::Default;
+    check(!route::takenStraight({30, 20, 1}, t) && route::takenStraight({30, 20, 0}, t) && route::takenStraight({30, 20, 3}, recordedRules(t)), "which values are taken");
+    Rng random(255, 9);
+    route::Builder b(route::Kind::Straight, clock, route::STATES);
+    std::vector<std::pair<GameField, int>> laid;
+    for (int i = 0; i < 4000; ++i) {
+        const uint32_t board = uint32_t(random.next() % route::BOARDS);
+        const GameField g = route::boardOf(board, route::STATES);
+        const unsigned legal = legalPlacements(g);
+        for (int id = 0; id < PLACEMENTS; ++id) {
+            if (!(legal >> id & 1)) continue;
+            route::Value v = route::compute(route::Kind::Straight, clock, g, id);
+            if (v.c) laid.push_back({g, id}), ++v.c; // (as a table has it that counts the frame of the landing)
+            b.set(board, id, v);
+        }
+    }
+    check(laid.size() > 20, "no pair of these fields lies before its lock");
+    const std::string dir = (std::filesystem::temp_directory_path() / "route-laid").string();
+    std::filesystem::create_directories(dir);
+    std::string error;
+    check(b.write(dir + "/" + route::fileName(route::Kind::Straight, clock), error), "writing a table: " + error);
+    check(route::load(dir, error), "loading the table: " + error);
+    for (const auto& [g, id] : laid) {
+        const SpawnInput got = tallSpawnInput(g, placement(id), t, 100), want = heldPlacementInput(g, spawnPair(t), placement(id), t, 100);
+        check(got.frames == want.frames && got.soft == want.soft && got.rested == want.rested && got.rested > 0, "the frames a pair lay were taken from the table");
+    }
+    check(route::stats().hits == 0 && route::stats().misses == laid.size(), "the ways of pairs that lay were looked up");
+    route::unload();
     std::filesystem::remove_all(dir);
 }
 
@@ -362,6 +418,8 @@ int main() {
         std::cout << "番号の幅: 成功\n";
         testLookups();
         std::cout << "表を引く: 成功\n";
+        testLaidSearched();
+        std::cout << "寝てから固定する組は探す: 成功\n";
         testRefused();
         std::cout << "壊れた表を取らない: 成功\n";
         testBits();

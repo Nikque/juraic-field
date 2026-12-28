@@ -21,6 +21,7 @@
 #define JURAIC_REALGAME_MEMORY 0
 #endif
 #if JURAIC_REALGAME_MEMORY
+#include "memory/primary14.h"
 #include "memory/published_next14.h"
 #include "../core/diagnostic_trace.h"
 #include <tuple>
@@ -53,11 +54,19 @@ struct SideModel {
     juraic::GameField with;   // ... and it put there
     int sends = 0;            // the garbage its chain would send
     int inAir = 0;            // clear readings in a row with one piece more at rest and a piece of a colour in the air
+    // The pair in hand as last seen whole, both its pieces on the screen: the reading, its frame, the pair (as SideTrack::pairs).
+    // (SideTrack::lastSeen is the last reading of any of it: one put down with its axis in the 13th row, which the screen does
+    //  not show, reads as it lies as well.)
+    PairSeen whole;
+    int64_t wholeAt = -1;
+    int wholePair = -1;
     int hiddenSplit = -1;     // a possible split after both pieces went above a twelve-row layout
     int64_t hiddenSplitSeenAt = -1; // the last pictured pose of that pair
     int restPair = -1;        // the pair (SideTrack::pairs) for which a piece more was first read at rest since it was last seen, and when
     int64_t restAt = -1;
-    uint8_t unsure = 0;       // columns read twelve high whose 13th row is a guess (garbage that may have fallen there)
+    uint8_t unsure = 0;       // columns read twelve high whose 13th row is a guess (garbage that may have fallen there, or a
+                              // piece of a pair that another placement would show alike and put in another column)
+    uint8_t alike = 0;        // ... those of the pair lying where it was found, the caller not having told where (Follower::find)
     // The pieces the notice of this side went down by in its last fall since its last pair appeared (garbage fallen, or
     // offset by a chain): `falling` while it goes down, `fell` once it has risen again.
     int fell = 0, falling = 0;
@@ -71,6 +80,24 @@ struct SideModel {
     // with the placement `runId`
     bool lyingRun = false;
     int runId = -1;
+    // The landing of the pair found lying last: the pair (as SideTrack::pairs), the picture it came to rest in and the last
+    // that showed it lying, the field with it put, and what it does there. The game counts from the frame a pair comes to
+    // rest in, and draws its pieces squashed in a few pictures after it, which read as no pair and no pieces at rest: the
+    // pair lies on through them (Follower::LANDING_LOST).
+    struct Landing {
+        int pair = -1;
+        int64_t since = -1, seen = -1;
+        juraic::GameField field;
+        int split = 0, lockY = 0; // (PlaceResult)
+        bool chains = false;
+    } landing;
+    // The pair in hand as last seen in the air: the picture, where, and whether it came down half a cell a picture to there.
+    struct Falling {
+        int pair = -1;
+        int64_t at = -1;
+        juraic::PairControl pose;
+        bool fast = false;
+    } fallingFrom;
 };
 
 // The placements of the pairs a reader of the game's memory saw locked, for Follower::tell: where each pair was last seen
@@ -170,6 +197,19 @@ public:
             taken |= 1 << s;
         }
         return taken;
+    }
+    // ... from a sample of the play by the memory (its seats are the sides), read in frame `readFrame`. `why`: for each side
+    // not taken, the reason (memoryBaseRefused).
+    int useMemorySample(const PrimarySample14& sample, int64_t readFrame, std::array<std::string, 2>& why) {
+        std::array<const juraic::GameField*, 2> fields{};
+        std::array<uint32_t, 2> locked{};
+        std::array<bool, 2> held{};
+        for (size_t s = 0; s < 2; ++s) {
+            if (const auto& read = sample.seat[s]) fields[s] = &read->field, locked[s] = read->pose.lockedPairs, held[s] = read->placed && read->pose.operating;
+            const char* refused = memoryBaseRefused(int(s), fields[s], locked[s], held[s], readFrame);
+            why[s] = refused ? refused : "";
+        }
+        return useMemoryBases(fields, locked, held, readFrame);
     }
     // As the next pair of side s appears: the memory's field kept by useMemoryBases, read after the pair before it
     // locked, made the base of this one where the screen shows its twelve rows the same (a chain or garbage since: not).
@@ -341,8 +381,10 @@ public:
 #endif
             if (m.leftTill >= 0 && at >= m.leftTill) m.left = 0, m.leftTill = -1;
             undoFalseLock(s, at);
+            watchLanding(s, at);
             // (not only while the pair is in hand: a pair that splits is no longer seen as one while a piece falls)
             if (t.clear && m.known && m.followed < t.pairs - 1) find(s, at);
+            if ((m.lying || !t.clear) && m.landing.pair == t.pairs) m.landing.seen = at; // (a picture not read tells nothing of it)
             takeNotice(s, at);
         }
     }
@@ -454,10 +496,18 @@ private:
     };
     static Before before(const SideTrack& t) { return {t.pairs, t.colors, t.under}; }
 
+    // Side s runs no chain, so that what it sent is sure to fall: its pieces stand still, or it has a pair in hand, or its
+    // last pair has come to rest and makes none - neither read as still for some pictures.
+    bool chainOver(int s) const {
+        const SideModel& m = model[s];
+        return tracker.still(s) || (tracker.side[s].inHand && !m.running) || (m.known && m.landing.pair == tracker.side[s].pairs && !m.landing.chains);
+    }
+
     // The run of the other side (SideModel::run) is of the frame of the last reading; the AI is shown it at the frame `at`
     // its own side is of: played on to it as far as the game's frames alone decide it - its split, its landing, the
     // waves of its chain, garbage falling -, not into what the pictures have not shown yet (the garbage that falls after
-    // it, its columns and how much, and the pair after it): there it stays as in the frame before.
+    // it, its columns and how much, and the pair after it): there it stays as in the frame before, and how long ago that
+    // was is told with it (Observation::overdue).
     void complete(juraic::ai::Observation& o, int64_t at) const {
         for (int s = 0; s < 2; ++s) {
             juraic::Player& p = o.player[s];
@@ -468,16 +518,36 @@ private:
             p.field = withHidden(p.field, model[s].core.field); // (the 13th and 14th rows as the moves followed put them)
             const bool running = s != o.me && model[s].running;
             if (running) {
-                const juraic::Player run = runTo(model[s], at);
+                const juraic::Player run = runTo(model[s], at, o.overdue[s]);
                 // (garbage falling: its columns are the screen's - those of a row not filled are a guess in the run)
                 if (run.phase != juraic::Phase::Garbage) p.field = run.field;
                 p.phase = run.phase, p.wait = run.wait, p.chain = run.chain, p.wave = run.wave, p.placed = run.placed;
                 // (the points as they stand in that frame of the run: those of the waves still to come, and an all-clear
                 //  bonus its end gives, are not in them yet - Duel plays those waves on)
                 if (model[s].known) p.scoring = run.scoring;
+            } else if (s != o.me && p.phase != juraic::Phase::Control && landed(s)) {
+                // (its pair lies: the landing and the next pair counted from the picture it came to rest in, not from the
+                //  last in which its pieces read otherwise - observeWith -; one that makes a chain, not past the landing)
+                const SideModel::Landing& l = model[s].landing;
+                const int64_t shownAt = std::max(at, tracker.frame);
+                p.field = l.field;
+                if (l.chains) {
+                    const int left = tracker.timing.lockToCheck(l.split, l.lockY) - int(shownAt - l.since);
+                    p.phase = juraic::Phase::Land, p.wait = std::max(1, left), o.overdue[s] = p.wait - left;
+                } else {
+                    // (its split, its landing and the garbage that falls after it, in the frames of the game)
+                    SideModel m = model[s];
+                    m.lyingSince = l.since;
+                    startRun(m, m.core.scoring, tracker.frame, s);
+                    const juraic::Player run = m.running ? runTo(m, at, o.overdue[s]) : m.run;
+                    // (the garbage falling, or fallen: its columns are the screen's)
+                    if (run.field.f.count() > l.field.f.count()) p.field = withHidden(tracker.side[s].resting, run.field);
+                    if (byFrames(run.phase)) p.phase = run.phase, p.wait = run.wait, p.placed = run.placed;
+                    else p.phase = juraic::Phase::Next, p.wait = std::max(1, run.wait - int(shownAt - m.runAt));
+                }
             }
             p.incoming = {};
-            (tracker.still(1 - s) ? p.incoming.confirmed : p.incoming.pending) = notice[s];
+            (chainOver(1 - s) ? p.incoming.confirmed : p.incoming.pending) = notice[s];
             if (model[s].known && !running) p.scoring = model[s].core.scoring;
 #if JURAIC_REALGAME_MEMORY
             if(s==o.me && memoryCurrent_){
@@ -491,15 +561,19 @@ private:
     }
 
     // The run of `m` played on from its frame to the frame `at` (complete): only through the phases the game's frames
-    // alone decide. (Before its frame: as it is.)
-    juraic::Player runTo(const SideModel& m, int64_t at) const {
+    // alone decide. (Before its frame: as it is.) overdue: the frames it stopped before `at`.
+    juraic::Player runTo(const SideModel& m, int64_t at, int& overdue) const {
         juraic::Player run = m.run;
         const juraic::Tsumo none;
+        overdue = 0;
         for (int64_t g = m.runAt; g < at; ++g) {
             juraic::Player next = run;
             juraic::Incoming nobody;
             juraic::advancePlayer(next, nobody, 0, none, rules, tracker.timing, tracker.roundFrame(g));
-            if (!byFrames(next.phase)) break;
+            if (!byFrames(next.phase)) {
+                overdue = int(at - g);
+                break;
+            }
             run = next;
         }
         return run;
@@ -602,7 +676,8 @@ private:
         SideModel& m = model[s];
         // (one piece more when the other went into the 13th or 14th row, which the screen does not show)
         const int more = t.resting.f.count() - t.under.f.count();
-        if (more > 0 && contains(t.resting, t.under) && (m.restPair != t.pairs || m.restAt <= t.lastSeenAt)) m.restPair = t.pairs, m.restAt = at;
+        if (t.lastSeen.seen && t.lastSeenAt >= t.spawnedAt && !t.lastSeen.axisHidden && !t.lastSeen.childHidden) m.whole = t.lastSeen, m.wholeAt = t.lastSeenAt, m.wholePair = t.pairs;
+        if (more > 0 && contains(t.resting, t.under) && (m.restPair != t.pairs || (m.wholePair == t.pairs && m.restAt <= m.wholeAt))) m.restPair = t.pairs, m.restAt = at;
         // A pair last pictured with its axis above its child can turn and
         // cross a stack of twelve with both pieces hidden. A newly visible axis
         // just beyond the stack favors a split over a second turn into an
@@ -749,10 +824,9 @@ private:
             // kicked up): not one the pair seen whole in hand last cannot reach, a press a frame at most, by the frame a piece more
             // was first read at rest (the game's controller: its moves and turns as stepPair makes them). Not when it was
             // read at rest as it was seen: a pair seen standing, its axis in the 13th row, moved on there out of sight.
-            const int64_t budget = m.restPair == t.pairs ? m.restAt - t.lastSeenAt : -1;
-            if (found >= 0 && toldId < 0 && t.lastSeen.seen && !t.lastSeen.axisHidden && !t.lastSeen.childHidden && t.lastSeenAt >= t.spawnedAt &&
-                budget > 0 && budget <= PRESSES_MOST) {
-                const std::array<int, juraic::PLACEMENTS> steps = presses(t.lastSeen.at, base, tracker.timing);
+            const int64_t budget = m.restPair == t.pairs && m.wholePair == t.pairs ? m.restAt - m.wholeAt : -1;
+            if (found >= 0 && toldId < 0 && budget > 0 && budget <= PRESSES_MOST) {
+                const std::array<int, juraic::PLACEMENTS> steps = presses(m.whole.at, base, tracker.timing);
                 const auto reached = [&](int id) { return steps[size_t(id)] >= 0 && steps[size_t(id)] <= budget; };
                 if (!reached(found)) {
                     juraic::GameField was = foundOn;
@@ -771,6 +845,23 @@ private:
                 m.hiddenSplitSeenAt == t.lastSeenAt && juraic::placement(found).dir == juraic::UP &&
                 showsSeen(base, m.hiddenSplit, foundColors, on)) {
                 found = m.hiddenSplit, foundOn = on;
+            }
+            // (the columns whose hidden rows another placement of the pair, one it can have come to, would leave otherwise with the
+            //  twelve rows alike: a guess)
+            m.alike = 0;
+            if (found >= 0 && toldId < 0 && more == 1) {
+                const bool counted = budget > 0 && budget <= PRESSES_MOST;
+                const std::array<int, juraic::PLACEMENTS> steps = counted ? presses(m.whole.at, base, tracker.timing) : std::array<int, juraic::PLACEMENTS>{};
+                juraic::GameField put = foundOn;
+                juraic::place(put, juraic::placement(found), foundColors);
+                for (int id = 0; id < juraic::PLACEMENTS; ++id) {
+                    if (id == found || (counted && (steps[size_t(id)] < 0 || steps[size_t(id)] > budget)) || !showsSeen(base, id, foundColors, on)) continue;
+                    juraic::GameField other = on;
+                    juraic::place(other, juraic::placement(id), foundColors);
+                    if (!(seen.f == t.resting.f || contains(other, t.resting))) continue;
+                    for (int x = 0; x < juraic::W; ++x)
+                        if (put.f.get(x, 12) != other.f.get(x, 12) || put.row14[size_t(x)] != other.row14[size_t(x)]) m.alike |= uint8_t(1u << x);
+                }
             }
             if (found >= 0) take(s, foundOn, found, foundColors, was, at);
             else notLying(m);
@@ -791,7 +882,11 @@ private:
     void take(int s, const juraic::GameField& base, int id, juraic::Pair colors, bool was, int64_t at) {
         const SideTrack& t = tracker.side[s];
         SideModel& m = model[s];
-        if (!was) m.lyingSince = at;
+        SideModel::Landing& landing = m.landing;
+        const bool on = landing.pair == t.pairs && (was || at - landing.seen <= LANDING_LOST);
+        if (!on) landing.pair = t.pairs, landing.since = restedAt(m, base, juraic::placement(id), at);
+        landing.seen = at;
+        if (!was) m.lyingSince = landing.since;
         m.lying = true, m.index = t.pairs - 1, m.at = juraic::placement(id), m.colors = colors, m.base = base, m.with = t.resting;
         juraic::PlayerCore core = m.core;
         juraic::Incoming other{0, notice[1 - s]};
@@ -801,9 +896,42 @@ private:
         // (a placement that splits: its piece falls apart only after the pair has rested a while as it locked, which
         //  the screen shows as the pair lying - shown splitting from the frame it was found so)
         juraic::GameField after = m.base;
-        const bool splits = juraic::place(after, m.at, m.colors).split > 0;
+        const juraic::PlaceResult put = juraic::place(after, m.at, m.colors);
+        landing.field = after, landing.split = put.split, landing.lockY = put.lockY, landing.chains = r.chains > 0;
+        const bool splits = put.split > 0;
         if (splits && !(m.running && m.lyingRun && m.runId == id)) m.lyingRun = true, m.runId = id, startRun(m, m.core.scoring, at);
         else if (!splits) notLying(m, false);
+    }
+    // A pair in hand found lying at `p` over `base` in the picture `at`: the picture it came to rest in - before `at` when it
+    // came down half a cell a picture as it was last seen, over that placement, and had to be there by then.
+    static int64_t restedAt(const SideModel& m, const juraic::GameField& base, juraic::Placement p, int64_t at) {
+        const SideModel::Falling& f = m.fallingFrom;
+        if (f.pair != m.landing.pair || !f.fast) return at;
+        // (in the same columns: a pair of one colour is found either way round)
+        int ax, ah, cx, ch, h[juraic::W];
+        pairHalves(f.pose, ax, ah, cx, ch);
+        base.heights(h);
+        if (std::min(ax, cx) != std::min(int(p.x), p.childX()) || std::max(ax, cx) != std::max(int(p.x), p.childX())) return at;
+        const int halves = std::min(ah, ch) - 2 * std::max(h[ax], h[cx]);
+        return halves > 0 ? std::min(at, f.at + halves) : at;
+    }
+    // After each reading of side s, before the pair is looked for (find): the pair seen in the air.
+    void watchLanding(int s, int64_t at) {
+        const SideTrack& t = tracker.side[s];
+        SideModel& m = model[s];
+        if (m.lying || !t.inHand || !t.pair.seen || pairLying(t.pair, t.under)) return;
+        if (m.landing.pair == t.pairs) m.landing.pair = -1; // (lifted, or moved off what it lay on)
+        SideModel::Falling& f = m.fallingFrom;
+        const juraic::PairControl& now = t.pair.at;
+        const auto halves = [](const juraic::PairControl& p) { return 2 * p.y + (p.upper ? 1 : 0); };
+        f.fast = f.pair == t.pairs && at > f.at && halves(f.pose) - halves(now) == at - f.at;
+        f.pair = t.pairs, f.at = at, f.pose = now;
+    }
+    // The pair of side s lies, the pictures of its pieces squashed among them (SideModel::landing).
+    static constexpr int LANDING_LOST = 4; // (readings that show it not, in a row: two squashed, one of them left out)
+    bool landed(int s) const {
+        const SideModel& m = model[s];
+        return m.known && !m.running && m.landing.pair == tracker.side[s].pairs && tracker.frame - m.landing.seen <= LANDING_LOST;
     }
     // The pair before the new one of side s, never found, was put where the caller told (tell), out of sight: there it
     // leaves the twelve rows the screen shows as they were.
@@ -847,6 +975,7 @@ private:
             int last;
         };
         std::vector<Way> ways;
+        const bool toldLast = toldOf(s, last) != nullptr;
         const auto put = [&](auto& self, const juraic::GameField& on, int i, int id) -> void {
             if (i == n) {
                 if (fits(t.under, shown(on))) ways.push_back({on, id});
@@ -854,7 +983,7 @@ private:
             }
             for (int next = 0; next < juraic::PLACEMENTS; ++next) {
                 const juraic::Placement p = juraic::placement(next);
-                if (!fitsOn(on, p)) continue;
+                if (!fitsOn(on, p) || (!toldLast && !comesTo(on, p, m.unsure))) continue;
                 juraic::PlayerCore core = m.core;
                 juraic::Incoming other;
                 if (move(core, other, on, p, colors[i], at).chains) continue;
@@ -895,6 +1024,19 @@ private:
         juraic::GameField after = g;
         const juraic::PlaceResult r = juraic::place(after, p, juraic::Pair{1, 2});
         return r.axisY < juraic::ROW_14 && pieces(after) == pieces(g) + 2;
+    }
+    // A pair can come to lie at `p` on `g`: its axis never enters the 14th row, so that it is no higher than the 13th where the
+    // pair lies and in every column on the way there. (The columns `unsure` as high as they are read: twelve.)
+    static bool comesTo(const juraic::GameField& g, juraic::Placement p, uint8_t unsure) {
+        int h[juraic::W];
+        g.heights(h);
+        for (int x = 0; x < juraic::W; ++x)
+            if (unsure >> x & 1) h[x] = std::min(h[x], 12);
+        const int lies = p.dir == juraic::DOWN ? h[p.x] + 1 : std::max(h[p.x], h[p.childX()]);
+        if (lies >= juraic::ROW_14) return false;
+        for (int x = std::min(int(p.x), juraic::SPAWN_X); x <= std::max(int(p.x), juraic::SPAWN_X); ++x)
+            if (h[x] >= juraic::ROW_14) return false;
+        return true;
     }
     // The fewest presses (a move, a turn; PRESSES_MOST at most) in which a pair at `from` over `g` reaches each placement,
     // its moves and turns as the game's controller makes them (stepPair, detail::rotate: pushed aside, kicked up from the
@@ -948,16 +1090,17 @@ private:
     }
     // `run` begun for the pair of `m` put where it lay, from the frame it was found lying (with `scoring` before it), and
     // played on to the frame `at` of the clock.
-    void startRun(SideModel& m, const juraic::Scoring& scoring, int64_t at) const {
+    // (s: the side, when `m` is not its model itself)
+    void startRun(SideModel& m, const juraic::Scoring& scoring, int64_t at, int s = -1) const {
         juraic::Player& p = m.run;
         p = juraic::Player{};
         p.field = m.base, p.scoring = scoring;
         p.placed = juraic::place(p.field, m.at, m.colors);
-        const int split = tracker.timing.splitTime(p.placed.split);
+        const int split = tracker.timing.splitPhase(p.placed.split, 0);
         p.phase = split ? juraic::Phase::Split : juraic::Phase::Land;
         p.wait = split ? split : tracker.timing.landFrames + tracker.timing.checkFrames;
         m.running = true, m.runAt = m.lyingSince;
-        playOn(m, at);
+        playOn(m, at, s);
     }
 
     // A landing hidden by an animation can be identified later by the field the next pair appears over. Only a
@@ -1000,10 +1143,11 @@ private:
         juraic::GameField after = m.base;
         const bool splits = juraic::place(after, m.at, m.colors).split > 0 && !tracker.spawned[s];
         // (and the garbage that falls on it after its move)
-        const bool garbage = notice[s] > 0 && tracker.still(1 - s) && !tracker.spawned[s];
+        const bool garbage = notice[s] > 0 && chainOver(1 - s) && !tracker.spawned[s];
         m.running = (result.chains > 0 || splits || garbage) && m.lyingSince >= 0 && m.lyingSince <= at && m.followed != m.index;
         m.lyingRun = false;
         if (m.running) startRun(m, scoring, at);
+        m.unsure |= m.alike, m.alike = 0;
         m.followed = m.index, m.placed = m.at, m.chains = result.chains, m.lying = false, m.lyingSince = -1;
         ++placements;
         o.budget += result.sent;
@@ -1020,9 +1164,9 @@ private:
     int downGarbage(int points, int64_t at) const { return points / rules.rateAt(tracker.roundFrame(at)) + 1; }
     // The run of `m` played on to the frame `at` of the clock (no buttons): its split and landing, its chain, then the
     // garbage that falls on it; over as its next pair is due.
-    void playOn(SideModel& m, int64_t at) const {
+    void playOn(SideModel& m, int64_t at, int s = -1) const {
         const juraic::Tsumo none;
-        const int s = int(&m - model);
+        if (s < 0) s = int(&m - model);
         while (m.running && m.runAt < at) {
             juraic::Incoming nobody;
             juraic::advancePlayer(m.run, nobody, 0, none, rules, tracker.timing, tracker.roundFrame(m.runAt));
@@ -1030,7 +1174,7 @@ private:
             if (m.run.phase == juraic::Phase::Decide) {
                 // (the garbage of its notice falls as the game drops it, once the other side's chain is over - the columns
                 //  of a row not filled a guess)
-                m.run.incoming = {0, tracker.still(1 - s) ? notice[s] : 0};
+                m.run.incoming = {0, chainOver(1 - s) ? notice[s] : 0};
                 juraic::Rng guess(uint64_t(m.runAt), 0x6775657373);
                 juraic::PlayerEvents e;
                 juraic::settlePlayer(m.run, rules, tracker.timing, guess, e);

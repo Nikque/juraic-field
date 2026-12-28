@@ -862,6 +862,9 @@ struct SideTrack {
 // pair lies (Timing::fallOnGround): a pair that loses its ground steps down sooner than one that begins to fall then.
 // And a quick turn whose first press reached the game before the pair appeared leaves the axis where it is
 // (Timing::queuedTurnBelow).
+// (The frames themselves are those of the game: the picture of the frame n of the clock shows what the frame n - 1 has
+// made, and a pair to come in the frame before it can be moved. A pair seen come to rest is found lying in the picture
+// after that frame.)
 inline juraic::Timing realGameTiming() {
     juraic::Timing t;
     t.quickTurnLock = 7;
@@ -1738,7 +1741,8 @@ private:
 //
 // The other side (a guess from one picture and the frames counted since its pieces last changed): a pair in the air is
 // in play (Control) where it was seen last; a pair lying on the pieces may be locked already and is taken as locked;
-// pieces that have stood still since they changed are landing (Land) for Timing::landFrames, then wait for the next
+// pieces that have stood still since they changed are landing (Land) for Timing::landFrames and checkFrames - a landing
+// over before the frame `at`, ahead of the pictures, is told as overdue (Observation::overdue) -, then wait for the next
 // pair (Next); pieces that move are a chain that runs (Land, one frame, over every piece the picture shows let fall).
 // The garbage above a field waits for a chain when the other side moves, and falls after the next move when it stands
 // still.
@@ -1804,7 +1808,9 @@ inline void observeWith(const Tracker& t, int me, const juraic::Rules& rules, co
             const int since = int(t.frame - side.changedAt), ahead = int(std::max<int64_t>(0, at - t.frame));
             const int land = t.timing.lockToCheck(0, 0);
             p.phase = since < land ? Phase::Land : Phase::Next;
-            p.wait = since < land ? std::max(1, land - since - ahead) : std::max(1, land + t.timing.nextFrames - since - ahead);
+            const int left = (since < land ? land : land + t.timing.nextFrames) - since - ahead;
+            p.wait = std::max(1, left);
+            if (since < land) o.overdue[s] = p.wait - left;
         } else {
             p.field = fallenField(t.last.side[s]);
             p.phase = Phase::Land;
