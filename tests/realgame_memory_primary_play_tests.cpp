@@ -2378,6 +2378,8 @@ int main(int argc, char** argv) {
         check(ok && o.tsumo.count() == 3 + 3 + int(LISTED_SHOWN14) && o.tsumo.pair(13).child == Cell(3), "the pairs beyond the window not read for a while: those read before are still shown");
         primaryListedPairs14 = false, ok = feed(false);
         check(ok && o.tsumo.known(6) && !o.tsumo.known(7) && !o.tsumo.known(13), "the reading of the pairs beyond the window switched off: those only it had shown are forgotten");
+        listed = true, ok = feed(false);
+        check(ok && o.tsumo.known(6) && !o.tsumo.known(7), "... and those of a sample read before that are not taken up again");
     }
     {
         // Garbage on its way down: counted by the game in the field and above it no more, not in the board yet - shown
@@ -2434,6 +2436,7 @@ int main(int argc, char** argv) {
         sample.generation = 1;
         sample.seat[0] = seatOf(0, 500, 4, true, pairs);
         sample.seat[1] = seatOf(1, 500, 4, true, pairs);
+        primaryGarbageRandom14 = true;
         for (auto& seat : sample.seat) seat->garbageRandom = uint32_t(0xc5d95c6b), seat->garbageCursor = uint8_t(0);
         const std::array<uint8_t, W> expected{4, 5, 2, 1, 0, 3};
         const std::array<int, 2> notice{};
@@ -2465,6 +2468,7 @@ int main(int argc, char** argv) {
         ++sample.seat[1]->pose.count108;
         check(seen.observe(sample, 1, notice, o) && !o.nextGarbageOrder[0] && o.nextGarbageOrder[1],
               "a missing seat cannot reuse its old order");
+        primaryGarbageRandom14 = false;
         ai::observe(Round{}, 0, o);
         check(!o.nextGarbageOrder[0] && !o.nextGarbageOrder[1], "an internal round clears any order from memory");
     }

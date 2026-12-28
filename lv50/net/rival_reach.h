@@ -18,11 +18,10 @@ namespace juraic::net::env {
 // この局の、相手の手の遅れ（lateBy）の数え。
 struct Lates {
     static constexpr int MOST = 96; // 道の表の一番遅い手（WaySearch::LATEST）より長い
-    std::array<uint8_t, MOST> count{};
+    std::array<uint16_t, MOST> count{};
     int pairs = 0;
     void add(int late) {
-        uint8_t& n = count[size_t(std::clamp(late, 0, MOST - 1))];
-        n = uint8_t(std::min(n + 1, 255)), ++pairs;
+        ++count[size_t(std::clamp(late, 0, MOST - 1))], ++pairs;
     }
     float share(int late) const {
         if (late <= 0) return 1;

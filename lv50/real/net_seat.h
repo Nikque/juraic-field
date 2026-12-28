@@ -103,6 +103,8 @@ struct WorldSource {
     virtual Fed fed() const { return {}; }
     // 作り直しが続いて当てにならない（実機の作り手が使う）。
     virtual bool broken() const { return false; }
+    // 世界に入れていた事（追加の読み取りで知った物）を捨てた回数。増えたら、それを使って読んだ木と答えも捨てる。
+    virtual uint32_t forgot() const { return 0; }
 };
 
 // 対戦器の観測から（net/net_agent.h の NetAgent と同じ作り方）。
@@ -671,6 +673,7 @@ public:
         uint64_t mixed = seed * 0x9E3779B97F4A7C15ull + uint64_t(seatIndex);
         room_->seed(splitmix64(mixed)); // 局ごとの引き方
         config_.source->startRound(seatIndex, seed);
+        forgot_ = config_.source->forgot();
         std::lock_guard<std::mutex> g(config_.stats->lock);
         ++config_.stats->rounds;
     }
@@ -687,6 +690,7 @@ public:
             if (config_.steerMicros > 0) filledFrame(o), steerOn(o);
             prepare(o);
             if (!refused_) {
+                if (const uint32_t now = config_.source->forgot(); now != forgot_) forgot_ = now, forgetSeen();
                 read(); // （根を替える前に、いまの根の深い控えを受け取る）
                 probe(1);
                 config_.source->watch(o, *setup_);
@@ -1222,13 +1226,13 @@ private:
         const auto begin = Clock::now();
         const bool sure = last_.certain(w, me, config_.calmSteps, config_.stoppedClock ? 0 : config_.calmMicros);
         unsigned moves = 0;
+        Pair pairs[3]{};
         if (sure) {
-            Pair pairs[3];
             int count = 0;
             for (const int first = p.nextPair - 1; count < 3 && first + count < w.known; ++count) pairs[count] = pairAt(w, first + count);
             if (count) moves = plainMoves(p.field, quietMoves(p.field, pairs, count, reachableMoves(p.field, legal, setup_->timing, setup_->rules.speedPercent)));
         }
-        if (moves) calmPair_ = p.nextPair - 1, calmMoves_ = moves, calmField_ = p.field, calmMark_ = 1;
+        if (moves) calmPair_ = p.nextPair - 1, calmMoves_ = moves, calmField_ = p.field, calmHand_ = pairs[0], calmMark_ = 1;
         const int64_t us = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - begin).count();
         std::lock_guard<std::mutex> g(config_.stats->lock);
         Stats& s = *config_.stats;
@@ -1246,8 +1250,11 @@ private:
         return other;
     }
     // p のいまの組に使ってよい手：消えない手だけから選ぶ組ならその手、ほかは usual のまま。
+    // （判じた後に、自分に向かうおじゃまが見えたか、組の色が読み直されたら、判じの元が違っていた。その組も、ふつうに選ぶ）
     unsigned openMoves(const Player& p, unsigned usual) const {
-        return calmPair_ >= 0 && calmPair_ == pairOf(p) && p.field == calmField_ ? calmMoves_ : usual;
+        const bool same = calmPair_ >= 0 && calmPair_ == pairOf(p) && p.field == calmField_ && !p.incoming.total() &&
+                          (p.phase != Phase::Control || (p.colors.axis == calmHand_.axis && p.colors.child == calmHand_.child));
+        return same ? calmMoves_ : usual;
     }
 
     // 同じ標本からの作り直しを1回だけ許す。例外は戻す合図に残し、壊れた途中結果は渡さない。
@@ -1343,6 +1350,15 @@ private:
         root.world = w, root.seat = me;
         config_.source->rival(root);
         return true;
+    }
+
+    // 世界に入れていた事が捨てられた：それで読んだ木・控えの答え・先読みを捨てる。根は、このフレームの姿から渡し直す（aim）。決めた手はそのまま。
+    void forgetSeen() {
+        ++game_, room_->clear(), held_.drop();
+        signature_ = ticket_ = olderSign_ = olderTicket_ = 0, olderIncoming_ = 0, olderStale_ = false;
+        foreseen_ = postedMark_ = room::Mark{}, foreseenIncoming_ = 0, comparedPair_ = -1, comparedStage_ = 0;
+        postedRival_.reset(), postedAhead_ = false, postedBehind_ = 0;
+        aheadValid_ = aheadAgain_ = pendingValid_ = reading_ = false;
     }
 
     void post(const Root& root, bool more = true) { // more：先読みの姿があれば付ける
@@ -1897,11 +1913,12 @@ private:
     LastMoves last_;                                                // 相手の窒息が決まっているかの判じ
     int calmPair_ = -1, calmMark_ = 0;                              // 何も消えない手だけから選ぶ組（-1：無い）、記録に残す印（PairLog::calm）
     float answerValue_ = 0;                                         // 最後に使った答えの勝率
+    Pair calmHand_{};                                               // その組
     unsigned calmMoves_ = 0;                                        // その手（ビット）と、その時の自席の盤
     GameField calmField_;
     Way way_{};                                                     // 空中で替えた手の実際の時刻（wayPair_ の組）
     size_t checked_ = 0;                                            // 両席の列を比べ終えた組数
-    uint32_t game_ = 0, fallback_ = 0;
+    uint32_t game_ = 0, fallback_ = 0, forgot_ = 0; // forgot_：最後に見た WorldSource::forgot
     uint64_t signature_ = 0, ticket_ = 0, errorsAtStart_ = 0;
     int64_t thirdAt_ = -1;
     int next_[PLACEMENTS]{}, nextCount_ = 0; // 決めた時の控えの手（よい順。chosenPair_ の組）

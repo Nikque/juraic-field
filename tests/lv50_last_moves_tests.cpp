@@ -364,6 +364,16 @@ void byHand() {
     CHECK(seat::plainMoves(high, 1u << 2) == 1u << 2);
 }
 
+// The placements the seat has open for a pair (NetSeat has no way to ask for them).
+struct OpenMoves {
+    using Type = unsigned (seat::NetSeat::*)(const Player&, unsigned) const;
+    friend Type member(OpenMoves);
+};
+template <class Tag, typename Tag::Type M> struct Open {
+    friend typename Tag::Type member(Tag) { return M; }
+};
+template struct Open<OpenMoves, &seat::NetSeat::openMoves>;
+
 // Rounds of the engine played by the seat itself, its tree with an evaluator of no network and a fixed amount to read.
 struct Seen {
     std::vector<int> moves, calm;
@@ -371,6 +381,7 @@ struct Seen {
     int cleared = 0, kept = 0, turned = 0; // pairs that cleared something though the other player was lost; pairs kept to; other moves for it
     bool died = false;
     int64_t judged = 0; // pairs for which it was worked out whether the other player is lost
+    int let = 0;        // frames in which a pair kept to what clears nothing, and would not with garbage on its way or as another pair
     int floating = 0;   // pairs that appeared with a piece left in the 14th row above a gap
 };
 // floating: fields with a piece left in the 14th row above a gap, as a chain leaves it. line: the win chance from which on it is
@@ -421,6 +432,15 @@ Seen round(uint64_t seed, bool lost, bool calmEnd, bool floating = false, float 
         ai::observe(r, ME, seen);
         out.floating += seen.self().phase == Phase::Next && seen.self().wait == 1 && env::floatingColumns(seen.self().field);
         uint8_t buttons[2] = {agent.frame(seen), 0};
+        if (const Player& mine = seen.self(); mine.phase == Phase::Control && !agent.stats()->log.empty() && agent.stats()->log.back().calm && int(agent.stats()->log.back().pair) == mine.nextPair - 1) {
+            const auto open = [&](const Player& q) { return (agent.*member(OpenMoves{}))(q, ~0u); };
+            Player struck = mine, other = mine;
+            struck.incoming.confirmed += 6, other.colors.axis = Cell(mine.colors.axis % 4 + 1);
+            if (!mine.incoming.total() && open(mine) != ~0u) {
+                ++out.let;
+                CHECK(open(struck) == ~0u && open(other) == ~0u);
+            }
+        }
         const Player& p = r.player[HIM];
         if (p.phase == Phase::Control || (p.phase == Phase::Next && p.wait == 1 && !p.field.dead())) {
             if (p.phase == Phase::Next) { // (one of the placements at random, after a while)
@@ -455,13 +475,13 @@ Seen round(uint64_t seed, bool lost, bool calmEnd, bool floating = false, float 
     return out;
 }
 void seats(int count) {
-    int kept = 0, turned = 0, same = 0, open = 0;
+    int kept = 0, turned = 0, same = 0, open = 0, let = 0;
     int64_t judged = 0;
     for (int k = 0; k < count; ++k) {
         const uint64_t seed = 100 + uint64_t(k);
         const Seen on = round(seed, true, true), off = round(seed, true, false);
         CHECK(on.cleared == 0 && !on.died);
-        kept += on.kept, turned += on.turned, judged += on.judged;
+        kept += on.kept, turned += on.turned, judged += on.judged, let += on.let;
         CHECK(off.kept == 0 && off.judged == 0);
         // Below the line nothing is worked out, and the round is that of the seat without it.
         const Seen below = round(seed, true, true, false, 2);
@@ -477,7 +497,7 @@ void seats(int count) {
         }
     }
     std::printf("%d rounds with the other player lost: %d pairs that clear nothing, %d of them another move than without it; %d of %d other rounds with the same buttons\n", count, kept, turned, same, open);
-    CHECK(judged > count && kept > count && turned > count / 4 && open > count / 2);
+    CHECK(let > count && judged > count && kept > count && turned > count / 4 && open > count / 2);
 }
 // The table has the ways of the fields with a piece left in the 14th row as well: none is searched for while rounds are played.
 void floats(int count) {

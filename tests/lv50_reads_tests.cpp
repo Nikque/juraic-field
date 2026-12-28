@@ -4,7 +4,8 @@
 // the columns the random state of each seat gives, and every root of the tree, and every position whose answer is read
 // before the pair is there, must have the pairs and the orders of the engine, and no placement of the other player over later
 // than it is. Once with the counter of the other seat
-// behind the own one. With the reads off, nothing of them may be there.
+// behind the own one. With the reads off, nothing of them may be there: from the frame on in which they are switched off as well,
+// though a sample read before that comes after it and the next one has one seat only.
 //
 //   lv50_reads_tests <the folder lv50>
 #include "play/lv50_engine.h"
@@ -93,7 +94,7 @@ struct Truth {
     }
 } truth;
 struct Seen {
-    int roots = 0, beyond = 0, own = 0, other = 0, views = 0, ownViews = 0, falls = 0, foreseen = 0, air = 0, now = 0, nowHeld = 0;
+    int roots = 0, beyond = 0, own = 0, other = 0, views = 0, ownViews = 0, falls = 0, foreseen = 0, air = 0, now = 0, nowHeld = 0, off = 0, offAir = 0, anew = 0;
 };
 
 class Source final : public real::RealSource {
@@ -141,6 +142,14 @@ public:
         std::array<int64_t, PLACEMENTS> check;
     };
     std::vector<Now> nows;
+    void watch(const ai::Observation& o, const Setup& setup) override {
+        RealSource::watch(o, setup);
+        if (reads_) return;
+        const int window = std::max(o.player[0].nextPair, o.player[1].nextPair) + 3;
+        CHECK(!o.nextGarbageOrder[0] && !o.nextGarbageOrder[1] && o.tsumo.count() <= window && (!o.ownTsumo || o.tsumo1.count() <= window));
+    }
+    void off() { reads_ = false, boards.clear(), nows.clear(); }
+    bool reading() const { return reads_; }
 
 private:
     bool reads_;
@@ -158,7 +167,8 @@ GameField loaded(Rng& rng, const std::array<Cell, MAX_COLORS>& palette) {
     return f;
 }
 
-void playRound(uint64_t seed, bool reads, int lag, Seen& seen) {
+// off: the frame in which the reads are switched off (-1: they are not); gap: no sample comes in that frame.
+void playRound(uint64_t seed, bool reads, int lag, Seen& seen, int off = -1, bool gap = false) {
     Rng rng(seed, 0x7265616473);
     seat::Config config;
     std::string error;
@@ -193,6 +203,8 @@ void playRound(uint64_t seed, bool reads, int lag, Seen& seen) {
     for (Columns& c : truth.now) c = {uint32_t(rng.next()), uint8_t(rng.below(W))};
     Columns shown[2] = {truth.now[0], truth.now[1]};
     std::deque<PrimarySeat14> late;
+    const auto switchOff = [&] { primaryListedPairs14 = false, primaryGarbageRandom14 = false, primaryInputSeat14 = -1, source->off(); };
+    uint8_t held14 = 0;
     const auto frame = [&](PrimarySample14 s) {
         for (int i = 0; i < 2; ++i) {
             PrimarySeat14& one = *s.seat[size_t(i)];
@@ -205,6 +217,8 @@ void playRound(uint64_t seed, bool reads, int lag, Seen& seen) {
         late.push_back(*s.seat[0]);
         while (int(late.size()) > lag + 1) late.pop_front();
         s.seat[0] = late.front();
+        if (off >= 0 && game.r.frame == off) switchOff(); // (this sample was read before)
+        if (off >= 0 && !gap && game.r.frame == off + 1) reads = false, s.seat[0].reset();
         source->feed(s);
         return player->frame(s, {game.r.player[0].incoming.shown(), game.r.player[1].incoming.shown()});
     };
@@ -215,15 +229,33 @@ void playRound(uint64_t seed, bool reads, int lag, Seen& seen) {
     uint32_t puts = 0; // ... where it was put (the placements that leave the same field)
     int put = -1;      // ... its number, until its landing is over
     while (game.r.state == RoundState::Playing && game.r.frame < 1500) {
-        const uint8_t sent = frame(game.sample());
-        if (agent.*member(NextValid{})) {
+        const uint64_t clears = agent.room().counts().clears, posts = agent.room().counts().posts;
+        const bool missed = gap && game.r.frame == off;
+        if (missed) switchOff(), reads = false;
+        const uint8_t sent = missed ? held14 : frame(game.sample());
+        held14 = sent;
+        if (off >= 0 && game.r.frame >= off + gap) {
+            CHECK(source->realWorld().knownPairs() <= std::max(game.r.player[0].nextPair, game.r.player[1].nextPair) + 3);
+            if (game.r.frame == off + gap) {
+                // What was read with them is gone: the tree, and the answers. The root is handed over anew at once where a pair is in the hands.
+                ++seen.off, seen.offAir += mine.phase == Phase::Control;
+                CHECK(agent.room().counts().clears == clears + 1);
+                if (mine.phase == Phase::Control) CHECK(agent.room().counts().posts > posts);
+            }
+            net::room::Answer a;
+            if (seen.anew < seen.off && agent.room().latest(a) == net::room::Match::Current && a.count > 0) {
+                ++seen.anew;
+                CHECK(gap || a.carried == 0); // (with a gap the seat is shown two frames at once: a second root may go on from the first)
+            }
+        }
+        if (!missed && agent.*member(NextValid{})) {
             const View& v = agent.*member(NextView{});
             const int more = v.pub.player[ME].fallen - truth.fallen[ME], fallen = v.pub.player[0].fallen - truth.fallen[0];
             ++seen.views;
-            if (reads) CHECK(v.aheadCount == View::AHEAD || v.pub.player[ME].nextPair <= 2); // (nothing is read before the first pair)
+            if (source->reading()) CHECK(v.aheadCount == View::AHEAD || v.pub.player[ME].nextPair <= 2); // (nothing is read before the first pair)
             else CHECK(!v.order && !v.opOrder && !v.aheadCount);
             // (the board of the pair to come, with garbage on it that has not fallen yet)
-            if (reads && more % W != 0 && game.r.player[0].moves == v.pub.player[0].moves) source->boards.push_back({v.pub.player[ME].nextPair, v.pub.player[ME].field, game.r.player[0].moves});
+            if (source->reading() && more % W != 0 && game.r.player[0].moves == v.pub.player[0].moves) source->boards.push_back({v.pub.player[ME].nextPair, v.pub.player[ME].field, game.r.player[0].moves});
             if (v.order && more >= 0) {
                 ++seen.ownViews;
                 CHECK(*v.order == truth.next(ME, more));
@@ -353,6 +385,19 @@ int main(int argc, char** argv) {
         }
         CHECK(!reads || foreseen > 0);
     }
+    {
+        Seen seen;
+        for (int k = 0; k < 16; ++k) {
+            primaryListedPairs14 = true, primaryGarbageRandom14 = true, primaryInputSeat14 = 1 - ME;
+            playRound(uint64_t(100 + k), true, k % 2, seen, 150 + 37 * k, k % 3 == 2);
+        }
+        std::printf("switched off in %d rounds (%d with a pair in the hands): the tree begun anew, %d first answers after it\n", seen.off, seen.offAir, seen.anew);
+        CHECK(seen.off == 16 && seen.offAir > 2 && seen.offAir < 16 && seen.anew == 16);
+    }
+    // More pairs over late than a byte counts.
+    env::Lates many;
+    for (int k = 0; k < 300; ++k) many.add(1);
+    CHECK(many.share(1) == (0.5f + 300) / 301 && many.share(2) == (1.0f / 3) / 301);
     std::printf(failures ? "FAILED %d\n" : "ok\n", failures);
     return failures ? 1 : 0;
 }

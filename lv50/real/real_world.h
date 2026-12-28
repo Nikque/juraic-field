@@ -231,6 +231,7 @@ public:
         watch(s);
         if (!inRound(s)) return step.playing = ready(), step;
         if (live_ && over_) over_ = false, lost_ = true; // （終わりの印が、局の途中で外れて読めただけだった。今の姿から作り直す）
+        askReads(step);
         clash_ = same_ = listBad_ = false;
         for (int i = 0; i < 2; ++i)
             if (s.seat[size_t(i)]) take(i, *s.seat[size_t(i)], step);
@@ -285,6 +286,8 @@ public:
         const auto& f = track_[size_t(seat)].pair;
         return pair >= 0 && size_t(pair) < f.size() ? &f[size_t(pair)] : nullptr;
     }
+    // 追加の読み取りで知った物を捨てた回数（切られた・先の組の読み違いが直った）。減らない。増えたら、それで読んだ木も捨てる。
+    uint32_t forgot() const { return forgot_; }
     int pairInPlay(int seat) const { return track_[size_t(seat)].pairs; }
     // World w の席 seat に次に降る端数の列の順。読めた後に、w の中でもう降っていれば、無い。
     std::optional<std::array<uint8_t, W>> comingOrder(const World& w, int seat) const {
@@ -475,6 +478,8 @@ private:
     std::array<std::vector<Own>, 2> own_;
     int clashes_ = 0; // 両席の組が違った標本の続き（2つで separate_。合った標本で戻る）
     bool clash_ = false, same_ = false, listBad_ = false; // この標本で：違った・合った・先の列を捨てた
+    bool listedOn_ = false, randomOn_ = false, inputOn_ = false; // 追加の読み取りの設定（最後の標本で見た物）
+    uint32_t forgot_ = 0;
     bool listedSome_ = false; // 先の列だけで知った組を持っているかもしれない
     bool separate_ = false, network_ = false, live_ = false, over_ = false, joined_ = false, lost_ = false;
     uint64_t generation_ = 0;
@@ -615,9 +620,20 @@ private:
     }
     void dropListed(Step& step) {
         listBad_ = step.pairs = true;
+        bool some = false;
         for (uint8_t& known : learned_)
-            if (known == 1) known = 0;
-        colour_ = {};
+            if (known == 1) known = 0, some = true;
+        colour_ = {}, forgot_ += some;
+    }
+    // 追加の読み取りの設定を、標本ごとに1回見る。切られていたら、それで知った物を両席とも忘れる（この標本が、切る前に読んだ物でも、片席が抜けていても）。
+    void askReads(Step& step) {
+        listedOn_ = play::realgame::primaryListedPairs14.load(std::memory_order_relaxed), randomOn_ = play::realgame::primaryGarbageRandom14.load(std::memory_order_relaxed);
+        const bool input = play::realgame::primaryInputSeat14.load(std::memory_order_relaxed) == 1 - me_;
+        if (!listedOn_ && listedSome_) dropListed(step), listedSome_ = false;
+        bool some = std::exchange(inputOn_, input) && !input;
+        for (Track& t : track_)
+            if (!randomOn_ && t.orderFor >= 0) t.at(t.orderFor).coming.reset(), t.orderFor = -1, some = true;
+        forgot_ += some;
     }
     // 見えている組の数：両席の「いまの組」の小さい方から、抜けなく分かっている所まで。
     // （途中から入った局では、両席の番号の間に見ていない組が残る。そこから先は、見えていない組として扱う）
@@ -638,8 +654,6 @@ private:
         const int64_t was = t.tick;
         GameField field;
         const PrimaryObserver14::Hidden fallen = PrimaryObserver14::withFallen(seat, field, &t.fall);
-        // 先の列の読み取りを切った：それだけで知った組を忘れる（設定そのものを見る。読めなかった標本では忘れない）
-        if (listedSome_ && !play::realgame::primaryListedPairs14.load(std::memory_order_relaxed)) dropListed(step), listedSome_ = false;
         // 見えている組
         if (!p.operating && !p.lockedPairs) {
             if (seat.windowKnown) {
@@ -654,7 +668,7 @@ private:
             if (seat.placed) learn(i, pairs, {Cell(p.currentColors[0]), Cell(p.currentColors[1])}, true, step);
             if (seat.pairsKnown) learn(i, pairs + 1, seat.pairs[1], true, step), learn(i, pairs + 2, seat.pairs[2], true, step);
             // （先の組の読み取りが入の時だけ、標本に入っている。木に見せる数は、席の seeMore が決める）
-            if (seat.pairsKnown && seat.listedKnown)
+            if (seat.pairsKnown && seat.listedKnown && listedOn_)
                 for (size_t k = 0; k < seat.listed.size(); ++k) learn(i, pairs + 3 + int(k), seat.listed[k], false, step);
         }
         // 置いた
@@ -736,9 +750,7 @@ private:
             }
         }
         // 次に降る列の順：着地の終わりの標本までは、これから降る分の物。降り始めの標本から、その次の分の物（実機の記録：243回の降りの全部）
-        if (!play::realgame::primaryGarbageRandom14.load(std::memory_order_relaxed)) {
-            if (t.orderFor >= 0) t.at(t.orderFor).coming.reset(), t.orderFor = -1;
-        } else if (seat.garbageRandom && seat.garbageCursor) {
+        if (randomOn_ && seat.garbageRandom && seat.garbageCursor) {
             const PairFact* f = p.operating ? nullptr : fact(i, pairs - 1);
             const bool after = p.operating || !f || f->fellAt >= 0; // pairs - 1 番の組の後の降りは、もう済んだ（か、始まっている）
             if (after || p.phase != 10) {

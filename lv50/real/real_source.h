@@ -116,6 +116,7 @@ public:
         return real_.holding(other) ? int(std::clamp<int64_t>(shownAt() - real_.tick(other), 0, 600)) : 0;
     }
     bool broken() const override { return broken_; }
+    uint32_t forgot() const override { return real_.forgot(); }
     Fed fed() const override { return {stats.feeds, real_.tick(real_.me())}; }
 
     SourceStats stats;

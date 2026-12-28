@@ -327,7 +327,8 @@ public:
             reset();
             kept_ = {}, begun_ = true, generation_ = s.generation, fresh_ = true, overNetwork = s.overNetwork;
         }
-        if (listedSome_ && !primaryListedPairs14.load(std::memory_order_relaxed)) forgetListed();
+        const bool listedOn = primaryListedPairs14.load(std::memory_order_relaxed), randomOn = primaryGarbageRandom14.load(std::memory_order_relaxed);
+        if (listedSome_ && !listedOn) forgetListed();
         const int64_t tickWas = tick_; // (the own counter of the sample before)
         tick_ = tick;
         // The seats: one not read in this sample (it changed between its two reads) is taken as it was last read, for
@@ -338,6 +339,9 @@ public:
             if (s.seat[i]) kept_[i] = s.seat[i], keptAt_[i] = tick;
             else if (!kept_[i] || tick < keptAt_[i] || tick - keptAt_[i] > STALE) return false;
             else stale[i] = true;
+            // (a reading switched off: nor is what was read before it was, in this sample or in the one a seat is kept from)
+            if (!listedOn) kept_[i]->listedKnown = false;
+            if (!randomOn) kept_[i]->garbageRandom.reset();
             seats[i] = &*kept_[i];
         }
         bool back = false;
@@ -1660,6 +1664,14 @@ private:
     // The frame after the one shown last, as the engine has it: the own side played on with the buttons sent for it.
     juraic::ai::Observation between() const {
         juraic::ai::Observation o = shown_;
+        // (a reading switched off since then: what it alone had told is not shown again)
+        if (!primaryGarbageRandom14.load(std::memory_order_relaxed)) o.nextGarbageOrder = {};
+        if (!primaryListedPairs14.load(std::memory_order_relaxed)) {
+            int window = 0;
+            for (int i = 0; i < o.players && i < 2; ++i) window = std::max(window, o.player[i].nextPair + (o.player[i].phase == juraic::Phase::Control ? 2 : 3));
+            for (auto* list : {&o.tsumo, &o.tsumo1})
+                if (int(list->pairs.size()) > window) list->pairs.resize(size_t(window));
+        }
         // (the own seat's busy frames a frame further on: over the frame after the one of the check)
         if (int &busy = o.busyLeft[o.me], &overdue = o.overdue[o.me]; busy > 1) --busy;
         else if (busy && !overdue) overdue = 1;

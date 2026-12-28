@@ -520,7 +520,7 @@ void searchTops(const Part& base, const Pushes& pushes, Part& t, int threads) {
                 }
                 const uint16_t code = base.codes[board];
                 if (!code || *std::max_element(h, h + W) < SPAWN_Y) continue; // (no pair gets up to the 13th row)
-                const WayTable::Values& v = t.values[code];
+                const WayTable::Values& v = base.values[code]; // (t.values begins with the same, and grows as the threads find ways)
                 const GameField field = route::boardOf(board, route::STATES);
                 const detail::Cells cells(field);
                 PairControl p = born;
