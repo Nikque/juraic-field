@@ -164,9 +164,182 @@ void readWrong(const Shown& shown, Wrong wrong, uint64_t seed, WrongCount& n) {
     }
 }
 
+// Full-column emptyDrop timing must not be used when row-14-full columns cannot absorb all missing pieces,
+// or when a sample gap leaves it ambiguous whether pieces vanished on an open row-13 column.
+bool testFallNextEmptyDrop() {
+    const Timing timing = primaryTiming14(true);
+    const std::array<Pair, 3> pairs{{{Cell(1), Cell(2)}, {Cell(3), Cell(4)}, {Cell(2), Cell(3)}}};
+    auto makeSeat = [&](int seat, uint32_t tick, uint32_t locked, bool operating, uint32_t phase, bool active,
+                        const GameField& field, int confirmed) {
+        PrimarySeat14 s;
+        s.pose.seat = seat;
+        s.pose.count108 = tick;
+        s.pose.fieldState = 1, s.pose.playerState = 1;
+        s.pose.lockedPairs = locked;
+        s.pose.operating = operating ? 1 : 0;
+        s.pose.fieldActive = active ? 1 : 0;
+        s.pose.phase = phase;
+        s.field = field;
+        s.placed = operating;
+        s.pairsKnown = operating;
+        if (operating) s.pairs = pairs, s.pose.currentColors = {int(pairs[0].axis), int(pairs[0].child)};
+        else s.windowKnown = true, s.window = pairs;
+        s.counted = s.columnsKnown = s.trayKnown = true;
+        s.trayConfirmed = confirmed;
+        s.pieces = s.garbagePieces = 0;
+        for (int x = 0; x < W; ++x) {
+            int col = field.row14[size_t(x)] != EMPTY ? 1 : 0;
+            for (int y = 0; y < 13; ++y) {
+                const Cell c = field.f.get(x, y);
+                if (c != EMPTY) ++col, s.garbagePieces += c == GARBAGE;
+            }
+            if (field.row14[size_t(x)] == GARBAGE) ++s.garbagePieces;
+            s.columnPieces[size_t(x)] = uint8_t(col);
+            s.pieces += col;
+        }
+        return s;
+    };
+    auto buildField = [](int full14Cols, int open13Cols) {
+        GameField g;
+        for (int x = 0; x < full14Cols + open13Cols; ++x) {
+            for (int y = 0; y < 13; ++y) g.f.set(x, y, Cell(1 + (x + y) % 2));
+            if (x < full14Cols) g.row14[size_t(x)] = Cell(3);
+        }
+        return g;
+    };
+    auto runCase = [&](int full14Cols, int open13Cols, int taken, uint32_t gap) -> int64_t {
+        juraic::net::real::RealWorld world(1, true, true);
+        const GameField before = buildField(full14Cols, open13Cols);
+        GameField after = before;
+        // Put one harmless piece in column 5 (height 0 -> 2) so pair 0 is solved.
+        after.f.set(5, 0, pairs[0].axis), after.f.set(5, 1, pairs[0].child);
+        auto step = [&](uint32_t tick, uint32_t locked, bool op, uint32_t phase, bool active, const GameField& f, int conf) {
+            PrimarySample14 sample;
+            sample.generation = 1, sample.serial = tick;
+            sample.seat[0] = makeSeat(0, tick, 0, true, 0, false, GameField{}, 0);
+            sample.seat[1] = makeSeat(1, tick, locked, op, phase, active, f, conf);
+            world.feed(sample);
+        };
+        step(10, 0, true, 0, false, before, taken);
+        step(11, 1, false, 0, true, after, taken);
+        step(12, 1, false, 8, true, after, taken);
+        step(13 + gap, 1, false, 10, true, after, 0);
+        const auto* pf = world.fact(1, 0);
+        return pf ? pf->next : -2;
+    };
+    bool ok = true;
+    auto expect = [&](const char* name, int64_t got, int64_t want) {
+        if (got != want) {
+            std::printf("FAILED %s: got %lld, want %lld\n", name, (long long)got, (long long)want);
+            ok = false;
+        }
+    };
+    // 0 full14 columns, 1 open13 column, taken=1, gapped: cannot use emptyDrop -> -1.
+    expect("fallNext: open13 only gapped", runCase(0, 1, 1, 20), -1);
+    // 1 full14 column, 1 open13 column, taken=2: full14 can absorb at most 1 -> -1.
+    expect("fallNext: full14 insufficient for taken=2", runCase(1, 1, 2, 0), -1);
+    // 1 full14 column, 1 open13 column, taken=1, gapped: ambiguous whether piece vanished on open13 -> -1.
+    expect("fallNext: full14+open13 gapped ambiguous", runCase(1, 1, 1, 20), -1);
+    // 1 full14 column, 1 open13 column, taken=1, no gap: open13 would show in columnPieces, so emptyDrop applies.
+    expect("fallNext: full14+open13 no gap uses emptyDrop", runCase(1, 1, 1, 0), 13 - 2 + timing.emptyDrop[1] + timing.nextFrames);
+    // 2 full14 columns, 0 open13 columns, taken=2, gapped: only full14 can have hidden pieces -> emptyDrop applies.
+    expect("fallNext: full14 only gapped uses emptyDrop", runCase(2, 0, 2, 5), 13 - 2 + timing.emptyDrop[2] + timing.nextFrames);
+    return ok;
+}
+
+// Only columns whose 14th row is full after the counted pieces can hide an extra piece in fallOrder.
+bool testFallOrderHiddenRow14() {
+    const std::array<Pair, 3> pairs{{{Cell(1), Cell(2)}, {Cell(3), Cell(4)}, {Cell(2), Cell(3)}}};
+    auto makeSeat = [&](int seat, uint32_t tick, uint32_t locked, bool operating, uint32_t phase, bool active,
+                        const GameField& field, int confirmed, const std::array<int, W>& extra) {
+        PrimarySeat14 s;
+        s.pose.seat = seat;
+        s.pose.count108 = tick;
+        s.pose.fieldState = 1, s.pose.playerState = 1;
+        s.pose.lockedPairs = locked;
+        s.pose.operating = operating ? 1 : 0;
+        s.pose.fieldActive = active ? 1 : 0;
+        s.pose.phase = phase;
+        s.field = field;
+        s.placed = operating;
+        s.pairsKnown = operating;
+        if (operating) s.pairs = pairs, s.pose.currentColors = {int(pairs[0].axis), int(pairs[0].child)};
+        else s.windowKnown = true, s.window = pairs;
+        s.counted = s.columnsKnown = s.trayKnown = true;
+        s.trayConfirmed = confirmed;
+        s.pieces = s.garbagePieces = 0;
+        for (int x = 0; x < W; ++x) {
+            int col = field.row14[size_t(x)] != EMPTY ? 1 : 0;
+            for (int y = 0; y < 13; ++y) {
+                const Cell c = field.f.get(x, y);
+                if (c != EMPTY) ++col, s.garbagePieces += c == GARBAGE;
+            }
+            if (field.row14[size_t(x)] == GARBAGE) ++s.garbagePieces;
+            col += extra[size_t(x)];
+            s.garbagePieces += extra[size_t(x)];
+            s.columnPieces[size_t(x)] = uint8_t(col);
+            s.pieces += col;
+        }
+        return s;
+    };
+    auto runOrder = [&](const GameField& before, int taken, const std::array<int, W>& extra) -> std::optional<std::array<uint8_t, W>> {
+        juraic::net::real::RealWorld world(1, true, true);
+        GameField after = before;
+        after.f.set(5, 0, pairs[0].axis), after.f.set(5, 1, pairs[0].child);
+        const std::array<int, W> zero{};
+        auto step = [&](uint32_t tick, uint32_t locked, bool op, uint32_t phase, bool active, const GameField& f, int conf, const std::array<int, W>& ex) {
+            PrimarySample14 sample;
+            sample.generation = 1, sample.serial = tick;
+            sample.seat[0] = makeSeat(0, tick, 0, true, 0, false, GameField{}, 0, zero);
+            sample.seat[1] = makeSeat(1, tick, locked, op, phase, active, f, conf, ex);
+            world.feed(sample);
+        };
+        step(10, 0, true, 0, false, before, taken, zero);
+        step(11, 1, false, 0, true, after, taken, zero);
+        step(12, 1, false, 8, true, after, taken, zero);
+        step(13, 1, false, 10, true, after, 0, extra);
+        const auto* pf = world.fact(1, 0);
+        return pf ? pf->order : std::nullopt;
+    };
+    bool ok = true;
+    auto checkFirst = [&](const char* name, const std::optional<std::array<uint8_t, W>>& ord, int wantFirst) {
+        if (!ord || int((*ord)[0]) != wantFirst) {
+            std::printf("FAILED %s: got %d, want %d\n", name, ord ? int((*ord)[0]) : -1, wantFirst);
+            ok = false;
+        }
+    };
+    // Column 0 is 13 high (row 14 empty), column 1 is 14 high (row 14 full); taken=1 with extra=0 -> only column 1 is hidden.
+    {
+        GameField g;
+        for (int y = 0; y < 13; ++y) g.f.set(0, y, Cell(1 + y % 2)), g.f.set(1, y, Cell(1 + y % 2));
+        g.row14[1] = Cell(3);
+        checkFirst("fallOrder: open13 is visible, full14 is hidden (taken=1)", runOrder(g, 1, {0, 0, 0, 0, 0, 0}), 1);
+        checkFirst("fallOrder: open13 saw piece (taken=1)", runOrder(g, 1, {1, 0, 0, 0, 0, 0}), 0);
+    }
+    // Column 0 is 12 high (row 14 empty) and receives 1 piece (reaches 13), column 1 is full14 (receives 0 counted);
+    // taken=7 (1 row + 1 extra): column 0 did not reach 14, so only column 1 could have hidden the extra piece.
+    {
+        GameField g;
+        for (int y = 0; y < 12; ++y) g.f.set(0, y, Cell(1 + y % 2));
+        for (int y = 0; y < 13; ++y) g.f.set(1, y, Cell(1 + y % 2));
+        g.row14[1] = Cell(3);
+        checkFirst("fallOrder: col0 reaches 13 (not 14), full14 is hidden (taken=7)", runOrder(g, 7, {1, 0, 1, 1, 1, 1}), 1);
+    }
+    // Column 0 is 13 high (row 14 empty) and receives 1 counted piece (reaches 14); taken=7 (rows=1): column 0 can hide the extra.
+    {
+        GameField g;
+        for (int y = 0; y < 13; ++y) g.f.set(0, y, Cell(1 + y % 2));
+        checkFirst("fallOrder: open13 reaches 14 with rows=1, becomes hidden (taken=7)", runOrder(g, 7, {1, 1, 1, 1, 1, 1}), 0);
+    }
+    return ok;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
+    if (!testFallNextEmptyDrop()) return 1;
+    if (!testFallOrderHiddenRow14()) return 1;
+    if (argc == 2 && std::string(argv[1]) == "--fall-edge") return 0;
     const int rounds = argc > 1 ? std::atoi(argv[1]) : 24, limit = 1500;
     Count whole, gaps, joined;
     std::array<WrongCount, WRONG.size()> misreads;

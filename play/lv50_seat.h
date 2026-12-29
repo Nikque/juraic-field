@@ -17,6 +17,7 @@ inline lv50::Chance seatChance14; // 実機モードの席の勝率
 inline constexpr uint32_t SEAT_LEAVE14 = 8 | 64 | 128;
 
 struct RealSeat14 {
+    int netLevel = 50;
     // 記録の行を作る側が、各組の差分を取るための累計。
     uint64_t fastestOff = 0, fixed = 0, feedUs = 0, frameUs = 0;
     uint32_t signals = 0;
@@ -49,7 +50,7 @@ struct SpareFill14 {
 uint8_t fillSpareFrame14(juraic::ai::Agent& agent, const juraic::ai::Observation& o, uint8_t buttons, SpareFill14& state);
 
 // 実機モードで Lv50 の席が打つ条件：Lv50 を選んでいて、キャンセルあり。
-inline bool netSeatEligible14(int level, bool cancel) { return level == 50 && cancel; }
+inline bool netSeatEligible14(int level, bool cancel) { return (level == 50 || level == 51) && cancel; }
 
 // 画面に出す訳。画面認識の間は、席の訳の上に重ねる。
 inline std::string seatReasonShown14(bool pictures, const std::string& reason) {
@@ -57,10 +58,10 @@ inline std::string seatReasonShown14(bool pictures, const std::string& reason) {
 }
 
 // 席を作れなければ空の席を返し、訳を1行書く。
-std::unique_ptr<juraic::ai::Agent> makeNetSeat14(std::string& reason);
+std::unique_ptr<juraic::ai::Agent> makeNetSeat14(std::string& reason, int level = 50);
 // 実機モードと同じ形の1局を、窓を出さずに実時間で打つ（lv50::prepare の後）。0：合格、1：不合格、2：報告を書けない、3：確かめられなかった。
 int checkNetSeat(const std::filesystem::path& file);
-std::string netSeatSettings14();
+std::string netSeatSettings14(int level);
 // 0：合格、1：不合格、2：報告を書けない、3：返しの局を確かめられなかった（合格ではない）。
 int checkNetRounds(const std::filesystem::path& settings, const std::filesystem::path& report);
 } // namespace play::realgame

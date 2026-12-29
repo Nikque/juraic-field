@@ -36,6 +36,8 @@ struct InHand {
     PairControl pose; // 列・高さ・向きだけを使う
     int64_t at = -1;  // それを見た標本の時計：フレーム at − 1 まで済んだ姿
     int rested = 0;   // 着地の時計が、長くて何フレーム数え終わっているか（0：動いていない）
+    std::optional<uint8_t> input; // この姿までに反映された入力
+    bool moved = false; // 同じ組が直前の1フレームに向きを変えず隣の列へ動いた
 };
 
 class RivalReach {
@@ -70,6 +72,12 @@ public:
         int left = g.bound(p);
         p.quickWindow = 0;
         for (int k = 0; k <= QUICK; ++k) p.quickLock = uint8_t(k), left = std::min(left, g.bound(p));
+        // 移動は姿に反映済み。向きが同じなら回転の蹴りだけでは列は変わらない。
+        // 2フレームの横移動の残り1フレームは、押し直しても横と下が通らない。
+        if (hand.input.value_or(0) && hand.moved && route_.moveFrames == 2) {
+            p.moveWait = 1, p.quickLock = 0;
+            left = std::max(left, g.bound(p));
+        }
         return hand.at - 1 + std::max(left, g.least) + g.rest;
     }
     // 出た瞬間から打った時の確かめ（道の表。S からの差）。0：置けない。

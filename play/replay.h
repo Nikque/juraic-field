@@ -92,8 +92,12 @@ namespace play {
 //     frame sooner, and after a torn one a frame later, two when it locked in the frame it landed in (Timing::lockLag). A replay
 //     of version 17 or before is played with these; a game of version 17 or before is refused as the other side of a match
 //     over a network.
+//  19: the rules of 5 to 18, and garbage whose every piece falls on columns 13 high, where it is lost, takes the time of
+//     its fall to the 14th row (Timing::garbageFrames), not a frame, and two pieces and more of which each falls on a
+//     column full to that row take 15 frames and more (Timing::emptyDrop). A replay of version 18 or before is played with these;
+//     a game of version 18 or before is refused as the other side of a match over a network.
 // Replays of the versions before 5 are refused, and so is a file that begins with another first word.
-constexpr int TIMING_VERSION = 18;
+constexpr int TIMING_VERSION = 19;
 constexpr int OLDEST_VERSION = 5; // the oldest version that is read
 
 // One choice of an AI seat, and the AI of a seat in a round (name empty = a person, or a replay without AI lines).

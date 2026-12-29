@@ -63,7 +63,7 @@ struct PrimaryFault14 {
     uint8_t code = None, seat = 0, operating = 0;
     uint32_t tick = 0, phase = 0, fieldState = 0, playerState = 0, locked = 0;
     std::array<uint32_t, 2> colours{};
-    std::array<uint8_t, 34> pose{}; // the bytes the place of the pair is read from
+    std::array<uint8_t, 40> pose{}; // the bytes the place of the pair is read from
     // The seat was not read at all (with Place and Colours it is: only where its pair is, or what it is, was not).
     bool unread() const { return code == Objects || code == Changing || code == Flags || code == Board; }
     // ... and for a reason that lasts: its objects, or its board, are not where they were bound any more. (Flags may be
@@ -474,7 +474,7 @@ inline std::optional<OwnedPublicPose14> readPrimaryPose14(FieldContext context, 
         std::array<uint8_t, 160> p{};
         std::array<uint8_t, 64> o{};
         std::array<uint8_t, 88> f{};
-        std::array<uint8_t, 34> pose{};
+        std::array<uint8_t, 40> pose{};
         std::array<uint8_t, 8> colors{}, phase{}, counts{};
         uint32_t locked = 0;
         uint8_t operating = 0, active = 0, hold = 0;
@@ -484,9 +484,9 @@ inline std::optional<OwnedPublicPose14> readPrimaryPose14(FieldContext context, 
     const auto pass = [&](Pass& v, bool first) {
         if (!read(player, v.p.data(), v.p.size()) || word(v.p, 0) != image + 0x2ac500) return false;
         if (first) operate = word(v.p, 152), field = word(v.p, 128);
-        if (!heap(operate, 0xee) || !heap(field, 0x2d4) || word(v.p, 152) != operate || word(v.p, 128) != field) return false;
+        if (!heap(operate, 0xf4) || !heap(field, 0x2d4) || word(v.p, 152) != operate || word(v.p, 128) != field) return false;
         return read(operate, v.o.data(), v.o.size()) && read(field, v.f.data(), v.f.size()) && primaryLocalOperate14(word(v.o, 0), image) && word(v.f, 0) == image + 0x2b1470 &&
-               word(v.o, 40) == player && word(v.o, 48) == field && word(v.f, 80) == player && read(operate + 0xcc, v.pose.data(), v.pose.size()) &&
+               word(v.o, 40) == player && word(v.o, 48) == field && word(v.f, 80) == player && readPoseBytes14(read, operate, v.pose) &&
                read(operate + 0xa8, v.colors.data(), v.colors.size()) && read(operate + 0x9d, &v.operating, 1) && read(operate + 0xa0, &v.locked, 4) &&
                read(field + 0x2cc, v.phase.data(), v.phase.size()) && read(field + 0x108, v.counts.data(), v.counts.size()) && read(field + 0x11c, &v.active, 1) &&
                read(field + 0x18d, &v.hold, 1);
@@ -505,6 +505,7 @@ inline std::optional<OwnedPublicPose14> readPrimaryPose14(FieldContext context, 
     OwnedPublicPose14 out;
     out.owner = {context, 0, operate, player, field};
     out.seat = b.p[0x5e];
+    out.fall = number(b.pose, 36);
     out.cpuControlled = word(b.o, 0) == image + PRIMARY_CPU_OPERATE14;
     out.operating = b.operating != 0, out.lockedPairs = b.locked;
     out.phase = integer(b.phase, 0), out.fieldState = integer(b.phase, 4), out.playerState = integer(b.p, 0x50);
@@ -708,7 +709,8 @@ inline std::optional<PrimarySeat14> readPrimarySeat14(const PrimaryBinding14& bi
         after->x != before->x || after->y != before->y || after->upper != before->upper || after->dir != before->dir || after->currentColors != before->currentColors ||
         after->cpuControlled != before->cpuControlled || after->owner.operate != before->owner.operate || after->owner.field != before->owner.field || after->phase != before->phase ||
         after->fieldState != before->fieldState || after->playerState != before->playerState || after->fieldActive != before->fieldActive ||
-        after->fieldHold != before->fieldHold || after->horizontalMoving != before->horizontalMoving)
+        after->fieldHold != before->fieldHold || after->horizontalMoving != before->horizontalMoving ||
+        std::memcmp(&after->fall, &before->fall, sizeof(float)) != 0)
         return fail(PrimaryFault14::Changing);
     out.pose = *after, out.placed = placedAfter;
     if (randomBefore && randomBefore == randomAfter) {
@@ -757,6 +759,10 @@ inline bool samePrimarySeat14(const std::optional<PrimarySeat14>& a, const std::
     return true;
 }
 
+inline bool terminalField14(uint32_t state) {
+    return state == 5 || state == 8 || (state >= 9 && state <= 12);
+}
+
 // Both seats as they are now, for whoever plays by them.
 struct PrimarySample14 {
     FieldProcess process;
@@ -766,6 +772,7 @@ struct PrimarySample14 {
     uint64_t observedUs = 0;                 // the same clock in microseconds
     std::array<std::optional<PrimarySeat14>, 2> seat;
     bool overNetwork = false;                // the other seat is played over a network (a reader that reads it from the seat sets it; taken from the first sample of a round)
+    std::array<bool, 2> terminalConfirmed{}; // the preceding whole read also showed this seat at the end
 };
 
 // Following two bound seats frame by frame, a look at a time (a reader looks every millisecond). A look reads the two
@@ -810,7 +817,15 @@ public:
             last_.reset();
             return out;
         }
-        if (last_ && samePrimarySeat14(last_->seat[0], s.seat[0]) && samePrimarySeat14(last_->seat[1], s.seat[1])) return out;
+        // The counters can stop on the result screen. Keep the second read even
+        // when nothing moved, including when the player receives only the latest sample.
+        if (last_ && last_->generation == generation) {
+            for (size_t i = 0; i < 2; ++i)
+                s.terminalConfirmed[i] = s.seat[i] && last_->seat[i] &&
+                    terminalField14(s.seat[i]->pose.fieldState) && terminalField14(last_->seat[i]->pose.fieldState);
+            if (last_->terminalConfirmed == s.terminalConfirmed &&
+                samePrimarySeat14(last_->seat[0], s.seat[0]) && samePrimarySeat14(last_->seat[1], s.seat[1])) return out;
+        }
         if (last_ && last_->seat[0] && s.seat[0]) out.step = s.seat[0]->pose.count108 - last_->seat[0]->pose.count108;
         s.serial = ++serial_, out.fresh = true;
         last_ = std::move(s);

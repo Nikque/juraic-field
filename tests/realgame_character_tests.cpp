@@ -9,9 +9,13 @@
 #include "character_screen.h"
 #include <cstdio>
 #include <deque>
+#include <set>
 #include <string>
+#include <tuple>
+#include <vector>
 
 static USHORT sentButtons = 0;
+static bool failPadAdd = false;
 static int handles[2];
 
 extern "C" {
@@ -21,7 +25,7 @@ VIGEM_ERROR vigem_connect(PVIGEM_CLIENT) { return VIGEM_ERROR_NONE; }
 void vigem_disconnect(PVIGEM_CLIENT) {}
 PVIGEM_TARGET vigem_target_x360_alloc() { return PVIGEM_TARGET(&handles[1]); }
 void vigem_target_free(PVIGEM_TARGET) {}
-VIGEM_ERROR vigem_target_add(PVIGEM_CLIENT, PVIGEM_TARGET) { return VIGEM_ERROR_NONE; }
+VIGEM_ERROR vigem_target_add(PVIGEM_CLIENT, PVIGEM_TARGET) { return failPadAdd ? VIGEM_ERROR_TARGET_NOT_PLUGGED_IN : VIGEM_ERROR_NONE; }
 VIGEM_ERROR vigem_target_remove(PVIGEM_CLIENT, PVIGEM_TARGET) { return VIGEM_ERROR_NONE; }
 VIGEM_ERROR vigem_target_x360_get_user_index(PVIGEM_CLIENT, PVIGEM_TARGET, PULONG index) { return *index = 0, VIGEM_ERROR_NONE; }
 VIGEM_ERROR vigem_target_x360_update(PVIGEM_CLIENT, PVIGEM_TARGET, XUSB_REPORT report) { return sentButtons = report.wButtons, VIGEM_ERROR_NONE; }
@@ -36,6 +40,16 @@ namespace play {
 struct RealGameModeTest {
     using Taken = RealGameMode::Taken;
     static void follow(RealGameMode& m, const std::deque<Taken>& now) { m.followTaken(now); }
+#if JURAIC_REALGAME_MEMORY
+    static bool sendPlay(RealGameMode& m, uint8_t b, std::atomic<bool>& entered) {
+        return m.padAccess.send([&] { return m.handPress.load() || m.primaryFallback.load(); }, [&](bool blocked) {
+            if (blocked) return false;
+            entered.store(true);
+            std::this_thread::sleep_for(std::chrono::milliseconds(30));
+            return m.pad.press(b, true);
+        });
+    }
+#endif
 };
 } // namespace play
 
@@ -266,11 +280,98 @@ static void testKeyConfirm() {
     }
 }
 
+#if JURAIC_REALGAME_MEMORY
+// A play thread sending buttons through PadAccess must not overwrite a manual press, a menu press, or a release.
+static void testHandPressLock() {
+    {
+        Bench b(false);
+        std::atomic<bool> entered{false};
+        std::thread sender([&] { play::RealGameModeTest::sendPlay(b.m, juraic::BTN_LEFT, entered); });
+        while (!entered.load()) std::this_thread::yield();
+        std::wstring error;
+        check(b.m.pressLater(error), "manual press refused during play send");
+        b.m.drive(++b.frame, 1);
+        b.m.stopPress();
+        sender.join();
+        check(b.held() == 0, "old play button remained after manual release");
+    }
+    {
+        Bench b(false);
+        b.own = OWN_CHARACTER;
+        b.steps(5);
+        b.menu = Menu::Characters;
+        for (int k = 0; k < 60 && !b.m.presser.presses; ++k) {
+            b.step(1, false);
+            if (b.m.pressing()) break;
+        }
+        b.m.stopPress();
+        b.m.presser = MenuPresser{};
+        std::atomic<bool> entered{false};
+        std::thread sender([&] { play::RealGameModeTest::sendPlay(b.m, juraic::BTN_LEFT, entered); });
+        while (!entered.load()) std::this_thread::yield();
+        for (int k = 0; k < 60 && !b.m.pressing(); ++k) b.step(1, false);
+        check(b.m.pressing(), "menu press not started during play send");
+        b.m.drive(++b.frame, 1);
+        sender.join();
+        check(b.held() == XUSB_GAMEPAD_A, "old play button overwrote menu press");
+    }
+    {
+        Bench b(false);
+        b.m.playing = true;
+        b.m.restartWanted = false;
+        failPadAdd = true;
+        b.m.changeWay(play::RealPad::WAY_PAD);
+        failPadAdd = false;
+        check(!b.m.restartWanted && !b.m.padError.empty(), "failed changeWay must not set restartWanted and must keep padError");
+        b.m.playing = true;
+        b.m.changeWay(play::RealPad::WAY_PAD);
+        check(b.m.restartWanted && b.m.padError.empty(), "successful changeWay while playing must set restartWanted");
+    }
+}
+#endif
+
+// The row of the level goes through every level one step at a time, both ways, and comes back to where it began; a level of
+// the net chosen before the cancels are switched off is stepped from as the Lv39 that then plays.
+#if JURAIC_REALGAME_MEMORY
+static void testLevelRow() {
+    const auto now = [](const RealGameMode& m) { return std::tuple(m.playedLevel(), m.style, m.cancels()); };
+    RealGameMode m;
+    m.row = RealGameMode::ROW_LEVEL;
+    const auto first = now(m);
+    std::vector<decltype(now(m))> seen{first};
+    for (int k = 0; k < 200; ++k) {
+        m.change(1);
+        if (now(m) == first) break;
+        seen.push_back(now(m));
+    }
+    const std::set<decltype(now(m))> once(seen.begin(), seen.end());
+    check(once.size() == seen.size(), "a level comes twice in a round of the row");
+    check(RealGameMode::lv50Offered() && once.count({50, 0, true}) && once.count({51, 0, true}), "the row lacks a level of the net");
+    for (size_t k = seen.size(); k-- > 0;) {
+        m.change(-1);
+        check(now(m) == seen[k], "a step to the left does not undo the one to the right: level " + std::to_string(seen[k] == first ? 0 : std::get<0>(seen[k])));
+    }
+    for (int net : {0, 50, 51}) for (int by : {-1, 1}) {
+        RealGameMode n;
+        n.row = RealGameMode::ROW_LEVEL;
+        n.level = juraic::ai::LAST_LEVEL, n.selectedNet = net, n.source = RealGameMode::SOURCE_FIRST;
+        check(n.playedLevel() == juraic::ai::LAST_LEVEL, "a level of the net plays with the cancels off");
+        const auto was = now(n);
+        n.change(by);
+        check(now(n) != was, "a step of the row does nothing with the cancels off");
+    }
+}
+#endif
+
 int main() {
     winrt::init_apartment(winrt::apartment_type::single_threaded);
     testWay(false);
     testWay(true);
     testKeyConfirm();
+#if JURAIC_REALGAME_MEMORY
+    testHandPressLock();
+    testLevelRow();
+#endif
     std::printf(failures ? "%d FAILED\n" : "the character picked by the mode: passed\n", failures);
     winrt::uninit_apartment();
     return failures ? 1 : 0;

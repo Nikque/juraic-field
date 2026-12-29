@@ -169,6 +169,112 @@ template <class V, int M, int NV> void mulB(const uint8_t* a, ptrdiff_t as, cons
 #undef LV50_X
 }
 
+// AVX-512 の6行。1帯の重みを6行で共有する。64出力なら和24本、32出力なら12本。
+template <class V, int NV, class A, class Wt>
+void mul6(const A* a, ptrdiff_t as, const Wt* w, int groups, const int32_t* off, int32_t* c, ptrdiff_t cs) {
+    static_assert(V::N == 16 && (NV == 4 || NV == 2));
+    using I = typename V::I;
+    constexpr bool byte = std::is_same_v<A, uint8_t>;
+    constexpr int step = byte ? 4 : 2;
+    constexpr int N = V::N;
+    I o0 = V::zeroI(), o1 = o0, o2 = o0, o3 = o0;
+    if constexpr (byte) {
+        o0 = V::loadI(off);
+        o1 = V::loadI(off + N);
+        if constexpr (NV == 4) {
+            o2 = V::loadI(off + 2 * N);
+            o3 = V::loadI(off + 3 * N);
+        }
+    }
+#define LV50_SIX(X) LV50_ROWS(X) X(5)
+#define LV50_X(i) I r##i##0 = o0, r##i##1 = o1, r##i##2 = o2, r##i##3 = o3;
+    LV50_SIX(LV50_X)
+#undef LV50_X
+    for (ptrdiff_t j = 0; j < groups; ++j, w += step * N * NV) {
+        const I w0 = V::loadI(w), w1 = V::loadI(w + step * N);
+        I w2{}, w3{};
+        if constexpr (NV == 4) {
+            w2 = V::loadI(w + 2 * step * N);
+            w3 = V::loadI(w + 3 * step * N);
+        }
+#define LV50_X(i) { \
+    const A* const p = a + as * i + step * j; \
+    if constexpr (byte) { \
+        const I x = V::quad(p); \
+        r##i##0 = V::dot8(r##i##0, x, w0); \
+        r##i##1 = V::dot8(r##i##1, x, w1); \
+        if constexpr (NV == 4) { \
+            r##i##2 = V::dot8(r##i##2, x, w2); \
+            r##i##3 = V::dot8(r##i##3, x, w3); \
+        } \
+    } else { \
+        const I x = V::pair(p); \
+        r##i##0 = V::dot(r##i##0, x, w0); \
+        r##i##1 = V::dot(r##i##1, x, w1); \
+        if constexpr (NV == 4) { \
+            r##i##2 = V::dot(r##i##2, x, w2); \
+            r##i##3 = V::dot(r##i##3, x, w3); \
+        } \
+    } \
+}
+        LV50_SIX(LV50_X)
+#undef LV50_X
+    }
+#define LV50_X(i) \
+    V::storeI(c + cs * i, r##i##0); \
+    V::storeI(c + cs * i + N, r##i##1); \
+    if constexpr (NV == 4) { \
+        V::storeI(c + cs * i + 2 * N, r##i##2); \
+        V::storeI(c + cs * i + 3 * N, r##i##3); \
+    }
+    LV50_SIX(LV50_X)
+#undef LV50_X
+#undef LV50_SIX
+}
+
+// n は32の倍数。gemmI・gemmB からは64の倍数の時だけ呼ぶ。
+template <class V, class A, class Wt>
+void gemm6(const A* a, ptrdiff_t as, int groups, const Wt* w, const int32_t* off, int n, int32_t* c, ptrdiff_t cs) {
+    constexpr int step = std::is_same_v<A, uint8_t> ? 4 : 2;
+    int j = 0;
+    for (; j + 64 <= n; j += 64)
+        mul6<V, 4>(a, as, w + ptrdiff_t(j) * step * groups, groups, off ? off + j : nullptr, c + j, cs);
+    if (j < n)
+        mul6<V, 2>(a, as, w + ptrdiff_t(j) * step * groups, groups, off ? off + j : nullptr, c + j, cs);
+}
+
+// 1行だけの積：和が NV 本では、前の積を待つ。帯を並べて8本にする（n は 8×N の倍数）。
+template <class V, class A, class Wt> void gemm1(const A* a, int groups, const Wt* w, const int32_t* off, int n, int32_t* c) {
+    using I = typename V::I;
+    constexpr bool byte = std::is_same_v<A, uint8_t>;
+    constexpr int step = byte ? 4 : 2, N = V::N, NV = V::NV;
+    const ptrdiff_t band = ptrdiff_t(step) * N * NV * groups;
+#define LV50_EIGHT(X) X(0) X(1) X(2) X(3) X(4) X(5) X(6) X(7)
+    for (int o = 0; o < n; o += 8 * N, w += band * (8 / NV), c += 8 * N) {
+#define LV50_X(i)                                                                                                     \
+    const Wt* const w##i = w + band * (i / NV) + ptrdiff_t(step) * N * (i % NV);                                       \
+    I r##i = V::zeroI();                                                                                               \
+    if constexpr (byte) r##i = V::loadI(off + o + N * i);
+        LV50_EIGHT(LV50_X)
+#undef LV50_X
+        for (ptrdiff_t j = 0; j < groups; ++j) {
+            I x;
+            if constexpr (byte) x = V::quad(a + 4 * j);
+            else x = V::pair(a + 2 * j);
+            const ptrdiff_t at = j * step * N * NV;
+#define LV50_X(i)                                                                                                     \
+    if constexpr (byte) r##i = V::dot8(r##i, x, V::loadI(w##i + at));                                                  \
+    else r##i = V::dot(r##i, x, V::loadI(w##i + at));
+            LV50_EIGHT(LV50_X)
+#undef LV50_X
+        }
+#define LV50_X(i) V::storeI(c + N * i, r##i);
+        LV50_EIGHT(LV50_X)
+#undef LV50_X
+    }
+#undef LV50_EIGHT
+}
+
 using MulB = void (*)(const uint8_t*, ptrdiff_t, const int8_t*, int, const int32_t*, int32_t*, ptrdiff_t);
 template <class V, int... K> constexpr std::array<MulB, sizeof...(K)> tableB(std::integer_sequence<int, K...>) { return {&mulB<V, K / V::NV + 1, K % V::NV + 1>...}; }
 
@@ -191,6 +297,10 @@ template <class V> void gemmF(int m, const float* a, ptrdiff_t as, ptrdiff_t ak,
     }
 }
 template <class V> void gemmI(int m, const int16_t* a, ptrdiff_t as, int pairs, const int16_t* w, int n, int32_t* c, ptrdiff_t cs) {
+    if constexpr (V::N == 16 && V::NV == 4)
+        if (m == 6 && n % 64 == 0) return gemm6<V>(a, as, pairs, w, nullptr, n, c, cs);
+    if constexpr (V::BYTES)
+        if (m == 1 && n % (8 * V::N) == 0) return gemm1<V>(a, pairs, w, nullptr, n, c);
     static constexpr auto table = tableI<V>(std::make_integer_sequence<int, ROWS * V::NV>{});
     constexpr int P = V::N * V::NV;
     const int groups = (m + ROWS - 1) / ROWS;
@@ -204,6 +314,9 @@ template <class V> void gemmI(int m, const int16_t* a, ptrdiff_t as, int pairs, 
 }
 
 template <class V> void gemmB(int m, const uint8_t* a, ptrdiff_t as, int quads, const int8_t* w, const int32_t* off, int n, int32_t* c, ptrdiff_t cs) {
+    if constexpr (V::N == 16 && V::NV == 4)
+        if (m == 6 && n % 64 == 0) return gemm6<V>(a, as, quads, w, off, n, c, cs);
+    if (m == 1 && n % (8 * V::N) == 0) return gemm1<V>(a, quads, w, off, n, c);
     static constexpr auto table = tableB<V>(std::make_integer_sequence<int, ROWS * V::NV>{});
     constexpr int P = V::N * V::NV;
     const int groups = (m + ROWS - 1) / ROWS;
@@ -313,9 +426,17 @@ template <class V, bool keep = false> void run(const Lin& l, int m, int16_t* q, 
 }
 // x（rows 行×n、n は32の倍数）を ±limit の整数にして、刻みを返す
 template <class V> float quant(const float* x, ptrdiff_t xs, int rows, int n, int16_t* q, ptrdiff_t qs, int limit = QMAX) {
-    auto most = V::set(0.0f);
-    for (int r = 0; r < rows; ++r)
-        for (int i = 0; i < n; i += V::N) most = V::max(most, V::abs(V::load(x + xs * r + i)));
+    auto most = V::set(0.0f), b = most, c = most, d = most;
+    for (int r = 0; r < rows; ++r) {
+        const float* const p = x + xs * r;
+        int i = 0;
+        for (; i + 4 * V::N <= n; i += 4 * V::N) {
+            most = V::max(most, V::abs(V::load(p + i))), b = V::max(b, V::abs(V::load(p + i + V::N)));
+            c = V::max(c, V::abs(V::load(p + i + 2 * V::N))), d = V::max(d, V::abs(V::load(p + i + 3 * V::N)));
+        }
+        for (; i < n; i += V::N) most = V::max(most, V::abs(V::load(p + i)));
+    }
+    most = V::max(V::max(most, b), V::max(c, d));
     alignas(64) float lane[16];
     V::store(lane, most);
     float top = 0;
@@ -462,7 +583,8 @@ template <class V, class R, class C> struct Wino {
     //   色 a の面 ＝ 自分×X[a] ＋ ほか×（4色の和 − X[a]）＋ 共通の面の分 ＝ (自分 − ほか)×X[a] ＋ （ほか×4色の和 ＋ 共通の面の分）
     // 後ろの括弧はどの色でも同じなので、1回だけ計算する。32ビットの整数の和は足す順に依らないので、分けない時と答えは同じ。
     static void split(Conv& c, int k, int cp) {
-        if constexpr (V::N == 16) return; // （AVX-512 では、色の塊が登録簿の幅より狭いので、分けても速くならない）
+        if constexpr (V::N == 16)
+            if (k != V::Colours::K || cp != V::Colours::FACES) return; // （ほかの大きさは、色の塊と登録簿の幅が合わず、分けても速くならない）
         constexpr int P = V::N * V::NV;
         const int colours = 4 * k, rest = cp - colours, wide = up(k, V::N), in = k + rest, out = wide + rest;
         if (k % 4 || wide / V::N > 3 || colours + wide - k > cp || (k > N2 && up(k, N2) > in)) return; // （rest はいつも 16 の倍数）
@@ -513,6 +635,21 @@ template <class V, class R, class C> struct Wino {
         for (int p = 0; p < G::POINTS; ++p) {
             const int16_t* const x = s.x.data() + size_t(p) * G::TILES * size_t(cp);
             const int16_t* const mix = c.mix.data() + size_t(p) * size_t(in) * size_t(out);
+            if constexpr (V::N == 16) {
+                using Colours = typename V::Colours;
+                static_assert(G::TILES % Colours::TOGETHER == 0);
+                const bool fits = Colours::gather(x, sum, G::TILES);
+                int16_t* const high = sum + G::TILES * Colours::LINE;
+                if (!fits) Colours::gatherWide(x, sum, high, G::TILES);
+                gemmI<V>(G::TILES, sum, Colours::LINE, in / 2, mix, out, same, Colours::LINE);
+                if (!fits) {
+                    int32_t* const more = same + G::TILES * Colours::LINE;
+                    gemmI<V>(G::TILES, high, 16, k / 2, mix, out, more, Colours::LINE);
+                    Colours::addHigh(same, more, G::TILES);
+                }
+                Colours::spread(x, c.own.data() + size_t(p) * size_t(k) * size_t(wide), same, s.y.data() + size_t(p) * G::TILES * size_t(cp), G::TILES);
+                continue;
+            }
             bool large = false; // 4色の和が16ビットに入らない
             for (int i = 0; i < k; i += N2) {
                 I over = V::zeroI();

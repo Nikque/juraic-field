@@ -18,8 +18,10 @@ static bool failColumns = false;
 #undef LV50_COLUMNS_PROBE
 #include <type_traits>
 #include <atomic>
+#include <cstring>
 #include <iostream>
 #include <new>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -225,6 +227,116 @@ static void testMoveRounding() {
 #endif
 }
 
+#if LV50_WIDE
+// A convolution whose weights are the same for the four colours: what the colours share, multiplied once, gives the integers of the
+// whole product, for inputs whose sum over the colours fits in 16 bits and for ones it does not fit.
+template <class T, class Conv, class Scratch> static void sameForColours(const char* name) {
+    using namespace juraic::net::lnet;
+    using G = typename T::G;
+    constexpr int CP = 64, K = 12, SHARED = CP - 4 * K;
+    std::mt19937 rng(551);
+    std::uniform_real_distribution<float> real(-1.0f, 1.0f);
+    const auto some = [&](int n) { std::vector<float> v(size_t(n) * 9); for (float& x : v) x = real(rng); return v; };
+    const std::vector<float> own = some(K * K), other = some(K * K), in = some(K * SHARED), out = some(SHARED * K), rest = some(SHARED * SHARED);
+    std::vector<float> raw(size_t(CP) * CP * 9), bias(CP);
+    for (int o = 0; o < CP; ++o)
+        for (int i = 0; i < CP; ++i)
+            for (int q = 0; q < 9; ++q) {
+                const bool a = o < 4 * K, b = i < 4 * K;
+                raw[size_t((o * CP + i) * 9 + q)] = a && b ? (o / K == i / K ? own : other)[size_t((o % K * K + i % K) * 9 + q)]
+                                                  : a      ? in[size_t((o % K * SHARED + i - 4 * K) * 9 + q)]
+                                                  : b      ? out[size_t(((o - 4 * K) * K + i % K) * 9 + q)]
+                                                           : rest[size_t(((o - 4 * K) * SHARED + i - 4 * K) * 9 + q)];
+            }
+    Conv whole, shared;
+    T::pack(whole, raw.data(), bias.data(), CP, CP), T::pack(shared, raw.data(), bias.data(), CP, CP), T::split(shared, K, CP);
+    if (shared.k != K) throw std::runtime_error(std::string(name) + ": the weights of the colours are not shared");
+    Scratch a, b;
+    T::size(a, CP), T::size(b, CP);
+    const size_t n = size_t(G::POINTS) * size_t(G::TILES) * CP;
+    for (const int top : {300, 8000, 8191, 8192, 9000, 32767})
+        for (int k = 0; k < 8; ++k) {
+            std::uniform_int_distribution<int> value(-top, top);
+            for (size_t i = 0; i < n; ++i) a.x[i] = b.x[i] = int16_t(k == 0 ? top : k == 1 ? -top : value(rng));
+            T::multiply(whole, a, CP), T::multiply(shared, b, CP);
+            if (std::memcmp(a.y.data(), b.y.data(), n * sizeof(int32_t))) throw std::runtime_error(std::string(name) + ": the product shared by the colours differs");
+        }
+}
+#endif
+static void testColours() {
+#if LV50_WIDE
+    using namespace juraic::net::lnet;
+    const auto caps = cpuCaps();
+#ifdef _MSC_VER
+    if (has(caps, Isa::Avx2)) sameForColours<Wino<V256, F23, F23>, Conv, Scratch>("avx2");
+    if (has(caps, Isa::Avx512)) sameForColours<Wino<V512, F23, F23>, Conv, Scratch>("avx512");
+#else
+    if (has(caps, Isa::Avx2)) sameForColours<avx2::Wino<avx2::V256, avx2::F23, avx2::F23>, avx2::Conv, avx2::Scratch>("avx2");
+    if (has(caps, Isa::Avx512)) sameForColours<avx512::Wino<avx512::V512, avx512::F23, avx512::F23>, avx512::Conv, avx512::Scratch>("avx512");
+#endif
+#endif
+}
+static void testSixRows() {
+#if LV50_WIDE
+    using namespace juraic::net::lnet;
+    if (!has(cpuCaps(), Isa::Avx512)) return;
+#ifndef _MSC_VER
+    using namespace juraic::net::lnet::avx512;
+#endif
+    std::mt19937 rng(558);
+    std::uniform_int_distribution<int> value(-127, 127);
+    for (bool byte : {true, false}) {
+        for (int n : {32, 64, 96, 128, 384, 512}) {
+            const int k = n == 128 ? 512 : 128;
+            const auto weight = [&](int o, int i) {
+                if (i == 0) return 127;
+                if (i == 1) return -127;
+                if (o == 0) return 127;
+                if (o == 1) return -127;
+                return value(rng);
+            };
+            const auto bias = [&](int) { return value(rng) / 13.0f; };
+            const Lin l = byte ? pack8<V512>(n, k, weight, bias) : pack<V512>(n, k, weight, bias);
+            std::vector<int16_t> input(6 * k);
+            for (auto& x : input) x = int16_t(value(rng));
+            for (int i = 0; i < k; ++i) {
+                input[i] = 127;
+                input[k + i] = -127;
+                if (!byte) {
+                    input[2 * k + i] = QMAX;
+                    input[3 * k + i] = -QMAX;
+                }
+            }
+            auto split = input;
+            std::vector<int32_t> expected(6 * n), actual(6 * n);
+            for (int r : {0, 3})
+                product<V512>(l, 3, split.data() + r * k, k, expected.data() + r * n);
+            auto six = input;
+            product<V512>(l, 6, six.data(), k, actual.data());
+            check(actual == expected, "six rows: integer sums");
+            if (n % 64 != 0) {
+                // The dispatcher uses the old path here. Exercise the 32-output tail directly.
+                if (byte)
+                    gemm6<V512>(reinterpret_cast<const uint8_t*>(six.data()), k, l.quads,
+                                l.w8.data(), l.off.data(), n, actual.data(), n);
+                else
+                    gemm6<V512>(six.data(), k, l.pairs, l.w.data(), nullptr, n, actual.data(), n);
+                check(actual == expected, "six rows: 32-output tail");
+            }
+            std::vector<float> reference(6 * n), result(6 * n);
+            for (auto& x : reference) x = value(rng) / 17.0f;
+            result = reference;
+            const float unit = 1.0f / (byte ? QBYTE : QMAX);
+            for (int r : {0, 3})
+                finish<V512, true>(l, 3, unit, reference.data() + r * n, n, expected.data() + r * n);
+            finish<V512, true>(l, 6, unit, result.data(), n, actual.data());
+            check(std::memcmp(result.data(), reference.data(), result.size() * sizeof(float)) == 0,
+                  "six rows: float bits");
+        }
+    }
+#endif
+}
+
 static void testSampleMemory() {
     juraic::net::LNet model;
     juraic::net::lnet::Options options;
@@ -232,6 +344,20 @@ static void testSampleMemory() {
     std::string error;
     check(model.load(weight(), error, options), error);
     check(!model.hasIdle(), "the sample kept a workspace");
+    const std::string name = model.name();
+    const auto isa = model.isa();
+    juraic::net::lnet::Raw raw;
+    check(raw.read(weight(), error), error);
+    juraic::net::Eval old{}, got{};
+    model.eval(raw.sample.data(), 1, &old);
+    check(!model.load(weight().parent_path() / "missing.lbin", error), "missing weight");
+    model.eval(raw.sample.data(), 1, &got);
+    check(model.isa() == isa && model.name() == name && !std::memcmp(&got, &old, sizeof old), "failed reload");
+    check(model.load(weight(), error), error);
+    auto direct = juraic::net::lnet::engineOf(model.isa(), raw, {});
+    direct->eval(raw.sample.data(), 1, &old, nullptr);
+    model.eval(raw.sample.data(), 1, &got);
+    check(!std::memcmp(&got, &old, sizeof old), "production engine bits");
 }
 
 static void testSharedCounts() {
@@ -259,6 +385,8 @@ int main(int argc, char** argv) {
         testWideCounts();
         testSampleMemory();
         testMoveRounding();
+        testSixRows();
+        testColours();
         testLastSeat();
         testNextMatchSoon();
         testInUse();

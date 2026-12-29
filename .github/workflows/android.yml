@@ -56,7 +56,7 @@ jobs:
             test "$(awk -F/ '/^lib\/[^/]+\/[^/]+$/ {print $2}' ../release-files.txt | sort -u)" = arm64-v8a
             unzip -p "$apk" assets/game/files.txt > ../release-assets.txt
             test -s ../release-assets.txt
-            for name in net.lbin ways.bin; do
+            for name in net.lbin net51.lbin ways.bin; do
               unzip -p "$apk" "assets/game/lv50/$name" | cmp - "../lv50/$name"
               grep -Fq "lv50/$name" ../release-assets.txt
             done

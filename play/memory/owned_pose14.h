@@ -17,7 +17,16 @@ struct OwnedPublicPose14 {
     uint8_t fieldActive=0,fieldHold=0;
     std::array<int,2> currentColors{};
     bool cpuControlled=false; // the verified local CPU controller owns this seat
+    float fall=-1;
 };
+inline bool readPoseBytes14(const FieldRead14& read, uint64_t operate, std::array<uint8_t,40>& pose) {
+    if (read(operate + 0xcc, pose.data(), pose.size())) return true;
+    // A missing fall counter still leaves the old coordinates usable.
+    pose = {};
+    const float missing = -1;
+    std::memcpy(pose.data() + 36, &missing, sizeof(missing));
+    return read(operate + 0xcc, pose.data(), 34);
+}
 inline std::optional<OwnedPublicPose14> readOwnedPublicPose14(FieldContext context,uint64_t player,const FieldRead14& read){
     if(!context.process.pid || !context.process.creationTime || !context.process.imageBase ||
        !verifiedFieldImage(context.process.image) || context.process.imageBase>UINT64_MAX-context.process.image.imageSize ||
@@ -28,7 +37,7 @@ inline std::optional<OwnedPublicPose14> readOwnedPublicPose14(FieldContext conte
     const auto number=[](const auto& a,size_t at){float v=0;std::memcpy(&v,a.data()+at,4);return v;};
     const auto heap=[&](uint64_t a,uint64_t n){return a>=4096 && a<=UINT64_MAX-n && !(a>=image && a-image<context.process.image.imageSize);};
     struct Pass {std::array<uint8_t,160> p{};std::array<uint8_t,64> o{};std::array<uint8_t,88> f{};
-        std::array<uint8_t,34> pose{};std::array<uint8_t,8> colors{},phase{},counts{};
+        std::array<uint8_t,40> pose{};std::array<uint8_t,8> colors{},phase{},counts{};
         uint32_t locked=0;uint8_t operating=0,active=0,hold=0;};
     Pass a,b;uint64_t operate=0,field=0;
     const auto pass=[&](Pass& v,bool first){
@@ -37,11 +46,11 @@ inline std::optional<OwnedPublicPose14> readOwnedPublicPose14(FieldContext conte
         // +0x40 may instead retain the copied/base operator; its coordinates
         // can look correct while its control flag describes a different object.
         if(first){operate=word(v.p,152);field=word(v.p,128);}
-        if(!heap(operate,0xee) || !heap(field,0x2d4) || word(v.p,152)!=operate || word(v.p,128)!=field)return false;
+        if(!heap(operate,0xf4) || !heap(field,0x2d4) || word(v.p,152)!=operate || word(v.p,128)!=field)return false;
         return read(operate,v.o.data(),v.o.size()) && read(field,v.f.data(),v.f.size()) &&
             word(v.o,0)==image+0x2ad2c0 && word(v.f,0)==image+0x2b1470 &&
             word(v.o,40)==player && word(v.o,48)==field && word(v.f,80)==player &&
-            read(operate+0xcc,v.pose.data(),v.pose.size()) && read(operate+0xa8,v.colors.data(),v.colors.size()) &&
+            readPoseBytes14(read,operate,v.pose) && read(operate+0xa8,v.colors.data(),v.colors.size()) &&
             read(operate+0x9d,&v.operating,1) && read(operate+0xa0,&v.locked,4) &&
             read(field+0x2cc,v.phase.data(),v.phase.size()) && read(field+0x108,v.counts.data(),v.counts.size()) &&
             read(field+0x11c,&v.active,1) && read(field+0x18d,&v.hold,1);
@@ -60,6 +69,7 @@ inline std::optional<OwnedPublicPose14> readOwnedPublicPose14(FieldContext conte
     if(c0>6 || c1>6 || (b.operating && (!c0 || !c1 || c0>5 || c1>5)))return {};
     context.discoveryOnly=true;
     OwnedPublicPose14 out;out.owner={context,0,operate,player,field};
+    out.fall=number(b.pose,36);
     out.seat=b.p[0x5e];out.x=int(b.pose[32])-1;out.y=11-int(y);out.upper=shownY==y-.5f;out.dir=int(integer(b.pose,28));
     out.horizontalMoving=x!=float(out.x);
     out.operating=b.operating!=0;out.lockedPairs=b.locked;

@@ -115,6 +115,7 @@ public:
     Counts mine; // この Guide の分（どのスレッドから読んでもよい）
     bool late() const override { return late_; }
     bool fresher() const override { return mix_.more && made_.load(std::memory_order_acquire) != taken_; }
+    void generation(uint32_t epoch) override { epoch_ = epoch, ++turn_; }
     void rest() override { asked_.store(false), ++turn_, ++bell_, bell_.notify_one(); }
     // 続きの読みのスレッドを始める（bwait=0・bmore=1 の時だけ。優先度と置き場は、呼んだ側が付ける）。
     // lower：そのスレッドの優先度を下げる（真）・戻す（偽）。下げるのは計算の間だけで、受け渡しとメモリーの確保・返しは戻してする（net/thread.h の
@@ -272,6 +273,7 @@ private:
     // レート・降る列の順（根のフレームからの差で入れるので、同じ局面なら同じ鍵）。
     Key keyOf(const View& v, const Look& look) const {
         env::KeyMixer m;
+        if (goesOn() && beyond(v) && epoch_) m.add(epoch_);
         const ai::DuelPlayer& own = v.pub.player[v.seat];
         env::addField(m, own.field);
         const int n = goesOn() && !look.quiet ? pairs(v) : std::min(pairs(v), params_.depth()); // （続きの読みは、分かっている組を全部使う）
@@ -293,6 +295,7 @@ private:
             std::fill(std::begin(bare.opPairs), std::end(bare.opPairs), Pair{EMPTY, EMPTY});
             const Key state = viewKey(bare);
             m.add(state.a), m.add(state.b);
+            if (const auto& c = v.columns[size_t(v.seat)]; c && own.incoming.confirmed > v.pub.rules->maxGarbagePerDrop) m.add(c->key());
             uint64_t columns = 1;
             if (v.order && (own.incoming.confirmed > 0 || reply::mayDie(v)))
                 for (const uint8_t x : *v.order) columns = columns << 3 | x;
@@ -330,8 +333,9 @@ private:
     // 裏のスレッドに頼む（lock_ を持って呼ぶ）。読んでいる物・待っている物と同じなら何もしない。
     void order(const Key& key, const View& v, const Look& look) {
         if ((busy_ && key == busyKey_) || (want_ && key == want_->key) || (broken_ && key == brokenKey_)) return;
-        ++turn_; // （続きの読みは、もう要らない）
+        const uint32_t turn = ++turn_; // （前の続きの読みは、もう要らない）
         auto job = std::make_unique<Job>(Job{key, v, *v.setup, look});
+        job->epoch = epoch_, job->turn = turn;
         if (!thread_.joinable()) thread_ = Thread([this] { work(); });
         if (want_) tick(&Counts::dropped);
         want_ = std::move(job);
@@ -344,7 +348,7 @@ private:
         for (;;) {
             wake_.wait(g, [this] { return quit_ || want_; });
             if (quit_) return;
-            const std::unique_ptr<Job> job = std::move(want_);
+            std::unique_ptr<Job> job = std::move(want_);
             busy_ = true, busyKey_ = job->key;
             g.unlock();
             // （規則は写しを使う：読んでいる間に局が終わって、元が消える事がある）
@@ -361,11 +365,14 @@ private:
             g.lock();
             if (done) {
                 result_ = r, readyKey_ = job->key, ready_ = true;
-                if (on && !want_ && further_.joinable() && asked_) handOver(*job, r);
+                if (on && !want_ && further_.joinable() && asked_) handOver(job, r);
             }
             else brokenKey_ = job->key, broken_ = true, tick(&Counts::failed);
             busy_ = false; // （失敗した時も必ず下ろす。残すと、木の手伝いの1本が休んだままになる）
             running_.store(want_ != nullptr, std::memory_order_release);
+            g.unlock();
+            job.reset();
+            g.lock();
         }
     }
     struct Job {
@@ -377,21 +384,17 @@ private:
         ai::BuildResult first{};
         reply::Kept kept{};
         bool deeper = false, wider = false;
-        uint32_t turn = 0;
+        uint32_t turn = 0, epoch = 0;
     };
 
     // ---- 続きの読み（bmore）
     // 初めの読みのスレッドが、答えを渡した後に頼む（lock_ を持って呼ぶ）。
-    void handOver(const Job& from, const ai::BuildResult& r) {
+    void handOver(std::unique_ptr<Job>& job, const ai::BuildResult& r) {
+        if (!asked_ || job->turn != turn_) return;
         if (!reply_.deeper && !reply_.wider) return tick(&Counts::reached);
-        try {
-            auto job = std::make_unique<Job>(from);
-            job->first = r, job->deeper = reply_.deeper, job->wider = reply_.wider, job->turn = ++turn_;
-            delete next_.exchange(job.release());
-            ++bell_, bell_.notify_one();
-        } catch (...) {
-            tick(&Counts::cut);
-        }
+        job->first = r, job->deeper = reply_.deeper, job->wider = reply_.wider;
+        job.reset(next_.exchange(job.release())); // （受け取られなかった前の依頼は、錠を外してから捨てる）
+        ++bell_, bell_.notify_one();
     }
     void goOn() {
         if (lower) lowerThread = &lower;
@@ -404,6 +407,7 @@ private:
                 bell_.wait(seen);
                 continue;
             }
+            if (!asked_ || job->turn != turn_) continue;
             tick(&Counts::further);
             const auto t0 = std::chrono::steady_clock::now();
             try {
@@ -427,7 +431,7 @@ private:
         job.view.setup = &job.setup, job.view.pub.rules = &job.setup.rules, job.view.pub.timing = &job.setup.timing;
         deep_.turn = &turn_, deep_.mine = job.turn, deep_.held = &kept_; // （控えを使うのは1段目だけ：見つけた物は best に入り、後の段は幅で広がる）
         const int root = job.view.pub.player[job.view.seat].nextPair - 1;
-        if (root < kept_.first) kept_.begin(root); // （次の局）
+        kept_.resume(root, job.epoch);
         kept_.add(job.kept);
         if (whole(job.first, job.look)) return true;
         ai::Params q = params_;
@@ -437,7 +441,7 @@ private:
         for (bool same = deeper && q.depth() > params_.depth();; same = false) { // same：幅はそのままで、深くするだけ
             if (!same && !wider) return !deeper;
             if (!same && (q.beamWidth *= 2) > WIDEST) return false;
-            if (deep_.held) now_.begin(root);
+            if (deep_.held) now_.begin(root), now_.epoch = job.epoch;
             deep_.leaves = deep_.held ? &now_ : &kept_;
             ai::BuildResult r;
             {
@@ -451,6 +455,7 @@ private:
             if (whole(best, job.look)) wider = deeper = false;
             {
                 std::lock_guard<std::mutex> g(bestLock_);
+                if (!asked_ || job.turn != turn_) return false;
                 best_ = best, bestKey_ = job.key, bestNo_ = made_.load(std::memory_order_relaxed) + 1;
             }
             made_.store(bestNo_, std::memory_order_release);
@@ -497,6 +502,7 @@ private:
     // bestLock_ で守る（木は、取れなければ待たない）。
     reply::Beam deep_;  // 続きの読み（kept_ と同じく、続きのスレッドだけが触る）
     reply::Kept kept_, now_; // 続きの読みで残った盤の控え（now_ は、読んでいる間の書く所）
+    uint32_t epoch_ = 0;
     std::atomic<Job*> next_{nullptr};
     std::atomic<uint32_t> turn_{0}, bell_{0}, made_{0}; // 続きを読んでよい番号、頼みが来た合図、出来た答えの番号
     std::atomic<bool> closing_{false}, asked_{false};   // asked_：木が動いていて、差し替えを受け取れる

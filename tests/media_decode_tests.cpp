@@ -184,6 +184,18 @@ int main() {
             }
         };
 
+#ifndef OLD_WAY
+        run("audio device ready late", [&] {
+            int tries = 0, waits = 0;
+            const bool ready = play::prepareCheckAudio([&] { return ++tries == 3; }, [&] { ++waits; });
+            check(ready && tries == 3 && waits == 2, "music checked before playback was available");
+        });
+        run("audio device unavailable", [&] {
+            int tries = 0;
+            const bool ready = play::prepareCheckAudio([&] { ++tries; return false; }, [] {});
+            check(!ready && tries <= 1000, "an absent device must still fail within the limit");
+        });
+#endif
         run("music longer than the limit", [&] {
             const std::filesystem::path wav = folder / "long.wav";
             writeWav(wav, 1u << 20); // (4 MiB of samples)

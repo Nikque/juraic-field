@@ -59,6 +59,7 @@ struct World {
     int fanAt = -1;                // 通し番号 fanAt の組（known 以後の時だけ）は、hidden から引かずに fan にする。-1：切
     Pair fan{};
     // 追加の読み取りが入の時だけ（切の時は、どれも空のまま）。
+    bool knownOrder = false; // 網でも分かっている列を使う
     bool beyond = false;              // known が窓より先まである。木の中では本物の組で進め、網と鍵には窓までしか見せない
     std::optional<std::array<uint8_t, W>> order[2]; // その席に次に降る端数のおじゃまの列の順。redraw でも消さない
     int8_t held = -1; // この席の空中の組は、確かめの少し前まで手元に見えている（env::heldWay）。-1：両席とも、道の表の固定のとおり
@@ -102,9 +103,20 @@ struct View {
     static constexpr int AHEAD = 64; // （攻めが降るまでに置ける組より多い数）
     Pair ahead[AHEAD];
     int aheadCount = 0;
-    // 自分に次に降る端数のおじゃまの列の順（World::order が分かっている時だけ）。これも、ビームだけが読む
+    // 次に降る端数の列。ビームと、knownOrder が真の時だけ網も使う。
     std::optional<std::array<uint8_t, W>> order;
-    std::optional<std::array<uint8_t, W>> opOrder; // 相手に次に降る分の順（同じく、分かっている時だけ。返しの読みだけが使う）
+    std::array<std::optional<ai::Duel::Columns>, 2> columns{};
+    std::optional<std::array<uint8_t, W>> opOrder; // 相手に次に降る分の順
+    bool knownOrder = false;
+    uint64_t orderKey() const {
+        if (!knownOrder || (!order && !opOrder)) return 0;
+        uint64_t key = 1;
+        for (const auto* o : {&order, &opOrder}) {
+            key = key << 1 | uint64_t(o->has_value());
+            if (*o) for (uint8_t x : **o) key = key << 3 | x;
+        }
+        return key;
+    }
     int8_t held = -1; // World::held の写し（網の入力の、空中の組の時刻に使う。木の鍵には入れない）
     int loose = 0;    // 相手がまだ次の組を持っていない時の、World::loose
     int behind = 0;   // 相手の組が最後に手元に見えていたのは、S の何フレーム前か（net/search.h の Root::rivalBehind。根だけ）

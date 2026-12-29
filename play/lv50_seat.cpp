@@ -185,7 +185,7 @@ public:
             const auto lockDiff = s.lockFrame[1] + s.lockBoard[1];
             const auto spawnDiff = s.spawnFrame[1] + s.spawnBoard[1];
             const auto changes = source->stats.rebuiltPairs;
-            lines << rounds[written] << '\t' << r.pair << '\t' << r.frame << "\tLv50\t"
+            lines << rounds[written] << '\t' << r.pair << '\t' << r.frame << "\tLv" << netLevel << '\t'
                   << names[int(r.from)] << '\t' << r.trials << '\t' << r.carried << '\t'
                   << (written < details.size() ? details[written] : std::string("-\t-")) << "\t-\t" << r.thirdFrames << '\t' << r.switched
                   << '\t' << lockDiff - locks << '\t' << spawnDiff - spawns << '\t' << changes - rebuilt
@@ -328,26 +328,27 @@ uint8_t fillSpareFrame14(juraic::ai::Agent& agent, const juraic::ai::Observation
     return buttons;
 }
 
-std::unique_ptr<juraic::ai::Agent> makeNetSeat14(std::string& reason) {
-    const auto prepared = lv50::prepared();
+std::unique_ptr<juraic::ai::Agent> makeNetSeat14(std::string& reason, int level) {
+    const auto prepared = lv50::prepared(level);
     if (!prepared) {
-        reason = "Lv50 の準備ができていません";
+        reason = "Lv" + std::to_string(level) + " の準備ができていません";
         return {};
     }
     try {
         auto result = std::make_unique<RealGameSeat>(lv50::seatConfig(*prepared));
+        result->netLevel = level;
         reason.clear();
         return result;
     } catch (const std::exception& e) {
         reason = e.what();
     } catch (...) {
-        reason = "Lv50 を始められません";
+        reason = "Lv" + std::to_string(level) + " を始められません";
     }
     return {};
 }
 
-std::string netSeatSettings14() {
-    const auto prepared = lv50::prepared();
+std::string netSeatSettings14(int level) {
+    const auto prepared = lv50::prepared(level);
     return prepared ? prepared->settings : std::string();
 }
 
@@ -662,7 +663,7 @@ int checkNetSeat(const fs::path& file) {
     if (!report) return 2;
     try {
         using namespace juraic;
-        const auto prepared = lv50::prepared();
+        const auto prepared = lv50::prepared(50);
         if (!prepared) throw std::runtime_error("Lv50 の準備ができていません");
         report << prepared->about << "設定 " << prepared->settings << '\n';
         struct Priority {

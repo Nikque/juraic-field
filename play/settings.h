@@ -76,7 +76,7 @@ struct Settings {
     // PlacementAgent::fastestWays: a pair moved on the ground before it locks, turns that push the pair aside) -,
     // 0 = the level as it is, the straight way. No part without the cancel or below that level. aiEx: the 2P side,
     // aiEx1: the 1P side when two AIs are watched. The screens change it together with the level (Lv 36 → Lv 36Ex).
-    // 2 with the last level (AI_LEVEL_MARK): Lv50; where it cannot play, the seat plays the Ex of the last level.
+    // 2 and 3 with the last level: Lv50 and Lv51; where it cannot play, the seat plays the Ex of the last level.
     int aiEx = 0, aiEx1 = 0;
     // How the buttons of a person reach the game (play/input.h). Not rules: a replay holds the
     // buttons as these have made them.
@@ -108,20 +108,24 @@ inline void stepAiLevel(Settings& s, int seat, int by) {
     int& level = seat ? s.aiLevel : s.aiLevel1;
     int& mark = seat ? s.aiEx : s.aiEx1;
     if constexpr (lv50::BUILT) {
-        // Lv50 stands after the Ex of the last level and before Lv 1.
+        // Lv50 and Lv51 stand after the Ex of the last level and before Lv 1.
         if (by > 1 || by < -1) {
             for (int k = by < 0 ? -by : by; k > 0; --k) stepAiLevel(s, seat, by < 0 ? -1 : 1);
             return;
         }
-        const bool lv50 = picksLv50(level, style, mark, s.rules.cancel);
+        const int net = netLevel(level, style, mark, s.rules.cancel);
         const bool top = !style && levelEx(level, mark != 0, s.rules.cancel) && level == juraic::ai::LAST_LEVEL;
-        if (lv50 && by < 0) {
-            mark = 1;
+        if (net && by < 0) {
+            --mark;
             return;
         }
-        if ((top && !lv50 && by > 0) || (!style && level == 1 && by < 0)) {
+        if (top && mark < LAST_AI_MARK && by > 0) {
+            ++mark;
+            return;
+        }
+        if (!style && level == 1 && by < 0) {
             if (!s.rules.cancel) (seat ? s.aiEx1 : s.aiEx) = 0, s.rules.cancel = true;
-            level = juraic::ai::LAST_LEVEL, mark = AI_LEVEL_MARK;
+            level = juraic::ai::LAST_LEVEL, mark = LAST_AI_MARK;
             return;
         }
     }
@@ -144,16 +148,18 @@ inline constexpr unsigned LEVEL_GROUP_COLORS[juraic::ai::LEVEL_GROUPS] = {0x8FD6
 inline std::wstring levelText(int level, bool ex = false, bool quiet = false) { return aiLevelName(level, quiet, ex) + L"　" + LEVEL_GROUP_NAMES[juraic::ai::levelGroup(level)]; }
 inline unsigned levelColor(int level) { return LEVEL_GROUP_COLORS[juraic::ai::levelGroup(level)]; }
 // The level of a seat as the settings have it.
-inline bool seatPicksLv50(const Settings& s, int seat) {
-    return lv50::BUILT && picksLv50(seat ? s.aiLevel : s.aiLevel1, seat ? s.aiStyle : s.aiStyle1, seat ? s.aiEx : s.aiEx1, s.rules.cancel);
+inline int seatNetLevel(const Settings& s, int seat) {
+    if (!lv50::BUILT) return 0;
+    return netLevel(seat ? s.aiLevel : s.aiLevel1, seat ? s.aiStyle : s.aiStyle1, seat ? s.aiEx : s.aiEx1, s.rules.cancel);
 }
 inline std::wstring seatLevelText(const Settings& s, int seat) {
-    if (seatPicksLv50(s, seat)) return AI_LEVEL_TEXT;
+    if (const int net = seatNetLevel(s, seat)) return netLevelText(net);
     const int style = seat ? s.aiStyle : s.aiStyle1, level = styleLevel(seat ? s.aiLevel : s.aiLevel1, style);
     return levelText(level, !style && levelEx(level, (seat ? s.aiEx : s.aiEx1) != 0, s.rules.cancel), style != 0);
 }
 inline unsigned seatLevelColor(const Settings& s, int seat) {
-    return seatPicksLv50(s, seat) ? AI_LEVEL_COLOR : levelColor(styleLevel(seat ? s.aiLevel : s.aiLevel1, seat ? s.aiStyle : s.aiStyle1));
+    if (const int net = seatNetLevel(s, seat)) return netLevelColor(net);
+    return levelColor(styleLevel(seat ? s.aiLevel : s.aiLevel1, seat ? s.aiStyle : s.aiStyle1));
 }
 
 // The parts of the settings screen.
@@ -256,13 +262,13 @@ struct SettingsTable {
             // (with the cancel the levels from LEVEL_EX_FROM up come twice, the second time as "Ex": the row steps through
             //  both and keeps the mark in aiEx, which has no row of its own - play/level_ex.h)
             {L"AI のレベル（2P 側）", "aiLevel", 1, juraic::ai::LAST_LEVEL, 1, [](Settings& x) -> int& { return x.aiLevel; },
-             [this, &s](int v) { return lv50::BUILT && picksLv50(v, s.aiStyle, s.aiEx, cancel != 0) ? std::wstring(AI_LEVEL_TEXT) : levelText(styleLevel(v, s.aiStyle), !s.aiStyle && levelEx(v, s.aiEx != 0, cancel != 0), s.aiStyle != 0); }},
-            {L"AI の Ex（2P 側）", "aiEx", 0, AI_LEVEL_MARK, 1, [](Settings& x) -> int& { return x.aiEx; }, onOff},
+             [this, &s](int v) { const int net = netLevel(v, s.aiStyle, s.aiEx, cancel != 0); return lv50::BUILT && net ? std::wstring(netLevelText(net)) : levelText(styleLevel(v, s.aiStyle), !s.aiStyle && levelEx(v, s.aiEx != 0, cancel != 0), s.aiStyle != 0); }},
+            {L"AI の Ex（2P 側）", "aiEx", 0, LAST_AI_MARK, 1, [](Settings& x) -> int& { return x.aiEx; }, onOff},
             {L"AI（観戦の 1P 側）", "aiStyle1", 0, 1, 1, [](Settings& x) -> int& { return x.aiStyle1; },
              [](int v) { return std::wstring(v ? L"Juraic 催促（極小）" : L"Juraic 催促（小）"); }},
             {L"AI のレベル（観戦の 1P 側）", "aiLevel1", 1, juraic::ai::LAST_LEVEL, 1, [](Settings& x) -> int& { return x.aiLevel1; },
-             [this, &s](int v) { return lv50::BUILT && picksLv50(v, s.aiStyle1, s.aiEx1, cancel != 0) ? std::wstring(AI_LEVEL_TEXT) : levelText(styleLevel(v, s.aiStyle1), !s.aiStyle1 && levelEx(v, s.aiEx1 != 0, cancel != 0), s.aiStyle1 != 0); }},
-            {L"AI の Ex（観戦の 1P 側）", "aiEx1", 0, AI_LEVEL_MARK, 1, [](Settings& x) -> int& { return x.aiEx1; }, onOff},
+             [this, &s](int v) { const int net = netLevel(v, s.aiStyle1, s.aiEx1, cancel != 0); return lv50::BUILT && net ? std::wstring(netLevelText(net)) : levelText(styleLevel(v, s.aiStyle1), !s.aiStyle1 && levelEx(v, s.aiEx1 != 0, cancel != 0), s.aiStyle1 != 0); }},
+            {L"AI の Ex（観戦の 1P 側）", "aiEx1", 0, LAST_AI_MARK, 1, [](Settings& x) -> int& { return x.aiEx1; }, onOff},
             // (the pictures: one for each field and one for the rest of the screen; toko's field is the first player's)
             {L"背景（1P 側のフィールド）", PICTURE_KEYS[PICTURE_FIELD1], 0, int(s.backgroundFiles[PICTURE_FIELD1].size()), 1, [](Settings& x) -> int& { return x.background[PICTURE_FIELD1]; }, picture(PICTURE_FIELD1)},
             {L"背景（2P 側のフィールド）", PICTURE_KEYS[PICTURE_FIELD2], 0, int(s.backgroundFiles[PICTURE_FIELD2].size()), 1, [](Settings& x) -> int& { return x.background[PICTURE_FIELD2]; }, picture(PICTURE_FIELD2)},
@@ -286,7 +292,8 @@ struct SettingsTable {
         for (SettingItem& item : items) {
             if (item.key == "aiLevel" || item.key == "aiLevel1")
                 item.color = [this, &s, seat = int(item.key == "aiLevel")](int v) {
-                    return lv50::BUILT && picksLv50(v, seat ? s.aiStyle : s.aiStyle1, seat ? s.aiEx : s.aiEx1, cancel != 0) ? AI_LEVEL_COLOR : levelColor(v);
+                    const int net = netLevel(v, seat ? s.aiStyle : s.aiStyle1, seat ? s.aiEx : s.aiEx1, cancel != 0);
+                    return lv50::BUILT && net ? netLevelColor(net) : levelColor(v);
                 };
             if (item.key == "aiLevel")
                 item.change = [this](Settings& x, int by) {

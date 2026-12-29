@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(juraic_field VERSION 1.01 LANGUAGES CXX)
+project(juraic_field VERSION 1.1 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED YES)
@@ -155,6 +155,12 @@ if(JURAIC_NET_SEAT AND TARGET juraic_field_game)
     endif()
     if(MSVC)
         target_link_options(juraic_field_game PRIVATE /STACK:8388608)
+        # The sums of the net in a file of their own, always compiled for speed and left out of the profile: link.exe compiles
+        # for speed only the functions that make up nearly all of what the training ran, and these alone would be that, with
+        # the search and the replies left to be compiled for size (lv50/net/lnet.h, engineOf).
+        target_sources(juraic_field_game PRIVATE lv50/net/lnet_kernels.cpp)
+        target_compile_definitions(juraic_field_game PRIVATE LV50_KERNELS_APART=1)
+        set_source_files_properties(lv50/net/lnet_kernels.cpp PROPERTIES COMPILE_OPTIONS "/GL-")
     else()
         # (the same numbers on every machine: a product and a sum are not made into one operation. GCC: at -O3 this file
         # takes many minutes and gigabytes; its heavy loops are written with the instructions themselves)
@@ -168,8 +174,16 @@ if(JURAIC_NET_SEAT AND TARGET juraic_field_game)
         endif()
         add_custom_command(TARGET juraic_field_game POST_BUILD
             COMMAND ${CMAKE_COMMAND} -E make_directory "${game_files}/lv50"
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/lv50/net.lbin" "${CMAKE_CURRENT_SOURCE_DIR}/lv50/ways.bin" "${game_files}/lv50"
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/lv50/net.lbin" "${CMAKE_CURRENT_SOURCE_DIR}/lv50/net51.lbin" "${CMAKE_CURRENT_SOURCE_DIR}/lv50/ways.bin" "${game_files}/lv50"
             VERBATIM)
+        # The headless check may run outside the source tree.
+        file(GLOB lv51_sample CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/lv51-match.txt")
+        if(lv51_sample)
+            add_custom_command(TARGET juraic_field_game POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E make_directory "${game_files}/tests/fixtures"
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different "${lv51_sample}" "${game_files}/tests/fixtures"
+                VERBATIM)
+        endif()
     endif()
 endif()
 
@@ -207,6 +221,14 @@ if(BUILD_TESTING)
         target_include_directories(lv50_level_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
         target_compile_definitions(lv50_level_tests PRIVATE JURAIC_NET_SEAT=1)
         add_test(NAME lv50_level COMMAND lv50_level_tests)
+        add_executable(lv50_match_tests tests/lv50_level_tests.cpp play/lv50_engine.cpp)
+        target_include_directories(lv50_match_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/lv50)
+        target_compile_definitions(lv50_match_tests PRIVATE JURAIC_NET_SEAT=1 LV50_INT8=1 JURAIC_MIXED_TEST=1)
+        target_link_libraries(lv50_match_tests PRIVATE Threads::Threads)
+        if(MSVC)
+            target_link_options(lv50_match_tests PRIVATE /STACK:8388608)
+        endif()
+        add_test(NAME lv50_match COMMAND lv50_match_tests "${CMAKE_CURRENT_SOURCE_DIR}")
         # When its large memory is given back (play/lv50_lend.h). (With its network: --check-lv50-match of the game.)
         add_executable(lv50_lend_tests tests/lv50_lend_tests.cpp play/lv50_lend.h)
         target_include_directories(lv50_lend_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/lv50)
@@ -282,7 +304,7 @@ if(BUILD_TESTING)
         if(MSVC)
             target_link_options(lv50_ways_gen_tests PRIVATE /STACK:8388608)
         endif()
-        add_test(NAME lv50_ways_gen COMMAND lv50_ways_gen_tests)
+        add_test(NAME lv50_ways_gen COMMAND lv50_ways_gen_tests "${CMAKE_CURRENT_SOURCE_DIR}/lv50")
         # lv50/ways.bin is a table of this source: ways drawn at random are searched again.
         add_test(NAME lv50_ways COMMAND lv50_ways_gen check "${CMAKE_CURRENT_SOURCE_DIR}/lv50/ways.bin" 2 6000 1)
     endif()
@@ -501,12 +523,13 @@ target_link_libraries(ai_tests PRIVATE Threads::Threads)
             target_include_directories(realgame_character_tests PRIVATE third_party/ViGEmClient/include)
             target_link_libraries(realgame_character_tests PRIVATE windowsapp d3d11 dxgi dwmapi user32 winmm)
             if(JURAIC_REALGAME_MEMORY)
-                target_compile_definitions(realgame_character_tests PRIVATE JURAIC_REALGAME_MEMORY=1)
+                target_compile_definitions(realgame_character_tests PRIVATE JURAIC_REALGAME_MEMORY=1 JURAIC_NET_SEAT=1)
             endif()
             add_test(NAME realgame_character COMMAND realgame_character_tests)
             # The client of ViGEmBus itself, with or without the driver: what it keeps of a client disconnected and freed.
             add_executable(vigem_client_tests tests/vigem_client_tests.cpp)
-            target_link_libraries(vigem_client_tests PRIVATE vigem_client)
+            target_include_directories(vigem_client_tests PRIVATE third_party/ViGEmClient/include third_party/ViGEmClient/src)
+            target_link_libraries(vigem_client_tests PRIVATE setupapi)
             add_test(NAME realgame_vigem_client COMMAND vigem_client_tests)
         endif()
     endif()

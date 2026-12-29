@@ -375,6 +375,33 @@ struct Duel {
     Rng garbageRng[2]{Rng(0), Rng(0)};
     bool fullGarbageOrder = false;
     std::array<std::optional<std::array<uint8_t, W>>, 2> nextGarbageOrder{};
+    // Only a seat whose random state was read knows the order after the next drop.
+    struct Columns {
+        uint32_t state;
+        uint8_t cursor;
+        bool operator==(const Columns&) const = default;
+        uint64_t key() const { return uint64_t(state) << 8 | cursor; }
+        std::array<uint8_t, W> order() const {
+            uint32_t s = state;
+            std::array<uint8_t, W> remaining{0, 1, 2, 3, 4, 5}, out{};
+            for (size_t i = 0; i < W; ++i) {
+                s = s * 1566083941u + 2531011u;
+                const size_t pick = ((s >> 16) * (W - i)) >> 16;
+                out[(i + W - cursor) % W] = remaining[pick];
+                for (size_t j = pick; j + 1 < W - i; ++j) remaining[j] = remaining[j + 1];
+            }
+            return out;
+        }
+    };
+    std::array<std::optional<Columns>, 2> columns{};
+    void usedOrder(int seat, int amount) {
+        auto& order = nextGarbageOrder[size_t(seat)];
+        auto& c = columns[size_t(seat)];
+        if (!c) return order.reset();
+        for (int k = 0; k < W; ++k) c->state = c->state * 1566083941u + 2531011u;
+        c->cursor = uint8_t((c->cursor + amount) % W);
+        order = c->order();
+    }
     // Params::x3TallPaths. 0: placeFast takes the frame of the lock from the Timing tables, whatever
     // the field. n: from the buttons of InputPlanner when a column of n pieces or more stands between
     // the column the pair appears in and its placement (both pieces), or next to them.
@@ -525,27 +552,32 @@ private:
     // The garbage sure above player i by the end of the frame `at` of its check falls, and its next pair is on its way.
     void settle(int i, int64_t at) {
         DuelPlayer& p = player[i];
-        int heights[W], placed[W];
-        p.field.heights(heights);
-        auto& order = nextGarbageOrder[size_t(i)];
-        if (fullGarbageOrder && p.incoming.confirmed > 0 && rules->maxGarbagePerDrop > 0) {
-            // A paired counterfactual uses the same permutation at each
-            // drop number even when its offsets change the remainder.
-            std::array<uint8_t, W> columns{0, 1, 2, 3, 4, 5};
-            garbageRng[i].partialShuffle(columns.data(), columns.size(), columns.size() - 1);
-            Rng unused = garbageRng[i];
-            p.dropped = dropGarbage(p.field, p.incoming, *rules, unused, placed, order ? &*order : &columns);
+        int floors[W], placed[W], fell[W];
+        // (most settles have nothing to drop: the floors are not read and no random number is used)
+        if (p.incoming.confirmed <= 0 || rules->maxGarbagePerDrop <= 0) {
+            p.dropped = 0;
         } else {
-            p.dropped = dropGarbage(p.field, p.incoming, *rules, garbageRng[i], placed, order ? &*order : nullptr);
+            garbageFloors(p.field, floors);
+            auto& order = nextGarbageOrder[size_t(i)];
+            if (fullGarbageOrder) {
+                // A paired counterfactual uses the same permutation at each
+                // drop number even when its offsets change the remainder.
+                std::array<uint8_t, W> columns{0, 1, 2, 3, 4, 5};
+                garbageRng[i].partialShuffle(columns.data(), columns.size(), columns.size() - 1);
+                Rng unused = garbageRng[i];
+                p.dropped = dropGarbage(p.field, p.incoming, *rules, unused, placed, order ? &*order : &columns, fell);
+            } else {
+                p.dropped = dropGarbage(p.field, p.incoming, *rules, garbageRng[i], placed, order ? &*order : nullptr, fell);
+            }
+            if (p.dropped > 0) {
+                usedOrder(i, p.dropped);
+                if (firstDrops && !(*firstDrops)[i].amount) (*firstDrops)[i] = {at, p.dropped, p.field};
+            }
+            p.fallen += p.dropped;
         }
-        if (p.dropped > 0) {
-            order.reset();
-            if (firstDrops && !(*firstDrops)[i].amount) (*firstDrops)[i] = {at, p.dropped, p.field};
-        }
-        p.fallen += p.dropped;
         p.settleFrame = at;
         p.phase = DuelPhase::Spawn;
-        p.at = at + (p.dropped ? timing->garbageFrames(heights, placed, p.dropped) : 0) + timing->nextFrames;
+        p.at = at + (p.dropped ? timing->garbageFrames(floors, fell, p.dropped) : 0) + timing->nextFrames;
     }
     // The checks that were due before the frame played next (Observation::overdue): made before anything that frame does,
     // so that what is confirmed in it does not fall after them, and counted from the frames they were due in.
@@ -571,7 +603,12 @@ public:
             int64_t next = until;
             for (const DuelPlayer& p : player)
                 if (p.phase != DuelPhase::Control && p.phase != DuelPhase::Dead && p.at < next) next = p.at;
-            for (const DuelPlayer& p : player)
+            // Nothing in the air, nothing held back and no confirmation waiting on either side: the ledger has no
+            // date to look for and, at `next`, only the owed flags to set.
+            Incoming &a = player[0].incoming, &b = player[1].incoming;
+            const bool idle = !(a.flyCount | a.airCount | a.ownCount | b.flyCount | b.airCount | b.ownCount)
+                              && a.confirmAt < 0 && b.confirmAt < 0;
+            if (!idle) for (const DuelPlayer& p : player)
                 if (const int64_t k = ledgerNext(p.incoming, frame); k >= 0 && k < next) next = k;
             if (next >= until) break;
             if (next < frame) {
@@ -583,14 +620,19 @@ public:
             frame = next;
             const int64_t due[2] = {player[0].incoming.confirmAt, player[1].incoming.confirmAt};
             int spawned = 0;
-            int released[2], made[2];
-            ledgerStart(player[0].incoming, player[1].incoming, *timing, frame, released, made);
-            for (int i = 0; i < 2; ++i)
-                if (released[i] >= 0)
-                    if (auto* fire = exchangeTrace ? exchangeTrace->get(i, player[i].moves) : nullptr) {
-                        fire->sent += released[i];
-                        fire->offset += made[i] - released[i];
-                    }
+            if (idle) {
+                a.owed = a.total() > 0;
+                b.owed = b.total() > 0;
+            } else {
+                int released[2], made[2];
+                ledgerStart(player[0].incoming, player[1].incoming, *timing, frame, released, made);
+                for (int i = 0; i < 2; ++i)
+                    if (released[i] >= 0)
+                        if (auto* fire = exchangeTrace ? exchangeTrace->get(i, player[i].moves) : nullptr) {
+                            fire->sent += released[i];
+                            fire->offset += made[i] - released[i];
+                        }
+            }
             for (int i = 0; i < 2; ++i) {
                 DuelPlayer& p = player[i];
                 if (p.at != frame || p.phase == DuelPhase::Control || p.phase == DuelPhase::Dead) continue;

@@ -1049,7 +1049,7 @@ static void testLockToNextPair() {
                     if (c.lie >= 0 && (now.grounded ? (c.split ? int(now.groundFrames) : restedFrames(now, tm)) + 1 < c.lie : !cancel)) down &= uint8_t(~BTN_DOWN);
                 }
                 int before[W];
-                p.field.heights(before);
+                garbageFloors(p.field, before);
                 const uint8_t buttons[2] = {down, 0};
                 r.step(buttons, e);
                 const int64_t frame = r.frame - 1;
@@ -1272,10 +1272,65 @@ static void testRecordedRules() {
         for (int x = 0; x < W; ++x) h[x] = 12, placed[x] = 1;
         check(TM.garbageFrames(h, placed, 30) - TM.garbageFrames(h, placed, 6) == TM.garbageShake[30] - TM.garbageShake[6],
               "recorded rules: the shake of a drop of 30 of which 6 found a place");
-        // (no column with room: nothing stays on the field, and the drop lasts a frame)
-        for (int x = 0; x < W; ++x) h[x] = 13, placed[x] = 0;
-        check(TM.garbageFrames(h, placed, 6) == 1 && TM.garbageFrames(h, placed, 0) == 0,
-              "recorded rules: a drop of which no piece stays on the field lasts a frame");
+        // A piece on a column 13 high is lost, but falls to the 14th row first: 22, 21, 20, 22 and 21 frames in the records.
+        // On a column full to that row it does not fall: a frame, and 15 and 29 for two and four pieces.
+        static constexpr int LOST[W] = {22, 21, 0, 20, 22, 21}; // (no record of the third column)
+        for (int x = 0; x < W; ++x) {
+            if (!LOST[x]) continue;
+            std::fill(h, h + W, 13), std::fill(placed, placed + W, 0);
+            placed[x] = 1;
+            check(TM.garbageFrames(h, placed, 1) == LOST[x], "recorded rules: a piece lost on a column 13 high takes its fall");
+            h[x] = 14;
+            check(TM.garbageFrames(h, placed, 1) == 1 && TM.garbageFrames(h, placed, 0) == 0,
+                  "recorded rules: a drop on a column full to the 14th row lasts a frame");
+        }
+        std::fill(h, h + W, 14), std::fill(placed, placed + W, 1);
+        check(TM.garbageFrames(h, placed, 2) == 15 && TM.garbageFrames(h, placed, 4) == 29,
+              "recorded rules: two and four pieces on columns full to the 14th row");
+        // One piece that falls, on a column 13 high, ends that: its fall is all there is.
+        h[4] = 13;
+        check(TM.garbageFrames(h, placed, 4) == LOST[4], "recorded rules: a piece lost on a column 13 high among columns full to the 14th row");
+        // Both tables are the shake of the field: it begins with 255 for 30 pieces when nothing falls and 13 % of that as
+        // pieces land, two frames before the end of their fall, is 5 % less each frame, and ends below 8.
+        const auto shaken = [](int from) {
+            int frames = 0;
+            for (double left = from; frames == 0 || left >= 8; ++frames) left *= .95;
+            return frames;
+        };
+        for (int n = 1; n <= 30; ++n) {
+            const int landing = shaken(255 * n / 30 * 13 / 100) - 2;
+            check(TM.garbageShake[n] == (landing > 0 ? landing : 0) && TM.emptyDrop[n] == shaken(255 * n / 30), "a table is not the shake of the field");
+        }
+        // The same in a round, in the search and in a turn: the next pair comes that much after the check that finds nothing.
+        for (int x = 0; x < W; ++x)
+            for (const bool full : {false, true}) {
+                GameField g;
+                Cell colour = 1;
+                for (int c = 0; c < W; ++c)
+                    for (int y = 0; y < (c == DEATH_X ? 9 : 13); ++y) detail::putCell(g, c, y, colour = Cell((c + y / 2) % 4 + 1));
+                for (int c = 0; c < W; ++c)
+                    if (full && c != DEATH_X) g.row14[size_t(c)] = 1;
+                int floors[W], fell[W], stay[W];
+                garbageFloors(g, floors);
+                check(floors[DEATH_X] == 9 && (x == DEATH_X || floors[x] == (full ? 14 : 13)), "the 14th row is not counted for garbage");
+                Incoming in;
+                in.confirmed = 1;
+                Rng rng(1);
+                std::array<uint8_t, W> order{};
+                for (int c = 0; c < W; ++c) order[size_t(c)] = uint8_t((x + c) % W);
+                GameField after = g;
+                const int taken = dropGarbage(after, in, Rules{}, rng, stay, &order, fell);
+                check(taken == 1 && fell[x] == 1 && stay[x] == (x == DEATH_X), "a lost piece is not told");
+                const int want = x == DEATH_X ? TM.garbageCell[9][x] : full ? 1 : TM.garbageCell[13][x];
+                check(TM.garbageFrames(floors, fell, taken) == want, "the frames of a drop of one piece");
+                // Three pieces, all of them on columns with nothing left to take one.
+                if (!full || x > 2) continue;
+                std::array<uint8_t, W> sides{0, 1, 3, 4, 5, 2};
+                std::rotate(sides.begin(), sides.begin() + x, sides.begin() + 5);
+                after = g, in.confirmed = 3;
+                check(dropGarbage(after, in, Rules{}, rng, stay, &sides, fell) == 3 && after.f.get(DEATH_X, 9) == 0 && TM.garbageFrames(floors, fell, 3) == 23,
+                      "the frames of a drop of three pieces on full columns");
+            }
     }
 
     // A lock: the landing, then the check 2 frames after it (the first wave, or the end), then the next pair 11 frames after

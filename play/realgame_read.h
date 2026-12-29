@@ -36,6 +36,11 @@
 #include <sstream>
 #include <string>
 #include <vector>
+#if defined(__SSE2__) || defined(_M_X64)
+#include <emmintrin.h>
+#elif defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 namespace play::realgame {
 
@@ -423,17 +428,62 @@ inline juraic::Cell classifyHue(const Layout& l, const Rgb& c, int degrees) {
 // Strong colour: at least 45 in a hundred as bright as white and its weakest part at most half its strongest.
 inline bool strongColour(int high, int low) { return 2 * (high - low) > high && 100 * high > 45 * 255; }
 
-// What the square around (x, y) shows (in base pixels): a piece of a colour, garbage, nothing or UNSURE. Pale grey: at
-// least 40 in a hundred as bright as white and its weakest part at least three quarters of its strongest. `mark`: the mark of the
-// screen in that cell, if any. `face`: for an UNSURE point with the warm white of a piece's face, the colour of the
-// table nearest in hue within Layout::faceHue (EMPTY for none), for read to take when the other point of the cell is
-// a piece of that colour.
-inline juraic::Cell piece(const Picture& p, const Layout& l, const Scale& s, float x, float y, const MarkedCell* mark = nullptr, juraic::Cell* face = nullptr) {
-    const Patch q(p, s, x, y, l.patch);
+struct PixelTotals {
     long r = 0, g = 0, b = 0, strong = 0, light = 0, all = 0, pr = 0, pb = 0, bright = 0;
+    bool operator==(const PixelTotals&) const = default;
+};
+
+inline PixelTotals pixelTotals(const Picture& p, const Patch& q) {
+    PixelTotals totals;
+    auto& [r, g, b, strong, light, all, pr, pb, bright] = totals;
+#if defined(__SSE2__) || defined(_M_X64)
+    // Four BGRA pixels per load. Each channel is in the low half of a 32-bit lane.
+    __m128i sum[8]{};
+    const auto mask = _mm_set1_epi32(255);
+#elif defined(__aarch64__)
+    uint32x4_t sum[8]{};
+#endif
     for (int j = q.y0; j <= q.y1; ++j) {
         const uint8_t* row = p.pixels + size_t(j) * size_t(p.stride);
-        for (int i = q.x0; i <= q.x1; ++i) {
+        int i = q.x0;
+#if defined(__SSE2__) || defined(_M_X64)
+        for (; q.y1 - q.y0 < 2048 && q.x1 - i >= 3 && q.x1 - q.x0 < 2048; i += 4) {
+            const auto v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(row + 4 * i));
+            const auto blue = _mm_and_si128(v, mask), green = _mm_and_si128(_mm_srli_epi32(v, 8), mask), red = _mm_and_si128(_mm_srli_epi32(v, 16), mask);
+            const auto hi = _mm_max_epi16(red, _mm_max_epi16(green, blue)), lo = _mm_min_epi16(red, _mm_min_epi16(green, blue));
+            const auto lit = _mm_cmpgt_epi32(hi, _mm_set1_epi32(114));
+            const auto colour = _mm_and_si128(lit, _mm_cmpgt_epi32(hi, _mm_slli_epi32(lo, 1)));
+            const auto pale = _mm_and_si128(_mm_cmpgt_epi32(hi, _mm_set1_epi32(102)), _mm_cmpgt_epi32(hi, _mm_slli_epi32(_mm_sub_epi32(hi, lo), 2)));
+            sum[0] = _mm_add_epi32(sum[0], _mm_and_si128(red, colour));
+            sum[1] = _mm_add_epi32(sum[1], _mm_and_si128(green, colour));
+            sum[2] = _mm_add_epi32(sum[2], _mm_and_si128(blue, colour));
+            sum[3] = _mm_sub_epi32(sum[3], colour);
+            sum[4] = _mm_sub_epi32(sum[4], pale);
+            sum[5] = _mm_add_epi32(sum[5], _mm_and_si128(red, pale));
+            sum[6] = _mm_add_epi32(sum[6], _mm_and_si128(blue, pale));
+            sum[7] = _mm_sub_epi32(sum[7], lit);
+        }
+#elif defined(__aarch64__)
+        for (; q.y1 - q.y0 < 2048 && q.x1 - i >= 3 && q.x1 - q.x0 < 2048; i += 4) {
+            const auto v = vreinterpretq_u32_u8(vld1q_u8(row + 4 * i));
+            const auto mask = vdupq_n_u32(255);
+            const auto blue = vandq_u32(v, mask), green = vandq_u32(vshrq_n_u32(v, 8), mask), red = vandq_u32(vshrq_n_u32(v, 16), mask);
+            const auto hi = vmaxq_u32(red, vmaxq_u32(green, blue)), lo = vminq_u32(red, vminq_u32(green, blue));
+            const auto lit = vcgtq_u32(hi, vdupq_n_u32(114));
+            const auto colour = vandq_u32(lit, vcgtq_u32(hi, vshlq_n_u32(lo, 1)));
+            const auto pale = vandq_u32(vcgtq_u32(hi, vdupq_n_u32(102)), vcgtq_u32(hi, vshlq_n_u32(vsubq_u32(hi, lo), 2)));
+            sum[0] = vaddq_u32(sum[0], vandq_u32(red, colour));
+            sum[1] = vaddq_u32(sum[1], vandq_u32(green, colour));
+            sum[2] = vaddq_u32(sum[2], vandq_u32(blue, colour));
+            sum[3] = vsubq_u32(sum[3], colour);
+            sum[4] = vsubq_u32(sum[4], pale);
+            sum[5] = vaddq_u32(sum[5], vandq_u32(red, pale));
+            sum[6] = vaddq_u32(sum[6], vandq_u32(blue, pale));
+            sum[7] = vsubq_u32(sum[7], lit);
+        }
+#endif
+        all += i - q.x0;
+        for (; i <= q.x1; ++i) {
             const int cb = row[4 * i], cg = row[4 * i + 1], cr = row[4 * i + 2];
             const int high = std::max(cr, std::max(cg, cb)), low = std::min(cr, std::min(cg, cb));
             ++all;
@@ -442,6 +492,29 @@ inline juraic::Cell piece(const Picture& p, const Layout& l, const Scale& s, flo
             else if (4 * (high - low) < high && 10 * high > 4 * 255) ++light, pr += cr, pb += cb;
         }
     }
+#if defined(__SSE2__) || defined(_M_X64) || defined(__aarch64__)
+    const auto total = [&](int k) {
+#if defined(__SSE2__) || defined(_M_X64)
+        const auto halves = _mm_add_epi32(sum[k], _mm_srli_si128(sum[k], 8));
+        return _mm_cvtsi128_si32(_mm_add_epi32(halves, _mm_srli_si128(halves, 4)));
+#else
+        return long(vaddvq_u32(sum[k]));
+#endif
+    };
+    r += total(0), g += total(1), b += total(2), strong += total(3);
+    light += total(4), pr += total(5), pb += total(6), bright += total(7);
+#endif
+    return totals;
+}
+
+// What the square around (x, y) shows (in base pixels): a piece of a colour, garbage, nothing or UNSURE. Pale grey: at
+// least 40 in a hundred as bright as white and its weakest part at least three quarters of its strongest. `mark`: the mark of the
+// screen in that cell, if any. `face`: for an UNSURE point with the warm white of a piece's face, the colour of the
+// table nearest in hue within Layout::faceHue (EMPTY for none), for read to take when the other point of the cell is
+// a piece of that colour.
+inline juraic::Cell piece(const Picture& p, const Layout& l, const Scale& s, float x, float y, const MarkedCell* mark = nullptr, juraic::Cell* face = nullptr) {
+    const Patch q(p, s, x, y, l.patch);
+    const auto [r, g, b, strong, light, all, pr, pb, bright] = pixelTotals(p, q);
     if (!all) return juraic::EMPTY;
     const juraic::Cell other = 100 * bright >= long(l.unsure) * all ? UNSURE : juraic::EMPTY;
     // (the white face of a piece is warm, garbage is grey)

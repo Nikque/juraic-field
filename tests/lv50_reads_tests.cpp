@@ -74,6 +74,22 @@ struct Answers {
 template <class Tag, typename Tag::Type M> struct Open {
     friend typename Tag::Type member(Tag) { return M; }
 };
+struct SeeMore { using Type = void (seat::NetSeat::*)(const ai::Observation&, std::vector<Pair>&, World&) const; friend Type member(SeeMore); };
+struct SeatConfig { using Type = seat::Config seat::NetSeat::*; friend Type member(SeatConfig); };
+template struct Open<SeeMore, &seat::NetSeat::seeMore>;
+template struct Open<SeatConfig, &seat::NetSeat::config_>;
+struct AirStep { using Type = void (seat::NetSeat::*)(const ai::Observation&); friend Type member(AirStep); };
+struct AirSeen { using Type = room::Mark seat::NetSeat::*; friend Type member(AirSeen); };
+struct AirLeft { using Type = int seat::NetSeat::*; friend Type member(AirLeft); };
+template struct Open<AirStep, &seat::NetSeat::airStep>;
+template struct Open<AirSeen, &seat::NetSeat::airSeen_>;
+template struct Open<AirLeft, &seat::NetSeat::airLeft_>;
+struct WaitPair { using Type = int seat::NetSeat::*; friend Type member(WaitPair); };
+struct Ranks { using Type = int seat::NetSeat::*; friend Type member(Ranks); };
+struct Forget { using Type = void (seat::NetSeat::*)(); friend Type member(Forget); };
+template struct Open<WaitPair, &seat::NetSeat::airPair_>;
+template struct Open<Ranks, &seat::NetSeat::nextCount_>;
+template struct Open<Forget, &seat::NetSeat::forgetSeen>;
 template struct Open<NextView, &seat::NetSeat::ahead_>;
 template struct Open<NextValid, &seat::NetSeat::aheadValid_>;
 template struct Open<Answers, &seat::NetSeat::beam_>;
@@ -119,6 +135,7 @@ struct Truth {
 } truth;
 struct Seen {
     int roots = 0, beyond = 0, own = 0, other = 0, views = 0, ownViews = 0, falls = 0, foreseen = 0, air = 0, now = 0, nowHeld = 0, off = 0, offAir = 0, anew = 0;
+    int64_t posts = 0, choices = 0;
 };
 
 class Source final : public real::RealSource {
@@ -142,7 +159,7 @@ public:
         CHECK(same);
         for (int i = 0; i < 2; ++i) {
             if (!reads_) {
-                CHECK(!w.order[i] && !w.beyond);
+                CHECK(!w.order[i] && !w.d.columns[i] && !w.beyond);
                 continue;
             }
             if (!w.order[i]) continue;
@@ -212,6 +229,28 @@ void playRound(uint64_t seed, bool reads, int lag, Seen& seen, int off = -1, boo
     };
     config.beforeChoose = [gate](net::room::ThinkRoom& room, const ai::Observation&) { gate->grant(room, 4); };
     seat::NetSeat agent(std::move(config));
+    ai::Observation changed;
+    World longWorld;
+    longWorld.d = ai::Duel(changed);
+    longWorld.known = 128, longWorld.beyond = true;
+    std::vector<Pair> list(128, Pair{Cell(1), Cell(2)});
+    longWorld.order[0] = Order{};
+    (agent.*member(SeatConfig{})).see = false;
+    (agent.*member(SeeMore{}))(changed, list, longWorld);
+    CHECK(!longWorld.beyond && !longWorld.order[0] && longWorld.known == windowKnown(longWorld.d) && int(list.size()) == longWorld.known);
+    (agent.*member(SeatConfig{})).see = true;
+    changed.player[0].phase = Phase::Control, changed.player[0].nextPair = 3;
+    changed.player[0].field.f.set(0, 0, Cell(1));
+    (agent.*member(AirSeen{})).board = room::boardDigest(changed.player[0].field);
+    changed.player[0].field.f.set(0, 0, Cell(2));
+    agent.*member(WaitPair{}) = 2;
+    agent.*member(AirLeft{}) = 6;
+    (agent.*member(AirStep{}))(changed);
+    CHECK(agent.*member(WaitPair{}) == -1);
+    agent.*member(WaitPair{}) = 2;
+    agent.*member(Ranks{}) = 3;
+    (agent.*member(Forget{}))();
+    CHECK(agent.*member(WaitPair{}) == -1 && agent.*member(Ranks{}) == 0);
     answers->store((agent.*member(Answers{})).get());
     struct Release {
         fake::Gate& gate;
@@ -226,6 +265,8 @@ void playRound(uint64_t seed, bool reads, int lag, Seen& seen, int off = -1, boo
     truth = Truth{}, truth.game = &game;
     for (Columns& c : truth.now) c = {uint32_t(rng.next()), uint8_t(rng.below(W))};
     Columns shown[2] = {truth.now[0], truth.now[1]};
+    real::RealWorld probe(ME);
+    bool checkedReads = false, checkedInput = false;
     std::deque<PrimarySeat14> late;
     const auto switchOff = [&] { primaryListedPairs14 = false, primaryGarbageRandom14 = false, primaryInputSeat14 = -1, source->off(); };
     uint8_t held14 = 0;
@@ -236,6 +277,37 @@ void playRound(uint64_t seed, bool reads, int lag, Seen& seen, int off = -1, boo
             if (reads && one.pairsKnown) {
                 one.listedKnown = true;
                 for (size_t k = 0; k < one.listed.size(); ++k) one.listed[k] = game.r.tsumo.pair(int(one.pose.lockedPairs) + 3 + int(k));
+            }
+        }
+        if (reads && (!checkedReads || !checkedInput)) {
+            probe.feed(s);
+            if (!checkedInput && s.seat[0]->placed && s.seat[0]->pose.operating && probe.ready()) {
+                auto buttons = s;
+                int delivered = 0;
+                for (int value : {1, 2, 0, -1}) {
+                    buttons.seat[0]->input = value < 0 ? std::optional<uint8_t>{} : std::optional<uint8_t>{uint8_t(value)};
+                    probe.feed(buttons);
+                    env::InHand hand;
+                    if (probe.rivalHand(int(buttons.seat[0]->pose.lockedPairs), hand)) {
+                        CHECK(hand.input == buttons.seat[0]->input);
+                        ++delivered;
+                    }
+                }
+                checkedInput = delivered == 4;
+            }
+            if (!checkedReads && probe.ready() && s.seat[ME]->pose.operating && s.seat[ME]->listedKnown && probe.knownPairs() > 10) {
+                auto gapSample = s;
+                gapSample.seat[ME]->garbageRandom.reset();
+                const auto before = probe.forgot();
+                probe.feed(gapSample);
+                CHECK(probe.forgot() == before + 1);
+                probe.feed(gapSample);
+                CHECK(probe.forgot() == before + 1);
+                auto& color = gapSample.seat[ME]->listed[5].axis;
+                color = color == Cell(1) ? Cell(2) : Cell(1);
+                probe.feed(gapSample);
+                CHECK(probe.forgot() == before + 2);
+                checkedReads = true;
             }
         }
         late.push_back(*s.seat[0]);
@@ -252,6 +324,7 @@ void playRound(uint64_t seed, bool reads, int lag, Seen& seen, int off = -1, boo
     Pair hand{};       // ... the pair
     uint32_t puts = 0; // ... where it was put (the placements that leave the same field)
     int put = -1;      // ... its number, until its landing is over
+    uint64_t trialsAtOff = 0;
     while (game.r.state == RoundState::Playing && game.r.frame < 1500) {
         const uint64_t clears = agent.room().counts().clears, posts = agent.room().counts().posts;
         const bool missed = gap && game.r.frame == off;
@@ -263,13 +336,16 @@ void playRound(uint64_t seed, bool reads, int lag, Seen& seen, int off = -1, boo
             if (game.r.frame == off + gap) {
                 // What was read with them is gone: the tree, and the answers. The root is handed over anew at once where a pair is in the hands.
                 ++seen.off, seen.offAir += mine.phase == Phase::Control;
+                trialsAtOff = agent.room().counts().trials;
                 CHECK(agent.room().counts().clears == clears + 1);
                 if (mine.phase == Phase::Control) CHECK(agent.room().counts().posts > posts);
             }
             net::room::Answer a;
             if (seen.anew < seen.off && agent.room().latest(a) == net::room::Match::Current && a.count > 0) {
                 ++seen.anew;
-                CHECK(gap || a.carried == 0); // (with a gap the seat is shown two frames at once: a second root may go on from the first)
+                // (after a clear, a THINK_ONLY root may add trials to the fresh tree before the first answer with moves)
+                const int64_t sinceOff = int64_t(agent.room().counts().trials - trialsAtOff);
+                CHECK(gap || (game.r.frame == off ? a.carried == 0 : a.carried <= sinceOff));
             }
         }
         if (!missed && agent.*member(NextValid{})) {
@@ -329,8 +405,433 @@ void playRound(uint64_t seed, bool reads, int lag, Seen& seen, int off = -1, boo
         source->boards.clear();
     }
     CHECK(!agent.fallback());
+    CHECK(!reads || (checkedReads && checkedInput));
+    {
+        std::lock_guard<std::mutex> g(agent.stats()->lock);
+        seen.posts += agent.stats()->posts, seen.choices += agent.stats()->choices;
+    }
     gate->close();
     agent.suspend();
+}
+
+// RivalNow attached on the frame the other player's pair appears, and reposted when it appears, disappears, or a valid
+// placement's soonest check shifts by 1 frame (with share halved), so the next simulation uses the updated check frame.
+void rivalNowRepost() {
+    // Part A: RealSource::rival attaches rivalNow on the pair's spawn frame itself.
+    {
+        fake::Game game;
+        game.generation = 1;
+        game.start(7, fake::Options{});
+        primaryListedPairs14 = false, primaryGarbageRandom14 = false, primaryInputSeat14 = 0;
+        real::RealSource source(ME);
+        source.startRound(ME, 1);
+        for (int i = 0; i < 3; ++i) source.feed(game.ready());
+        bool checkedSpawn = false;
+        while (game.r.state == RoundState::Playing && game.r.frame < 200 && !checkedSpawn) {
+            PrimarySample14 s = game.sample();
+            source.feed(s);
+            if (source.realWorld().ready()) {
+                ai::Observation o;
+                ai::observe(game.r, ME, o);
+                o.frame = game.r.frame;
+                const Setup setup = source.setup(o);
+                std::vector<Pair> pairs;
+                Root root;
+                if (source.world(o, setup, pairs, root.world)) {
+                    const ai::DuelPlayer& q = root.world.d.player[0];
+                    if (q.phase == ai::DuelPhase::Control && q.spawnFrame == root.world.d.frame - 1) {
+                        root.seat = ME;
+                        source.rival(root);
+                        RivalNow rn;
+                        CHECK(root.rivalNow.has_value());
+                        CHECK(source.rivalNow(rn));
+                        if (root.rivalNow) CHECK(root.rivalNow->check == rn.check && root.rivalNow->share == rn.share);
+                        checkedSpawn = true;
+                    }
+                }
+            }
+            const uint8_t buttons[] = {game.scripted(0), game.scripted(1)};
+            PlayerEvents events[2];
+            game.step(buttons, events);
+        }
+        CHECK(checkedSpawn);
+        primaryInputSeat14 = -1;
+    }
+
+    // Part B: NetSeat reposts when rivalNow first appears, when a single valid placement's check is 1 frame later with
+    // share halved, and when rivalNow disappears; the next simulation uses the new check frame rather than the old one.
+    {
+        const Setup setup = Setup::make(Physics::Real);
+        constexpr int64_t RIVAL_SPAWN = 100, OWN_SPAWN = 105;
+        constexpr int TARGET_ID = 0, MY_ID = 2; // column 0 upright for rival, column 2 upright for own
+        const Pair pair{setup.rules.palette[0], setup.rules.palette[1]};
+        const std::vector<Pair> fixedPairs(8, pair);
+        GameField emptyField;
+        const Way rivalWay = wayOf(emptyField, TARGET_ID, setup);
+        const Way ownWay = wayOf(emptyField, MY_ID, setup);
+        const int64_t myNextSpawn = OWN_SPAWN + ownWay.check + setup.timing.nextFrames;
+        const int64_t baseCheck = std::max<int64_t>(RIVAL_SPAWN + rivalWay.check + 1, myNextSpawn - setup.timing.nextFrames + 3);
+        const int8_t oldT1 = feat::T1(baseCheck + setup.timing.nextFrames - myNextSpawn);
+        const int8_t newT1 = feat::T1(baseCheck + 1 + setup.timing.nextFrames - myNextSpawn);
+        CHECK(oldT1 != newT1 && oldT1 < 120 && newT1 < 120);
+
+        struct FixedSource final : seat::WorldSource {
+            const Setup& setupRef;
+            std::vector<Pair> fixed;
+            std::optional<RivalNow> current;
+            FixedSource(const Setup& s, std::vector<Pair> p) : setupRef(s), fixed(std::move(p)) {}
+            Setup setup(const ai::Observation&) override { return setupRef; }
+            bool world(const ai::Observation&, const Setup& s, std::vector<Pair>& pairs, World& out) override {
+                pairs = fixed;
+                ai::Duel d;
+                d.rules = &s.rules, d.timing = &s.timing, d.frame = OWN_SPAWN + 1, d.state = RoundState::Playing;
+                d.player[0].phase = ai::DuelPhase::Control, d.player[0].spawnFrame = OWN_SPAWN, d.player[0].nextPair = 1;
+                d.player[1].phase = ai::DuelPhase::Control, d.player[1].spawnFrame = RIVAL_SPAWN, d.player[1].nextPair = 1;
+                d.player[1].incoming.pending = 6, d.player[1].incoming.confirmAt = 10000; // non-calm so viewKey keeps 1-frame resolution without dropping garbage
+                const InAir air[2] = {{OWN_SPAWN, 0}, {RIVAL_SPAWN, 0}};
+                out = worldFromDuel(s, d, pairs.data(), int(pairs.size()), 1, air);
+                return true;
+            }
+            void rival(Root& root) override {
+                root.rivalInAir = true, root.rivalKnown = false, root.rivalDelay = 0, root.rivalPairs = 0, root.rivalBehind = 0;
+                root.rivalNow = current;
+            }
+            bool rivalNow(RivalNow& now) override {
+                if (!current) return false;
+                now = *current;
+                return true;
+            }
+        };
+
+        struct ProbeEval final : Evaluator {
+            std::mutex mu;
+            std::vector<int8_t> opT1s;
+            void eval(const Feat* in, int n, Eval* out) override {
+                for (int i = 0; i < n; ++i) {
+                    out[i] = Eval{};
+                    out[i].value = 0.5f;
+                    int ownCells = 0;
+                    for (int k = 0; k < 14 * W; ++k) ownCells += in[i].board[0][k] != 0;
+                    if (ownCells == 0) {
+                        for (int id = 0; id < PLACEMENTS; ++id) out[i].logit[id] = -20.0f;
+                        // Root of own seat has 0 incoming garbage; root of rival seat has pending garbage.
+                        const bool isRivalRoot = in[i].side[0][side::total] > 0;
+                        out[i].logit[isRivalRoot ? TARGET_ID : MY_ID] = 20.0f;
+                    } else if (ownCells == 2 && in[i].side[0][side::total] == 0) {
+                        std::lock_guard<std::mutex> g(mu);
+                        opT1s.push_back(in[i].glob[glob::opT1]);
+                    }
+                }
+            }
+            const char* name() const override { return "probe"; }
+        };
+
+        auto source = std::make_shared<FixedSource>(setup, fixedPairs);
+        auto eval = std::make_shared<ProbeEval>();
+        seat::Config cfg;
+        std::string err;
+        cfg.stoppedClock = true;
+        CHECK(seat::configFrom("dummy,slack=8,draws=4,keep=1,shake=0", cfg, err));
+        cfg.room.evaluator = eval;
+        cfg.room.threads = 0, cfg.room.idleMillis = 0, cfg.room.params.batch = 1, cfg.room.priority = net::room::Priority::Normal;
+        cfg.slowLimit = 1 << 30;
+        cfg.source = source;
+        auto gate = std::make_shared<fake::Gate>();
+        cfg.room.testInLoop = [gate] { gate->atLoop(); };
+        cfg.beforeChoose = [gate](net::room::ThinkRoom& room, const ai::Observation&) { gate->grant(room, 2); };
+
+        seat::NetSeat agent(std::move(cfg));
+        struct Release {
+            fake::Gate& gate;
+            ~Release() { gate.close(); }
+        } release{*gate};
+        agent.startRound(0, 1);
+
+        ai::Observation o;
+        o.rules = setup.rules, o.timing = setup.timing, o.players = 2, o.me = 0, o.state = RoundState::Playing;
+        o.tsumo.pairs = fixedPairs;
+        o.player[0].phase = Phase::Next, o.player[0].wait = 12, o.player[0].nextPair = 0, o.player[0].moves = 0;
+        o.player[1].phase = Phase::Control, o.player[1].nextPair = 1, o.player[1].moves = 0, o.player[1].incoming.pending = 6, o.player[1].incoming.confirmAt = 10000;
+
+        // 1. Initially rivalNow is unavailable.
+        o.frame = OWN_SPAWN;
+        agent.frame(o);
+        const int64_t p1 = agent.stats()->posts;
+        CHECK(p1 == 1);
+
+        // 2. First time rivalNow becomes readable: must repost and simulate with baseCheck.
+        RivalNow rn{};
+        for (int id = 0; id < PLACEMENTS; ++id) {
+            const Way w = wayOf(emptyField, id, setup);
+            rn.check[size_t(id)] = w.check > 0 ? (id == TARGET_ID ? baseCheck : RIVAL_SPAWN + w.check) : 0;
+            rn.share[size_t(id)] = 1.0f;
+        }
+        source->current = rn;
+        {
+            std::lock_guard<std::mutex> g(eval->mu);
+            eval->opT1s.clear();
+        }
+        o.frame = OWN_SPAWN + 1;
+        agent.frame(o);
+        const int64_t p2 = agent.stats()->posts;
+        CHECK(p2 == p1 + 1);
+        {
+            std::lock_guard<std::mutex> g(eval->mu);
+            CHECK(!eval->opT1s.empty() && std::find(eval->opT1s.begin(), eval->opT1s.end(), oldT1) != eval->opT1s.end());
+            eval->opT1s.clear();
+        }
+
+        // 3. Board and garbage unchanged; only TARGET_ID's check shifts +1 frame and share halves (1.0 -> 0.5).
+        rn.check[TARGET_ID] = baseCheck + 1;
+        rn.share[TARGET_ID] = 0.5f;
+        source->current = rn;
+        o.frame = OWN_SPAWN + 1 + 4; // past slack/2
+        agent.frame(o);
+        const int64_t p3 = agent.stats()->posts;
+        CHECK(p3 == p2 + 1);
+        {
+            std::lock_guard<std::mutex> g(eval->mu);
+            CHECK(!eval->opT1s.empty() && std::find(eval->opT1s.begin(), eval->opT1s.end(), newT1) != eval->opT1s.end());
+            CHECK(std::find(eval->opT1s.begin(), eval->opT1s.end(), oldT1) == eval->opT1s.end());
+        }
+
+        // 4. rivalNow becomes unreadable again: must repost.
+        source->current.reset();
+        o.frame = OWN_SPAWN + 6;
+        agent.frame(o);
+        const int64_t p4 = agent.stats()->posts;
+        CHECK(p4 == p3 + 1);
+
+        gate->close();
+        agent.suspend();
+    }
+}
+
+// Samples dropped for 8..57 frames while a pair is locked, with the first sample after the gap showing a quiet field
+// (phase 0, !fieldActive) and no pair in the hands: check how far the estimated lock/check frames are from the engine's
+// truth once subsequent samples arrive, that no pair gets worse than before (no retroactive tightening / no blind guard),
+// and that gap-free runs have zero new error.
+void gapLockTimes() {
+    struct Rec {
+        int64_t trueLock = -1, trueCheck = -1, trueNext = -1;
+        bool inGap = false, inGapQuiet = false;
+        int64_t gapLen = 0;
+        bool rangeCovered = true;
+        // Baseline (previous behavior without retroactive tightening or the gap-quiet blind guard).
+        bool baseInit = false;
+        int64_t baseLock = -1, baseLockLo = -1, baseCheck = -1, baseSeenLo = -1, baseSeenHi = -1, baseNotBefore = -1, baseTick = -1, quietFirst = -1, quietLast = -1;
+        uint32_t basePhase = 0;
+        bool baseBlind = false, baseFell = false;
+    };
+    struct Sum {
+        int total = 0, far2Lock = 0, far2Check = 0, exactLock = 0, exactCheck = 0, rangeMiss = 0;
+        int worseLock = 0, worseCheck = 0, betterLock = 0, betterCheck = 0;
+        int64_t lockErrSum = 0, checkErrSum = 0;
+    };
+    Sum quietSum[2]{}, baseQuietSum[2]{}, allGapSum[2]{};
+    int wholeTotal = 0, wholeLockOff = 0, wholeCheckOff = 0;
+    int shownWorse = 0;
+
+    const auto narrowBase = [](Rec& r, int64_t lo, int64_t hi) {
+        const int64_t guess = std::max(r.baseCheck, r.baseNotBefore);
+        if (hi < guess - 30 || lo > guess + 12) return;
+        if (r.baseSeenLo < 0) r.baseSeenLo = lo, r.baseSeenHi = hi;
+        else if (lo <= r.baseSeenHi && hi >= r.baseSeenLo) r.baseSeenLo = std::max(r.baseSeenLo, lo), r.baseSeenHi = std::min(r.baseSeenHi, hi);
+    };
+
+    for (int mode = 0; mode < 2; ++mode) {
+        for (uint64_t seed = 1; seed <= 24; ++seed) {
+            Rng rng(seed + uint64_t(mode) * 100, 0x67617033);
+            fake::Game game;
+            game.generation = 1;
+            game.start(rng.next(), fake::Options{});
+            real::RealWorld whole(ME), gapped(ME);
+            for (int i = 0; i < 3; ++i) {
+                const PrimarySample14 rdy = game.ready();
+                whole.feed(rdy), gapped.feed(rdy);
+            }
+            std::map<std::pair<int, int>, Rec> recs;
+            int skipLeft = 0, lastGap = 0;
+            int prevPairs[2]{0, 0};
+            bool prevOp[2]{false, false};
+            int pauseLeft[2]{0, 0};
+            while (game.r.state == RoundState::Playing && game.r.frame < 1800) {
+                const PrimarySample14 s = game.sample();
+                whole.feed(s);
+                const bool drop = skipLeft > 0;
+                if (skipLeft > 0) --skipLeft;
+                else if (game.r.frame > 40 && rng.below(45) == 0) {
+                    lastGap = 8 + int(rng.below(50)); // 8..57 frames
+                    skipLeft = lastGap - 1;
+                }
+                if (!drop && skipLeft == 0) {
+                    const bool wasGap = lastGap > 0;
+                    const int gapLen = std::exchange(lastGap, 0);
+                    gapped.feed(s);
+                    for (int i = 0; i < 2; ++i) {
+                        const PrimarySeat14& seat = *s.seat[size_t(i)];
+                        const int pairs = int(seat.pose.lockedPairs);
+                        const int64_t c = int64_t(seat.pose.count108);
+                        if (wasGap && prevOp[i] && !seat.pose.operating && pairs == prevPairs[i] + 1) {
+                            Rec& r = recs[{i, pairs - 1}];
+                            r.inGap = true, r.gapLen = gapLen;
+                            if (seat.pose.phase == 0 && !seat.pose.fieldActive) r.inGapQuiet = true;
+                            if (const real::PairFact* f = gapped.fact(i, pairs - 1); f && f->put && f->solved.id >= 0) {
+                                if (r.trueCheck >= 0 && (f->soonest > r.trueCheck || f->latest < r.trueCheck)) r.rangeCovered = false;
+                                if (r.trueLock >= 0 && (f->lockLo > r.trueLock || f->lockHi < r.trueLock)) r.rangeCovered = false;
+                                if (r.inGapQuiet) {
+                                    r.baseInit = true;
+                                    r.baseLock = f->lock, r.baseLockLo = f->lockLo, r.baseCheck = f->check;
+                                    r.baseBlind = r.baseCheck < c - 1;
+                                    r.baseFell = f->fellAt >= 0;
+                                    r.basePhase = seat.pose.phase, r.baseTick = c, r.quietFirst = r.quietLast = c;
+                                }
+                            }
+                        } else if (!seat.pose.operating && pairs > 0) {
+                            if (auto it = recs.find({i, pairs - 1}); it != recs.end() && it->second.baseInit) {
+                                Rec& r = it->second;
+                                if (const real::PairFact* f = gapped.fact(i, pairs - 1); f && f->put && f->solved.id >= 0) {
+                                    const bool nxt = c == r.baseTick + 1, same = c == r.baseTick;
+                                    if (!same) {
+                                        if (seat.pose.phase == 1 && r.basePhase != 1) {
+                                            int64_t back = 0;
+                                            for (int n = 0; n < std::min(f->solved.waves, int(f->solved.frames.size())); back += f->solved.frames[size_t(n++)])
+                                                narrowBase(r, r.baseTick - back, c - 1 - back);
+                                        } else if (seat.pose.phase == 8 && r.basePhase != 8 && f->solved.waves == 0) {
+                                            narrowBase(r, r.baseTick, c - 1);
+                                        }
+                                    }
+                                    if (r.baseSeenLo < 0 && !r.baseFell) {
+                                        r.baseBlind = r.baseBlind || (!nxt && !same && r.baseCheck < c - 1);
+                                        if (nxt && !r.baseBlind && seat.pose.phase == 0) r.baseNotBefore = c;
+                                    }
+                                    if (seat.pose.phase == 0 && !seat.pose.fieldActive) r.quietLast = c;
+                                    if (f->fellAt >= 0) r.baseFell = true;
+                                    r.basePhase = seat.pose.phase, r.baseTick = c;
+                                }
+                            }
+                        }
+                        prevOp[i] = seat.pose.operating, prevPairs[i] = pairs;
+                    }
+                }
+                uint8_t buttons[2]{};
+                for (int i = 0; i < 2; ++i) {
+                    if (mode == 1 && game.r.player[i].phase == Phase::Control) {
+                        if (pauseLeft[i] > 0) {
+                            --pauseLeft[i];
+                            buttons[i] = 0;
+                            continue;
+                        }
+                        if (rng.below(18) == 0) {
+                            pauseLeft[i] = 2 + int(rng.below(10));
+                            buttons[i] = 0;
+                            continue;
+                        }
+                    }
+                    buttons[i] = game.scripted(i);
+                }
+                const int64_t frame = game.r.frame;
+                const int movesBefore[2] = {game.r.player[0].moves, game.r.player[1].moves};
+                PlayerEvents ev[2];
+                game.step(buttons, ev);
+                for (int i = 0; i < 2; ++i) {
+                    if (ev[i].locked) {
+                        Rec& r = recs[{i, movesBefore[i]}];
+                        r.trueLock = frame;
+                        ai::Observation o;
+                        ai::observe(game.r, ME, o);
+                        r.trueCheck = ai::Duel(o).player[i].at;
+                    }
+                    if (ev[i].spawned && game.r.player[i].nextPair > 1) {
+                        recs[{i, game.r.player[i].nextPair - 2}].trueNext = frame;
+                    }
+                }
+            }
+            for (const auto& [key, r] : recs) {
+                const int i = key.first, k = key.second;
+                if (r.trueLock < 0 || r.trueCheck < 0 || r.trueNext < 0) continue;
+                if (const real::PairFact* wf = whole.fact(i, k); wf && wf->put && wf->solved.id >= 0) {
+                    const int64_t wLock = wf->seenHi < 0 ? wf->lock : std::min(wf->lock, std::max(wf->lockLo, wf->seenHi - 3));
+                    const int64_t wCheck = wf->seenLo >= 0 ? std::clamp(wf->check, wf->seenLo, wf->seenHi) : std::max(wf->check, wf->notBefore);
+                    ++wholeTotal;
+                    wholeLockOff += wLock != r.trueLock;
+                    wholeCheckOff += wCheck != r.trueCheck;
+                }
+                if (!r.inGap) continue;
+                const real::PairFact* f = gapped.fact(i, k);
+                if (!f || !f->put || f->solved.id < 0) continue;
+                const int64_t estLock = f->seenHi < 0 ? f->lock : std::min(f->lock, std::max(f->lockLo, f->seenHi - 3));
+                const int64_t estCheck = f->seenLo >= 0 ? std::clamp(f->check, f->seenLo, f->seenHi) : std::max(f->check, f->notBefore);
+                const int64_t lockErr = std::abs(estLock - r.trueLock);
+                const int64_t checkErr = std::abs(estCheck - r.trueCheck);
+                const bool miss = !r.rangeCovered || (f->seenLo >= 0 && (f->seenLo > r.trueCheck || f->seenHi < r.trueCheck)) || (f->lockLo > r.trueLock || f->lockHi < r.trueLock);
+                const auto add = [&](Sum& st, int64_t lErr, int64_t cErr) {
+                    ++st.total;
+                    st.far2Lock += lErr > 2;
+                    st.far2Check += cErr > 2;
+                    st.exactLock += lErr == 0;
+                    st.exactCheck += cErr == 0;
+                    st.rangeMiss += miss;
+                    st.lockErrSum += lErr;
+                    st.checkErrSum += cErr;
+                };
+                add(allGapSum[i == ME ? 0 : 1], lockErr, checkErr);
+                if (r.inGapQuiet) {
+                    const int sIdx = i == ME ? 0 : 1;
+                    add(quietSum[sIdx], lockErr, checkErr);
+                    if (r.baseInit) {
+                        const int64_t bLock = r.baseSeenHi < 0 ? r.baseLock : std::min(r.baseLock, std::max(r.baseLockLo, r.baseSeenHi - 3));
+                        const int64_t bCheck = r.baseSeenLo >= 0 ? std::clamp(r.baseCheck, r.baseSeenLo, r.baseSeenHi) : std::max(r.baseCheck, r.baseNotBefore);
+                        const int64_t bLErr = std::abs(bLock - r.trueLock);
+                        const int64_t bCErr = std::abs(bCheck - r.trueCheck);
+                        add(baseQuietSum[sIdx], bLErr, bCErr);
+                        quietSum[sIdx].worseLock += lockErr > bLErr;
+                        quietSum[sIdx].worseCheck += checkErr > bCErr;
+                        quietSum[sIdx].betterLock += lockErr < bLErr;
+                        quietSum[sIdx].betterCheck += checkErr < bCErr;
+                        if ((lockErr > bLErr || checkErr > bCErr) && shownWorse < 10) {
+                            ++shownWorse;
+                            const real::PairFact* nf = gapped.fact(i, k + 1);
+                            std::printf("  WORSE m=%d s=%llu i=%d k=%d q=[%lld..%lld] next=[%lld..%lld](%lld) trueL=%lld oldL=%lld newL=%lld trueC=%lld oldC=%lld newC=%lld seen=[%lld..%lld] s=[%lld..%lld]\n",
+                                        mode, (unsigned long long)seed, i, k, (long long)r.quietFirst, (long long)r.quietLast,
+                                        nf ? (long long)nf->lo : -1LL, nf ? (long long)nf->hi : -1LL, (long long)r.trueNext,
+                                        (long long)r.trueLock, (long long)bLock, (long long)estLock,
+                                        (long long)r.trueCheck, (long long)bCheck, (long long)estCheck,
+                                        (long long)f->seenLo, (long long)f->seenHi, (long long)f->soonest, (long long)f->latest);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    std::printf("gapLockTimes whole: %d pairs (lockOff=%d, checkOff=%d)\n", wholeTotal, wholeLockOff, wholeCheckOff);
+    for (int s = 0; s < 2; ++s) {
+        const Sum& bs = baseQuietSum[s];
+        const Sum& st = quietSum[s];
+        std::printf("gapLockTimes quiet %s: %d locks, lock>2F=%d->%d (%.1f%%->%.1f%%, avg=%.2f->%.2fF, better=%d worse=%d), check>2F=%d->%d (%.1f%%->%.1f%%, avg=%.2f->%.2fF, better=%d worse=%d), rangeMiss=%d\n",
+                    s == 0 ? "me " : "opp", st.total,
+                    bs.far2Lock, st.far2Lock, bs.total ? 100.0 * bs.far2Lock / bs.total : 0.0, st.total ? 100.0 * st.far2Lock / st.total : 0.0,
+                    bs.total ? double(bs.lockErrSum) / bs.total : 0.0, st.total ? double(st.lockErrSum) / st.total : 0.0, st.betterLock, st.worseLock,
+                    bs.far2Check, st.far2Check, bs.total ? 100.0 * bs.far2Check / bs.total : 0.0, st.total ? 100.0 * st.far2Check / st.total : 0.0,
+                    bs.total ? double(bs.checkErrSum) / bs.total : 0.0, st.total ? double(st.checkErrSum) / st.total : 0.0, st.betterCheck, st.worseCheck,
+                    st.rangeMiss);
+    }
+    for (int s = 0; s < 2; ++s) {
+        const Sum& st = allGapSum[s];
+        std::printf("gapLockTimes all   %s: %d locks, lock>2F=%d (%.1f%%, avg=%.2fF, exact=%d), check>2F=%d (%.1f%%, avg=%.2fF, exact=%d), rangeMiss=%d\n",
+                    s == 0 ? "me " : "opp", st.total,
+                    st.far2Lock, st.total ? 100.0 * st.far2Lock / st.total : 0.0, st.total ? double(st.lockErrSum) / st.total : 0.0, st.exactLock,
+                    st.far2Check, st.total ? 100.0 * st.far2Check / st.total : 0.0, st.total ? double(st.checkErrSum) / st.total : 0.0, st.exactCheck,
+                    st.rangeMiss);
+    }
+    CHECK(wholeTotal > 200 && wholeLockOff == 0 && wholeCheckOff == 0);
+    CHECK(quietSum[0].total > 20 && quietSum[1].total > 20);
+    CHECK(quietSum[0].rangeMiss == 0 && quietSum[1].rangeMiss == 0);
+    CHECK(allGapSum[0].rangeMiss == 0 && allGapSum[1].rangeMiss == 0);
+    CHECK(quietSum[0].worseLock == 0 && quietSum[1].worseLock == 0);
+    CHECK(quietSum[0].worseCheck == 0 && quietSum[1].worseCheck == 0);
+    CHECK(quietSum[0].far2Check * 10 <= quietSum[0].total && quietSum[1].far2Check * 10 <= quietSum[1].total);
+    CHECK(quietSum[0].far2Lock * 10 <= quietSum[0].total * 2 && quietSum[1].far2Lock * 10 <= quietSum[1].total * 2);
 }
 
 // A window read wrong once, in the last sample of a pair in the hands: the round goes on being read. Two seats with pairs of
@@ -386,6 +887,346 @@ void misread(uint64_t seed) {
     std::printf("two seats with pairs of their own: told in %d of 400 samples\n", told);
     CHECK(told > 300);
 }
+
+// The shortest and the longest fall of one to five pieces in columns not known: those of all the ways they can fall.
+void fallRanges() {
+    const Timing timing;
+    Rng rng(7, 0x66616C6C);
+    int same = 0, none = 0;
+    for (int k = 0; k < 4000; ++k) {
+        int floors[W];
+        for (int x = 0; x < W; ++x) floors[x] = rng.below(3) ? 14 - int(rng.below(3)) : int(rng.below(15));
+        for (int count = 1; count < W; ++count) {
+            int soonest = 1 << 20, latest = 0;
+            for (unsigned set = 0; set < 1u << W; ++set) {
+                if (std::popcount(set) != count) continue;
+                int fell[W];
+                for (int x = 0; x < W; ++x) fell[x] = int(set >> x & 1);
+                const int frames = timing.garbageFrames(floors, fell, count);
+                soonest = std::min(soonest, frames), latest = std::max(latest, frames);
+            }
+            const auto range = real::RealWorld::fallRange(floors, count, timing);
+            same += range.soonest == soonest && range.latest == latest;
+            none += soonest == timing.emptyDrop[count] || latest == timing.emptyDrop[count];
+        }
+    }
+    std::printf("falls in columns not known: %d of 20000 ranges right, %d with a fall of nothing at an end\n", same, none);
+    CHECK(same == 20000 && none > 1000);
+}
+
+// Samples missed from the middle of the other player's chain (or from just before it) until the next pair is in the hands:
+// the board shown then is the board, not the one last seen, whose pieces the chain has cleared since.
+void chainMissed() {
+    primaryListedPairs14 = false, primaryGarbageRandom14 = false, primaryInputSeat14 = -1;
+    for (const bool before : {false, true}) {
+        int chains = 0, boardDiff = 0, factDiff = 0, broken = 0;
+        for (uint64_t seed = 1; seed <= 8; ++seed) {
+            Rng rng(seed, 0x67617031);
+            fake::Game game;
+            game.generation = 1;
+            fake::Options opt;
+            opt.offline = true;
+            game.start(rng.next(), opt);
+            game.threshold = 28;
+            std::vector<PrimarySample14> ready, samples;
+            for (int i = 0; i < 3; ++i) ready.push_back(game.ready());
+            while (game.r.state == RoundState::Playing && game.r.frame < 2400) {
+                samples.push_back(game.sample());
+                const uint8_t buttons[] = {game.scripted(0), game.scripted(1)};
+                PlayerEvents ev[2];
+                game.step(buttons, ev);
+            }
+            // Of each stretch with no pair in the other player's hands, the last sample read: the first of a wave, or the one before it.
+            std::vector<char> missed(samples.size());
+            std::vector<size_t> after;
+            for (size_t k = 1, from = 0; k < samples.size(); ++k) {
+                const PrimarySeat14 &was = *samples[k - 1].seat[0], &now = *samples[k].seat[0];
+                if (!now.pose.operating && was.pose.operating) from = k;
+                if (!now.pose.operating || was.pose.operating || !from) continue;
+                size_t wave = from;
+                while (wave < k && samples[wave].seat[0]->pose.phase != 1) ++wave;
+                if (wave == k || (before && wave == from)) continue;
+                ++chains;
+                for (size_t m = wave + !before; m < k; ++m) missed[m] = 1;
+                after.push_back(k);
+            }
+            real::RealSource clean(ME), gappy(ME);
+            clean.startRound(ME, 1), gappy.startRound(ME, 1);
+            for (const PrimarySample14& r : ready) clean.feed(r), gappy.feed(r);
+            for (size_t k = 0; k < samples.size(); ++k) {
+                clean.feed(samples[k]);
+                if (missed[k]) continue;
+                gappy.feed(samples[k]);
+                const PrimarySeat14& seat = *samples[k].seat[0];
+                if (!seat.pose.operating || !clean.realWorld().ready()) continue;
+                if (!gappy.realWorld().ready()) {
+                    ++boardDiff;
+                    continue;
+                }
+                boardDiff += !(gappy.realWorld().now().w.d.player[0].field == clean.realWorld().now().w.d.player[0].field);
+            }
+            for (const size_t k : after) {
+                const int pair = int(samples[k].seat[0]->pose.lockedPairs);
+                const real::PairFact *c = clean.realWorld().fact(0, pair), *g = gappy.realWorld().fact(0, pair);
+                factDiff += c && (!g || !(g->board == c->board));
+            }
+            broken += gappy.broken() && !clean.broken();
+        }
+        std::printf("chain missed%s: chains=%d boardDiff=%d factDiff=%d broken=%d\n", before ? " from before it" : "", chains, boardDiff, factDiff, broken);
+        CHECK(chains > 3 && !boardDiff && !factDiff && !broken);
+    }
+}
+
+// Temporary pieces written to the opponent's field memory while the opponent's pair is in hand (operating == true,
+// lockedPairs unchanged): 1..4 pieces appear for a few frames and vanish before or at lock. The opponent's board,
+// solved placements, and roots must stay unaffected without triggering fallback; own seat is not filtered.
+void tentativeOpponentPieces() {
+    auto addTentative = [](PrimarySeat14& seat, const std::array<Cell, MAX_COLORS>& palette, int count, bool withCounts, bool includeDeath, int startCol) {
+        int h[W]{};
+        seat.field.heights(h);
+        int placed = 0;
+        if (includeDeath && seat.field.f.get(DEATH_X, 11) == EMPTY) {
+            seat.field.f.set(DEATH_X, 11, palette[0]);
+            ++placed;
+            if (withCounts && seat.counted) {
+                ++seat.pieces;
+                if (seat.columnsKnown) ++seat.columnPieces[DEATH_X];
+            }
+        }
+        for (int k = 0; k < W && placed < count; ++k) {
+            const int x = (startCol + k) % W;
+            const int y = h[x];
+            if (y >= 12) continue;
+            if (x == DEATH_X && y == 11 && !includeDeath) continue;
+            if (seat.field.f.get(x, y) != EMPTY) continue;
+            seat.field.f.set(x, y, palette[size_t(placed % 4)]);
+            ++h[x];
+            ++placed;
+            if (withCounts && seat.counted) {
+                ++seat.pieces;
+                if (seat.columnsKnown) ++seat.columnPieces[size_t(x)];
+                if (x == 5) seat.sixthHeight = std::max(seat.sixthHeight, h[5]);
+            }
+        }
+        return placed;
+    };
+
+    // Part A: compare clean vs tentative-injected RealWorld/RealSource across timing variants.
+    // mode 0: at spawn (first 3 operating frames)
+    // mode 1: mid-control (frames 2..4 of operating, targeting the falling pair's column)
+    // mode 2: last 3 operating frames right before lock
+    // mode 3: after garbage falls (both with and without count updates)
+    // mode 4: including the death cell (2, 11)
+    primaryListedPairs14 = false, primaryGarbageRandom14 = false, primaryInputSeat14 = -1;
+    const char* modeName[] = {"at_spawn", "mid_ctrl", "pre_lock", "with_garb", "death_cell"};
+    for (int mode = 0; mode < 5; ++mode) {
+        int injectedPairs = 0, boardDiff = 0, wrongPut = 0, checkDiff = 0, unsolved = 0, rebuiltDiff = 0, refusedDiff = 0, brokenCount = 0;
+        int garbageInjected = 0;
+        for (uint64_t seed = 1; seed <= 4; ++seed) {
+            Rng rng(seed + uint64_t(mode) * 100, 0x636F6D31);
+            fake::Game game;
+            game.generation = 1;
+            fake::Options opt;
+            opt.offline = true;
+            game.start(rng.next(), opt);
+            if (mode == 3) {
+                game.r.player[1].field = game.shown[1].board = loaded(rng, game.r.rules.palette);
+                game.threshold = 28;
+            }
+            const auto palette = game.r.rules.palette;
+            std::vector<PrimarySample14> readySamples, samples;
+            std::vector<ai::Observation> obs;
+            std::vector<bool> hadFall;
+            for (int i = 0; i < 3; ++i) readySamples.push_back(game.ready());
+            bool oppFellPending = false;
+            while (game.r.state == RoundState::Playing && game.r.frame < 900) {
+                samples.push_back(game.sample());
+                ai::Observation o;
+                ai::observe(game.r, ME, o);
+                o.frame = game.r.frame;
+                obs.push_back(o);
+                hadFall.push_back(oppFellPending);
+                if (game.r.player[0].phase == Phase::Control) oppFellPending = false;
+                const uint8_t buttons[] = {game.scripted(0), game.scripted(1)};
+                PlayerEvents ev[2];
+                game.step(buttons, ev);
+                if (ev[0].garbageFell) oppFellPending = true;
+            }
+            // Locate each opponent operating span [begin, end] (inclusive).
+            struct Span {
+                size_t begin, end;
+                int pair;
+                bool afterFall;
+            };
+            std::vector<Span> spans;
+            for (size_t k = 0; k < samples.size(); ++k) {
+                const PrimarySeat14& op = *samples[k].seat[0];
+                if (!op.pose.operating) continue;
+                const int pr = int(op.pose.lockedPairs);
+                if (spans.empty() || spans.back().pair != pr || spans.back().end + 1 != k)
+                    spans.push_back({k, k, pr, hadFall[k]});
+                else
+                    spans.back().end = k;
+            }
+            std::vector<PrimarySample14> dirty = samples;
+            for (const Span& sp : spans) {
+                const size_t len = sp.end - sp.begin + 1;
+                if (len < 4) continue;
+                if (mode == 3 && !sp.afterFall) continue;
+                size_t a = sp.begin, b = sp.begin;
+                if (mode == 0) a = sp.begin, b = std::min(sp.begin + 2, sp.end - 1);
+                else if (mode == 1) a = sp.begin + 2, b = std::min(sp.begin + 4, sp.end - 1);
+                else if (mode == 2) a = sp.end >= 2 ? std::max(sp.begin + 1, sp.end - 2) : sp.begin, b = sp.end;
+                else if (mode == 3) a = sp.begin, b = std::min(sp.begin + 3, sp.end);
+                else a = sp.begin, b = std::min(sp.begin + 2, sp.end - 1);
+                const int cnt = 1 + (sp.pair % 4);
+                const bool withCounts = (sp.pair % 2) == 1;
+                const int startCol = mode == 1 ? int(samples[a].seat[0]->pose.x) : (sp.pair % W);
+                int putAny = 0;
+                for (size_t k = a; k <= b; ++k)
+                    putAny += addTentative(*dirty[k].seat[0], palette, cnt, withCounts, mode == 4, startCol);
+                if (putAny > 0) {
+                    ++injectedPairs;
+                    if (sp.afterFall) ++garbageInjected;
+                }
+            }
+
+            real::RealSource cleanSrc(ME), dirtySrc(ME);
+            cleanSrc.startRound(ME, 1), dirtySrc.startRound(ME, 1);
+            for (const PrimarySample14& rdy : readySamples) cleanSrc.feed(rdy), dirtySrc.feed(rdy);
+            for (size_t k = 0; k < samples.size(); ++k) {
+                cleanSrc.feed(samples[k]);
+                dirtySrc.feed(dirty[k]);
+                const real::RealWorld& cw = cleanSrc.realWorld();
+                const real::RealWorld& dw = dirtySrc.realWorld();
+                if (cw.ready()) {
+                    if (!dw.ready()) {
+                        ++boardDiff;
+                    } else {
+                        const real::Sim cs = cw.now(), ds = dw.now();
+                        if (!(cs.w.d.player[0].field == ds.w.d.player[0].field)) ++boardDiff;
+                    }
+                    const Setup cs = cleanSrc.setup(obs[k]);
+                    std::vector<Pair> cp, dp;
+                    World cworld, dworld;
+                    const bool cok = cleanSrc.world(obs[k], cs, cp, cworld);
+                    const bool dok = dirtySrc.world(obs[k], cs, dp, dworld);
+                    if (cok && !dok) ++refusedDiff;
+                }
+            }
+            const real::RealWorld& cw = cleanSrc.realWorld();
+            const real::RealWorld& dw = dirtySrc.realWorld();
+            unsolved += int(dw.counts.unsolved[0] - cw.counts.unsolved[0]);
+            rebuiltDiff += dw.now().rebuilt() - cw.now().rebuilt();
+            brokenCount += int(dirtySrc.broken() && !cleanSrc.broken());
+            for (int pr = 0; pr < cw.pairInPlay(0); ++pr) {
+                const real::PairFact* cf = cw.fact(0, pr);
+                const real::PairFact* df = dw.fact(0, pr);
+                if (!cf || !cf->put || cf->solved.id < 0) continue;
+                if (!df || !df->put || df->solved.id != cf->solved.id) ++wrongPut;
+                else if (df->check != cf->check) ++checkDiff;
+            }
+        }
+        std::printf("tentative %s: pairs=%d (afterFall=%d) boardDiff=%d wrongPut=%d checkDiff=%d unsolved=%d rebuiltDiff=%d refusedDiff=%d broken=%d\n",
+                    modeName[mode], injectedPairs, garbageInjected, boardDiff, wrongPut, checkDiff, unsolved, rebuiltDiff, refusedDiff, brokenCount);
+        CHECK(injectedPairs > 0);
+        if (mode == 3) CHECK(garbageInjected > 0);
+        CHECK(boardDiff == 0 && wrongPut == 0 && checkDiff == 0 && unsolved == 0 && rebuiltDiff == 0 && refusedDiff == 0 && brokenCount == 0);
+    }
+
+    // Part B: full NetSeat + RealSource + PrimaryPlayer14 round with tentative opponent pieces.
+    {
+        Rng rng(42, 0x636F6D32);
+        seat::Config config;
+        std::string error;
+        config.stoppedClock = true;
+        CHECK(seat::configFrom("dummy,bthreads=1,bwait=0,bknown=2,bsee=1,draws=8,keep=1,fan=2,slack=8,ans=0.5", config, error));
+        config.room.evaluator = std::make_shared<DummyEvaluator>();
+        config.room.threads = 0, config.room.idleMillis = 0, config.room.params.simulations = 8, config.room.priority = net::room::Priority::Normal;
+        config.slowLimit = 1 << 30;
+        auto source = std::make_shared<real::RealSource>(ME);
+        config.source = source;
+        auto gate = std::make_shared<fake::Gate>();
+        auto answers = std::make_shared<std::atomic<beam::Guide*>>(nullptr);
+        config.room.testInLoop = [gate, answers] {
+            for (const beam::Guide* g = answers->load(); g && g->busy();) std::this_thread::sleep_for(std::chrono::microseconds(100));
+            gate->atLoop();
+        };
+        config.beforeChoose = [gate](net::room::ThinkRoom& room, const ai::Observation&) { gate->grant(room, 4); };
+        seat::NetSeat agent(std::move(config));
+        answers->store((agent.*member(Answers{})).get());
+        struct Release {
+            fake::Gate& gate;
+            ~Release() { gate.close(); }
+        } release{*gate};
+        auto player = makePrimaryPlayer14(agent, ME, 0, true);
+        fake::Game game;
+        game.generation = 1;
+        fake::Options opt;
+        opt.offline = true;
+        game.start(rng.next(), opt);
+        const auto palette = game.r.rules.palette;
+        for (int i = 0; i < 3; ++i) {
+            PrimarySample14 rdy = game.ready();
+            source->feed(rdy);
+            player->frame(rdy, {0, 0});
+        }
+        int opFrames = 0, lastOpPair = -1, injected = 0;
+        while (game.r.state == RoundState::Playing && game.r.frame < 900) {
+            PrimarySample14 s = game.sample();
+            PrimarySeat14& op = *s.seat[0];
+            if (op.pose.operating) {
+                const int pr = int(op.pose.lockedPairs);
+                if (pr != lastOpPair) lastOpPair = pr, opFrames = 0;
+                else ++opFrames;
+                if (opFrames < 3) injected += addTentative(op, palette, 1 + (pr % 4), (pr % 2) == 1, pr % 5 == 4, pr % W) > 0;
+            }
+            source->feed(s);
+            const uint8_t sent = player->frame(s, {game.r.player[0].incoming.shown(), game.r.player[1].incoming.shown()});
+            const uint8_t buttons[] = {game.scripted(0), sent};
+            PlayerEvents ev[2];
+            game.step(buttons, ev);
+        }
+        std::printf("tentative seat: injected=%d broken=%d fallback=%u refused=%lld unsolved=%lld rootless=%lld\n",
+                    injected, int(source->broken()), agent.fallback(), (long long)source->stats.refused,
+                    (long long)source->realWorld().counts.unsolved[0], (long long)agent.stats()->rootless);
+        CHECK(injected > 10);
+        CHECK(!source->broken());
+        CHECK(!(agent.fallback() & (seat::FALL_WORLD | seat::FALL_LEAVE)));
+        CHECK(source->realWorld().counts.unsolved[0] == 0);
+        CHECK(agent.stats()->rootless == 0);
+        gate->close();
+        agent.suspend();
+    }
+
+    // Part C: own seat is not filtered.
+    {
+        fake::Game game;
+        game.generation = 1;
+        fake::Options opt;
+        opt.offline = true;
+        game.start(9, opt);
+        real::RealWorld world(ME);
+        for (int i = 0; i < 3; ++i) world.feed(game.ready());
+        bool checkedOwn = false;
+        while (game.r.state == RoundState::Playing && game.r.frame < 200 && !checkedOwn) {
+            PrimarySample14 s = game.sample();
+            if (s.seat[ME]->pose.operating && s.seat[ME]->pose.lockedPairs == 1) {
+                s.seat[ME]->field.f.set(0, 0, game.r.rules.palette[0]);
+                world.feed(s);
+                const real::PairFact* f = world.fact(ME, 1);
+                CHECK(f && f->board.f.get(0, 0) == game.r.rules.palette[0]);
+                checkedOwn = true;
+            } else {
+                world.feed(s);
+            }
+            const uint8_t buttons[] = {game.scripted(0), game.scripted(1)};
+            PlayerEvents ev[2];
+            game.step(buttons, ev);
+        }
+        CHECK(checkedOwn);
+    }
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -413,6 +1254,84 @@ int main(int argc, char** argv) {
     seat::tableFolder = argv[1];
     std::string error;
     if (!seat::waysReady(error)) return std::printf("FAILED ways.bin: %s\n", error.c_str()), 1;
+    {
+        seat::Config cfg;
+        CHECK(seat::configFrom("dummy,knownorder=1", cfg, error) && cfg.knownOrder);
+        CHECK(seat::configFrom("dummy,knownorder=0", cfg, error) && !cfg.knownOrder);
+        const Setup setup = Setup::make(Physics::Real);
+        Pair pairs[] = {red, red, red};
+        World w = startWorld(setup, pairs, 3, 1);
+        CHECK(advance(w) & 1);
+        auto& p = w.d.player[0];
+        for (int y = 0; y < 11; ++y) p.field.f.set(2, y, GARBAGE);
+        p.incoming.confirmed = 1;
+        const View plain = view(w, 0);
+        View a = plain, b = plain;
+        a.order = Order{2,0,5,1,4,3}, b.order = Order{0,5,1,4,3,2};
+        Feat normal{}, left{}, right{};
+        makeFeat(plain, normal), makeFeat(a, left), makeFeat(b, right);
+        CHECK(viewKey(plain) == viewKey(a) && viewKey(a) == viewKey(b) && !std::memcmp(&normal, &left, sizeof left) && !std::memcmp(&normal, &right, sizeof right));
+        a.knownOrder = b.knownOrder = true;
+        CHECK(viewKey(a) != viewKey(b));
+        const int id = placementId({1, UP});
+        for (int k = 0; k < 2; ++k) {
+            makeFeat(a, left), makeFeat(b, right);
+            CHECK(left.move[id][mv::dead] && !right.move[id][mv::dead]);
+            for (const View* v : {&a, &b}) {
+                ai::Duel d = v->pub;
+                d.nextGarbageOrder[0] = v->order;
+                feat::putPair(d, 0, id, red, wayOf(p.field, id, setup));
+                feat::runToSpawn(d, 0);
+                const auto& row = (v == &a ? left : right).move[id];
+                CHECK(row[mv::nextT2] == feat::T2(d.frame - 1 - v->S) && row[mv::nextT3] == feat::T3(d.frame - 1 - v->S));
+            }
+        }
+    }
+    for (int total : {31, 61}) for (uint64_t hidden : {1, 7, 23}) {
+        const Setup setup = Setup::make(Physics::Real);
+        Columns c{1234567, 4};
+        World w = startWorld(setup, nullptr, 0, hidden);
+        auto& p = w.d.player[0];
+        w.d.player[1].phase = ai::DuelPhase::Control;
+        p.incoming.confirmed = total;
+        w.order[0] = c.order();
+        w.d.columns[0] = ai::Duel::Columns{c.state, c.cursor};
+        for (int left = total; left > 0; left -= 30) {
+            redraw(w, hidden);
+            CHECK(w.order[0] == c.order());
+            p.phase = ai::DuelPhase::Settle, p.at = w.d.frame;
+            const int rows = (total - left) / W;
+            advanceUntil(w, w.d.frame + 1);
+            const int amount = std::min(left, 30);
+            CHECK(p.dropped == amount);
+            if (amount == 1) for (int x = 0; x < W; ++x)
+                CHECK((p.field.f.get(x, rows) == GARBAGE) == (x == c.order()[0]));
+            c.fell(amount);
+            CHECK(w.order[0] == c.order());
+        }
+    }
+    {
+        seat::DuelWorldSource source;
+        const Setup setup = Setup::make(Physics::Real);
+        ai::Observation o;
+        o.tsumo.pairs.assign(128, red);
+        o.nextGarbageOrder[0] = Order{0,1,2,3,4,5};
+        source.startRound(0, 1);
+        source.watch(o, setup);
+        const auto before = source.forgot();
+        o.tsumo.pairs[70].axis = Cell(2);
+        source.watch(o, setup);
+        CHECK(source.forgot() == before + 1);
+        o.nextGarbageOrder[0].reset();
+        source.watch(o, setup);
+        source.watch(o, setup);
+        CHECK(source.forgot() == before + 2);
+    }
+    rivalNowRepost();
+    gapLockTimes();
+    tentativeOpponentPieces();
+    fallRanges();
+    chainMissed();
     for (uint64_t seed = 1; seed <= 4; ++seed) misread(seed);
     for (const bool reads : {true, false}) {
         primaryListedPairs14 = reads, primaryGarbageRandom14 = reads, primaryInputSeat14 = reads ? 1 - ME : -1;
@@ -420,8 +1339,8 @@ int main(int argc, char** argv) {
         for (const int lag : {0, 2}) {
             Seen seen;
             for (int k = 0; k < (reads ? 10 : 2); ++k) playRound(uint64_t(100 + k), reads, lag, seen);
-            std::printf("reads %d, the other seat %d frames behind: roots %d (pairs beyond %d, own order %d, his %d), positions ahead %d (order %d), falls %d, boards foreseen %d, his pair in the air %d (read %d, held against the engine %d)\n", int(reads), lag, seen.roots, seen.beyond,
-                        seen.own, seen.other, seen.views, seen.ownViews, seen.falls, seen.foreseen, seen.air, seen.now, seen.nowHeld);
+            std::printf("reads %d, the other seat %d frames behind: roots %d (pairs beyond %d, own order %d, his %d), positions ahead %d (order %d), falls %d, boards foreseen %d, his pair in the air %d (read %d, held against the engine %d), posts/pair %.2f (%lld/%lld)\n", int(reads), lag, seen.roots, seen.beyond,
+                        seen.own, seen.other, seen.views, seen.ownViews, seen.falls, seen.foreseen, seen.air, seen.now, seen.nowHeld, seen.choices ? double(seen.posts) / double(seen.choices) : 0.0, (long long)seen.posts, (long long)seen.choices);
             foreseen += seen.foreseen;
             CHECK(seen.roots > 100 && seen.falls > 0);
             if (reads) CHECK(seen.beyond * 10 > seen.roots * 9 && seen.own * 10 > seen.roots * 8 && seen.other * 10 > seen.roots * 7 && seen.ownViews > 0);

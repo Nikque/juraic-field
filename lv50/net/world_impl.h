@@ -84,7 +84,8 @@ inline unsigned floatingColumns(const GameField& field) {
 inline Timing routeTiming(Timing t) {
     const Timing r = ai::route::clockTiming(ai::route::Clock::Recorded);
     t.preFrames = r.preFrames; // （道は、前もって押したボタンの無い、出た瞬間の組から数える）
-    t.checkFrames = r.checkFrames, t.nextFrames = r.nextFrames, t.splitLandFrames = r.splitLandFrames, t.emptyDrop = r.emptyDrop;
+    t.checkFrames = r.checkFrames, t.nextFrames = r.nextFrames, t.splitLandFrames = r.splitLandFrames;
+    std::copy(std::begin(r.emptyDrop), std::end(r.emptyDrop), std::begin(t.emptyDrop));
     t.attackFlight = r.attackFlight, t.attackOffset = r.attackOffset;
     t.nextSlide = r.nextSlide, t.nextShown = r.nextShown, t.firstSpawn = r.firstSpawn;
     t.floatingConfirm = r.floatingConfirm, t.floatingBase = r.floatingBase, t.floatingPerRow = r.floatingPerRow;
@@ -330,7 +331,7 @@ inline void plain(ai::Duel& d) {
     d.exchangeTrace = nullptr, d.firstDrops = nullptr, d.spawnInputs = nullptr;
     d.fullGarbageOrder = false, d.tallPaths = 0;
     for (int i = 0; i < 2; ++i) {
-        d.nextGarbageOrder[size_t(i)].reset();
+        d.nextGarbageOrder[size_t(i)].reset(), d.columns[size_t(i)].reset();
         d.wait[i] = 0, d.fastestSeat[i] = 0, d.firstMoves[i] = 0, d.fastestStates[i] = 0, d.inHand[i] = {};
     }
 }
@@ -490,7 +491,7 @@ inline World worldFromDuel(const Setup& setup, const ai::Duel& from, const Pair*
 inline int advanceUntil(World& w, int64_t until) {
     const int spawned = w.d.run(until);
     for (int i = 0; i < 2; ++i) {
-        if (w.order[i] && !w.d.nextGarbageOrder[size_t(i)]) w.order[i].reset();
+        if (w.order[i]) w.order[i] = w.d.nextGarbageOrder[size_t(i)];
         if (w.before[i].on && !env::unseen(w, i)) w.before[i].on = false;
         if (!(spawned >> i & 1)) continue;
         if (i == w.held) w.d.player[i].spawnFrame -= std::exchange(w.loose, int16_t(0)); // （出たと決まっている一番早いフレームから数える）
@@ -558,6 +559,8 @@ inline View view(const World& w, int seat) {
         v.aheadCount = std::clamp(w.known - first, 0, View::AHEAD);
         for (int k = 0; k < v.aheadCount; ++k) v.ahead[k] = pairAt(w, first + k);
     }
+    v.columns = w.d.columns;
+    v.knownOrder = w.knownOrder;
     v.order = w.order[seat], v.opOrder = w.order[other];
     for (int k = 0; k < BAND; ++k) v.band[k] = shown(first + k);
     const bool air = q.phase == ai::DuelPhase::Control;
@@ -638,6 +641,7 @@ inline Key viewKey(const View& v, bool anyOrder, int slack) {
     const RateStep rate = rateStep(*v.pub.rules, v.S);
     const int step = slack > 1 && env::calm(v) ? slack : 1, points = slack > 0 ? SLACK_POOL : 1;
     const auto about = [&](int x) { return step > 1 ? (x + step / 2 + (1 << 20) * step) / step : x; }; // （負の時刻も、下へそろえる）
+    if (const uint64_t order = v.orderKey()) m.add(order);
     if (step > 1) m.add(0x736C61636B);
     m.add(v.seat | int(op.phase) << 1 | int(own.scoring.allClear) << 4 | int(op.scoring.allClear) << 5 | rate.step << 6,
           rate.next < 0 ? -1 : about(since(rate.next)));

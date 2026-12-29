@@ -5,6 +5,9 @@
 #include "../ai/agents.h"
 #include "../play/memory/primary_madeup14.h"
 #include "../play/memory/primary_play14.h"
+#ifdef _WIN64
+#include "../play/memory/primary_drive14_win.h"
+#endif
 #include <cstdio>
 #include <cstdlib>
 #include <deque>
@@ -134,6 +137,49 @@ static void checkRow14Fall(const auto& check) {
     std::printf("row14 garbage wait: got %d, expected %d\n", o.self().wait, want);
     check(ok && o.self().phase == Phase::Next && o.self().wait == want,
           "row14 does not shorten the garbage fall");
+
+    // Empty-drop timing requires enough row-14-full columns to absorb all missing pieces, and no ambiguity across a gap.
+    const auto emptyWait = [&](int full14Cols, int open13Cols, int taken, uint32_t gap) -> int {
+        PrimaryObserver14 obs(Rules{}, timing);
+        ai::Observation out;
+        GameField field;
+        for (int x = 0; x < full14Cols + open13Cols; ++x) {
+            for (int y = 0; y < 13; ++y) field.f.set(x, y, Cell(1 + (x + y) % 2));
+            if (x < full14Cols) field.row14[size_t(x)] = Cell(3);
+        }
+        uint32_t t = 500;
+        const auto send = [&](uint32_t at, bool op, uint32_t phase, int conf) {
+            PrimarySample14 sample;
+            sample.generation = 1;
+            sample.seat[0] = seatOf(0, at, 4, true, pairs);
+            auto own = seatOf(me, at, op ? 4 : 5, op, pairs);
+            own.pose.fieldActive = !op, own.pose.phase = phase;
+            own.field = field;
+            own.counted = own.columnsKnown = own.trayKnown = true;
+            own.pieces = own.garbagePieces = 0;
+            for (int x = 0; x < W; ++x) {
+                int col = field.row14[size_t(x)] != EMPTY ? 1 : 0;
+                for (int y = 0; y < 13; ++y) col += field.f.get(x, y) != EMPTY;
+                own.columnPieces[size_t(x)] = uint8_t(col);
+                own.pieces += col;
+            }
+            own.trayConfirmed = conf;
+            sample.seat[me] = own;
+            return obs.observe(sample, me, {0, 0}, out);
+        };
+        send(t++, true, 0, taken);
+        send(t++, true, 0, taken);
+        for (int k = 0; k < 20; ++k) send(t++, false, 0, taken);
+        send(t++, false, 8, taken);
+        send(t + gap, false, 10, 0);
+        return out.self().wait;
+    };
+    const int unknownWait = seen.quietFrames + 1;
+    check(emptyWait(0, 4, 4, 5) == unknownWait, "open row-13 columns across a gap must not use emptyDrop");
+    check(emptyWait(1, 1, 2, 0) == unknownWait, "insufficient row-14-full columns must not use emptyDrop");
+    check(emptyWait(2, 1, 2, 5) == unknownWait, "ambiguous row-14-full + open row-13 across a gap must not use emptyDrop");
+    check(emptyWait(2, 1, 2, 0) == timing.emptyDrop[2] + seen.quietFrames, "no-gap drop into row-14-full columns keeps emptyDrop");
+    check(emptyWait(2, 0, 2, 5) == timing.emptyDrop[2] + seen.quietFrames - 5, "row-14-full only drop across a gap keeps emptyDrop");
 }
 
 // The counter of the first sample in which the AI's reading of `o` (a sample of the counter `tick`, the same for both seats)
@@ -839,7 +885,424 @@ static bool endedRoundLetsGo(int field, int playerState, int seat) {
     return player.frame(s, {0, 0}) == BTN_DOWN && player.rounds == rounds + 1;
 }
 
+// The pair slides left on the ground. One extra down locks it before the slide.
+static bool testClockGap() {
+    struct Fixed : ai::PlacementAgent {
+        int choose(const ai::Observation&, Pair, unsigned) override { return 1; }
+    };
+    const auto play = [](bool skip) {
+        Fixed agent;
+        agent.fastestWays = true;
+        PrimaryPlayer14 player(agent, 1, 0);
+        Round r;
+        r.start(primaryRules14(true), 1, 2, primaryTiming14(true));
+        player.observer.rules = r.rules, player.observer.timing = r.timing;
+        player.observer.firstTick = engineFirstTick(r.timing);
+        for (int y = 0; y < 8; ++y) r.player[1].field.f.set(0, y, Cell(1 + y % 2));
+        uint8_t pad[2]{};
+        std::vector<uint8_t> sent;
+        for (int f = 0; f < 120; ++f) {
+            PlayerEvents events[2];
+            r.step(pad, events);
+            if (events[1].locked) {
+                const int id = placementId(r.player[1].pair.placement());
+                if (id != 1 || player.skipped != int(skip) || player.filled != int(skip) || player.corrections() != 0) sent.clear();
+                return sent;
+            }
+            const auto sample = madeUpSample14(r, 1, 10, true);
+            if (!skip || f != 32) {
+                pad[1] = player.frame(sample, {});
+            } else {
+                auto pose = sample.seat[1]->pose, other = sample.seat[0]->pose;
+                const auto due = player.clockDue();
+                if (!due || player.clockButton(due - 1, pose, other) || player.clockButton(due + PrimaryPlayer14::CLOCK_WINDOW_US, pose, other))
+                    return std::vector<uint8_t>{};
+                --pose.count108;
+                if (player.clockButton(due, pose, other)) return std::vector<uint8_t>{};
+                pose.count108 += 2;
+                if (player.clockButton(due, pose, other)) return std::vector<uint8_t>{};
+                --pose.count108;
+                pose.operating = false;
+                if (player.clockButton(due, pose, other)) return std::vector<uint8_t>{};
+                pose.operating = true;
+                if (const auto b = player.clockButton(due, pose, other)) {
+                    pad[1] = *b;
+                    player.clockSent(*b);
+                }
+                if (player.clockButton(due, pose, other)) return std::vector<uint8_t>{};
+            }
+            sent.push_back(pad[1]);
+        }
+        return std::vector<uint8_t>{};
+    };
+    const auto full = play(false), missing = play(true);
+    std::vector<uint8_t> before(35, BTN_DOWN);
+    std::fill_n(before.begin(), 9, uint8_t(0));
+    before[32] = BTN_LEFT | BTN_DOWN;
+    return full == before && missing == before;
+}
+
+// Clock sending must not arm when the other seat is missing or not playing, and must verify the other seat before sending.
+static bool testClockOtherSeat() {
+    struct Fixed : ai::PlacementAgent {
+        int choose(const ai::Observation&, Pair, unsigned) override { return 1; }
+    };
+    const auto advanceToSlide = [](int mode, PrimaryPlayer14& player, Round& r, PrimarySample14& lastSample) {
+        r.start(primaryRules14(true), 1, 2, primaryTiming14(true));
+        player.observer.rules = r.rules, player.observer.timing = r.timing;
+        player.observer.firstTick = engineFirstTick(r.timing);
+        for (int y = 0; y < 8; ++y) r.player[1].field.f.set(0, y, Cell(1 + y % 2));
+        uint8_t pad[2]{};
+        for (int f = 0; f <= 31; ++f) {
+            PlayerEvents events[2];
+            r.step(pad, events);
+            auto sample = madeUpSample14(r, 1, 10, true);
+            if (f == 31) {
+                if (mode == 1) sample.seat[0].reset();
+                else if (mode == 2) sample.seat[0]->pose.fieldState = 9;
+                else if (mode == 3) sample.seat[0]->pose.playerState = 0;
+            }
+            pad[1] = player.frame(sample, {});
+            lastSample = sample;
+        }
+        PlayerEvents events[2];
+        r.step(pad, events);
+    };
+    // Missing or non-playing other seat must not arm the clock.
+    for (int mode : {1, 2, 3}) {
+        Fixed agent;
+        agent.fastestWays = true;
+        PrimaryPlayer14 player(agent, 1, 0);
+        Round r;
+        PrimarySample14 s;
+        advanceToSlide(mode, player, r, s);
+        if (player.clockDue() != 0) return false;
+    }
+    // Armed with both seats playing: clockButton checks the other seat's state, tick, seat and owner.
+    Fixed agent;
+    agent.fastestWays = true;
+    PrimaryPlayer14 player(agent, 1, 0);
+    Round r;
+    PrimarySample14 prev;
+    advanceToSlide(0, player, r, prev);
+    const auto due = player.clockDue();
+    if (!due) return false;
+    const auto nextSample = madeUpSample14(r, 1, 10, true);
+    const auto pose = nextSample.seat[1]->pose;
+    auto other = nextSample.seat[0]->pose;
+    // Other seat ended (not playing).
+    other.fieldState = 9;
+    if (player.clockButton(due, pose, other)) return false;
+    other = nextSample.seat[0]->pose;
+    other.playerState = 3;
+    if (player.clockButton(due, pose, other)) return false;
+    // Other seat tick does not match own tick.
+    other = nextSample.seat[0]->pose;
+    --other.count108;
+    if (player.clockButton(due, pose, other)) return false;
+    other.count108 += 2;
+    if (player.clockButton(due, pose, other)) return false;
+    // Wrong seat index or owner.
+    other = nextSample.seat[0]->pose;
+    other.seat = 1;
+    if (player.clockButton(due, pose, other)) return false;
+    other = nextSample.seat[0]->pose;
+    other.owner.player += 16;
+    if (player.clockButton(due, pose, other)) return false;
+    // Other seat playing and on the same tick (even when not operating) allows the send.
+    other = nextSample.seat[0]->pose;
+    other.operating = false;
+    const auto allowed = player.clockButton(due, pose, other);
+    if (!allowed || *allowed != (BTN_LEFT | BTN_DOWN)) return false;
+
+#ifdef _WIN64
+    // Drive probe function: re-reads both seats via readPrimaryPose14 and rejects unread, non-playing, or mismatched-tick opponent.
+    struct FakeMem {
+        FieldContext context;
+        std::array<uint64_t, 2> player{0x10000, 0x40000}, operate{0x20000, 0x50000}, field{0x30000, 0x60000};
+        std::vector<uint8_t> ram = std::vector<uint8_t>(0x80000);
+        void put(uint64_t at, const void* value, size_t n) { std::memcpy(ram.data() + at, value, n); }
+        void put8(uint64_t at, uint8_t v) { put(at, &v, sizeof v); }
+        void put32(uint64_t at, uint32_t v) { put(at, &v, sizeof v); }
+        void put64(uint64_t at, uint64_t v) { put(at, &v, sizeof v); }
+        void putf(uint64_t at, float v) { put(at, &v, sizeof v); }
+        FakeMem() {
+            context.process = {1, 10, 0x140000000};
+            auto& h = context.process.image;
+            h.ok = true, h.machine = 0x8664, h.timeStamp = 0x66a8c684, h.imageSize = 0x6fd000;
+            for (size_t s = 0; s < 2; ++s) {
+                put64(player[s], context.process.imageBase + 0x2ac500);
+                put64(player[s] + 152, operate[s]);
+                put64(player[s] + 128, field[s]);
+                put64(operate[s], context.process.imageBase + PRIMARY_LOCAL_OPERATE14);
+                put64(operate[s] + 40, player[s]);
+                put64(operate[s] + 48, field[s]);
+                put64(field[s], context.process.imageBase + 0x2b1470);
+                put64(field[s] + 80, player[s]);
+                put8(player[s] + 0x5e, uint8_t(s));
+            }
+        }
+        void writePose(size_t s, const OwnedPublicPose14& p) {
+            put32(player[s] + 0x50, p.playerState);
+            put32(field[s] + 0x2cc, p.phase);
+            put32(field[s] + 0x2d0, p.fieldState);
+            put32(field[s] + 0x108, p.count108);
+            put32(field[s] + 0x10c, p.count10c);
+            put8(field[s] + 0x11c, p.fieldActive);
+            put8(field[s] + 0x18d, p.fieldHold);
+            put8(operate[s] + 0x9d, uint8_t(p.operating ? 1 : 0));
+            put32(operate[s] + 0xa0, p.lockedPairs);
+            put32(operate[s] + 0xa8, uint32_t(p.currentColors[0]));
+            put32(operate[s] + 0xac, uint32_t(p.currentColors[1]));
+            const float x = float(p.x), y = float(11 - p.y), shownY = p.upper ? y - 0.5f : y;
+            putf(operate[s] + 0xcc, x);
+            putf(operate[s] + 0xd0, y);
+            putf(operate[s] + 0xdc, x);
+            putf(operate[s] + 0xe0, shownY);
+            put32(operate[s] + 0xe8, uint32_t(p.dir));
+            put8(operate[s] + 0xec, uint8_t(p.x + 1));
+            put8(operate[s] + 0xed, uint8_t(int(y) + 3));
+            putf(operate[s] + 0xf0, p.fall);
+        }
+        FieldRead14 reader() const {
+            return [this](uint64_t a, void* out, size_t n) {
+                if (a > ram.size() || n > ram.size() - size_t(a)) return false;
+                std::memcpy(out, ram.data() + a, n);
+                return true;
+            };
+        }
+    };
+    FakeMem mem;
+    Fixed probeAgent;
+    probeAgent.fastestWays = true;
+    PrimaryPlayer14 probePlayer(probeAgent, 1, 0);
+    Round pr;
+    pr.start(primaryRules14(true), 1, 2, primaryTiming14(true));
+    probePlayer.observer.rules = pr.rules, probePlayer.observer.timing = pr.timing;
+    probePlayer.observer.firstTick = engineFirstTick(pr.timing);
+    for (int y = 0; y < 8; ++y) pr.player[1].field.f.set(0, y, Cell(1 + y % 2));
+    uint8_t ppad[2]{};
+    for (int f = 0; f <= 31; ++f) {
+        PlayerEvents events[2];
+        pr.step(ppad, events);
+        auto s = madeUpSample14(pr, 1, 10, true);
+        for (size_t i = 0; i < 2; ++i) s.seat[i]->pose.owner = {mem.context, 0, mem.operate[i], mem.player[i], mem.field[i]};
+        ppad[1] = probePlayer.frame(s, {});
+    }
+    PlayerEvents events[2];
+    pr.step(ppad, events);
+    const auto s32 = madeUpSample14(pr, 1, 10, true);
+    const uint64_t pdue = probePlayer.clockDue();
+    if (!pdue) return false;
+    const auto alwaysCurrent = [](const OwnedPublicPose14&, const OwnedPublicPose14&) { return true; };
+    const auto notCurrent = [](const OwnedPublicPose14&, const OwnedPublicPose14&) { return false; };
+    const auto atDue = [&] { return pdue; };
+    // Write both poses for tick 32: succeeds.
+    mem.writePose(0, s32.seat[0]->pose);
+    mem.writePose(1, s32.seat[1]->pose);
+    const auto got = PrimaryDrive14::clockProbeButton(probePlayer, pdue, mem.reader(), alwaysCurrent, atDue);
+    if (!got || *got != (BTN_LEFT | BTN_DOWN)) return false;
+    // Current check fails (binding changed or newer sample arrived): blocked.
+    if (PrimaryDrive14::clockProbeButton(probePlayer, pdue, mem.reader(), notCurrent, atDue)) return false;
+    // Opponent ended on the missed frame: blocked.
+    auto endedOther = s32.seat[0]->pose;
+    endedOther.fieldState = 9;
+    mem.writePose(0, endedOther);
+    if (PrimaryDrive14::clockProbeButton(probePlayer, pdue, mem.reader(), alwaysCurrent, atDue)) return false;
+    // Opponent tick behind own tick: blocked.
+    auto staleOther = s32.seat[0]->pose;
+    --staleOther.count108;
+    mem.writePose(0, staleOther);
+    if (PrimaryDrive14::clockProbeButton(probePlayer, pdue, mem.reader(), alwaysCurrent, atDue)) return false;
+    // Opponent memory unreadable: blocked.
+    mem.writePose(0, s32.seat[0]->pose);
+    mem.put64(mem.player[0], uint64_t(0));
+    if (PrimaryDrive14::clockProbeButton(probePlayer, pdue, mem.reader(), alwaysCurrent, atDue)) return false;
+#endif
+    return true;
+}
+
+// Clock sending must reject a re-read pose whose column, height, half-cell, direction, or grounded state disagrees with expected(),
+// and must not arm when input delay is nonzero (expected() is delay() frames ahead of last_ + 1).
+static bool testClockPoseMatch() {
+    struct Fixed : ai::PlacementAgent {
+        int choose(const ai::Observation&, Pair, unsigned) override { return 1; }
+    };
+    {
+        Fixed agent;
+        agent.fastestWays = true;
+        PrimaryPlayer14 player(agent, 1, 0);
+        Round r;
+        r.start(primaryRules14(true), 1, 2, primaryTiming14(true));
+        player.observer.rules = r.rules, player.observer.timing = r.timing;
+        player.observer.firstTick = engineFirstTick(r.timing);
+        for (int y = 0; y < 8; ++y) r.player[1].field.f.set(0, y, Cell(1 + y % 2));
+        uint8_t pad[2]{};
+        for (int f = 0; f <= 31; ++f) {
+            PlayerEvents events[2];
+            r.step(pad, events);
+            pad[1] = player.frame(madeUpSample14(r, 1, 10, true), {});
+        }
+        PlayerEvents events[2];
+        r.step(pad, events);
+        const auto s32 = madeUpSample14(r, 1, 10, true);
+        const uint64_t due = player.clockDue();
+        if (!due) return false;
+        const auto base = s32.seat[1]->pose, other = s32.seat[0]->pose;
+        if (!player.clockButton(due, base, other)) return false;
+        // Different column.
+        auto off = base;
+        off.x = base.x + 1;
+        if (player.clockButton(due, off, other)) return false;
+        // Different row.
+        off = base;
+        off.y = base.y + 1;
+        if (player.clockButton(due, off, other)) return false;
+        // Different half-cell (also changes grounded).
+        off = base;
+        off.upper = !base.upper;
+        if (player.clockButton(due, off, other)) return false;
+        // Different direction.
+        off = base;
+        off.dir = (base.dir + 1) & 3;
+        if (player.clockButton(due, off, other)) return false;
+    }
+    // Nonzero input delay: expected() is ahead by delay() frames, so clock sending stays off.
+    {
+        Fixed agent;
+        agent.fastestWays = true;
+        PrimaryPlayer14 player(agent, 1, 1);
+        Round r;
+        r.start(primaryRules14(true), 1, 2, primaryTiming14(true));
+        player.observer.rules = r.rules, player.observer.timing = r.timing;
+        player.observer.firstTick = engineFirstTick(r.timing);
+        for (int y = 0; y < 8; ++y) r.player[1].field.f.set(0, y, Cell(1 + y % 2));
+        std::deque<uint8_t> queue(1, 0);
+        for (int f = 0; f <= 35; ++f) {
+            uint8_t buttons[2]{0, queue.front()};
+            queue.pop_front();
+            PlayerEvents events[2];
+            r.step(buttons, events);
+            queue.push_back(player.frame(madeUpSample14(r, 1, 10, true), {}));
+            if (player.clockDue() != 0) return false;
+        }
+    }
+    return true;
+}
+
+// A sample for tick == last_ + 1 arriving after the clock already sent that frame's button must treat that frame
+// as already sent (no second button, expected() and undelivered() reflect the clock-sent button), then resume normally.
+static bool testClockLateSample() {
+    struct Differing : ai::PlacementAgent {
+        int64_t overrideFrame = -1;
+        uint8_t overrideButton = BTN_DOWN;
+        int choose(const ai::Observation&, Pair, unsigned) override { return 1; }
+        uint8_t frame(const ai::Observation& o) override {
+            const uint8_t b = PlacementAgent::frame(o);
+            return o.frame == overrideFrame ? overrideButton : b;
+        }
+    };
+    const auto runScenario = [](bool callUndelivered) {
+        Differing agent;
+        agent.fastestWays = true;
+        PrimaryPlayer14 player(agent, 1, 0);
+        Round r;
+        r.start(primaryRules14(true), 1, 2, primaryTiming14(true));
+        player.observer.rules = r.rules, player.observer.timing = r.timing;
+        player.observer.firstTick = engineFirstTick(r.timing);
+        for (int y = 0; y < 8; ++y) r.player[1].field.f.set(0, y, Cell(1 + y % 2));
+        uint8_t pad[2]{};
+        for (int f = 0; f <= 31; ++f) {
+            PlayerEvents events[2];
+            r.step(pad, events);
+            pad[1] = player.frame(madeUpSample14(r, 1, 10, true), {});
+        }
+        PlayerEvents events[2];
+        r.step(pad, events);
+        const auto s32 = madeUpSample14(r, 1, 10, true);
+        const uint64_t due = player.clockDue();
+        if (!due) return false;
+        const auto sent = player.clockButton(due, s32.seat[1]->pose, s32.seat[0]->pose);
+        if (!sent || *sent != (BTN_LEFT | BTN_DOWN)) return false;
+        // Clock delivers the button for frame 32 before the late sample arrives.
+        pad[1] = *sent;
+        player.clockSent(*sent);
+        // Make the agent answer differently when the late sample for tick == last_ + 1 arrives.
+        agent.overrideFrame = player.shown().frame + 1;
+        agent.overrideButton = BTN_DOWN;
+        const uint8_t lateReply = player.frame(s32, {});
+        if (lateReply != *sent) return false;
+        const int64_t f32 = player.shown().frame;
+        if (player.plannedAt(f32) != *sent) return false;
+        if (callUndelivered) {
+            // Even if late delivery triggers undelivered(), the frame was already sent by the clock.
+            player.undelivered();
+            if (player.plannedAt(f32) != *sent) return false;
+        }
+        // Step the round with the clock-sent button and verify expected() matches the actual next state.
+        r.step(pad, events);
+        if (!player.expected() || !(player.expected()->pair == r.player[1].pair)) return false;
+        // Next frame resumes the ordinary path and locks at placement 1.
+        agent.overrideFrame = -1;
+        const auto s33 = madeUpSample14(r, 1, 10, true);
+        const uint8_t b33 = player.frame(s33, {});
+        if (b33 != BTN_DOWN) return false;
+        if (callUndelivered) {
+            // On the next frame, undelivered() falls back to the clock-sent button of frame 32.
+            player.undelivered();
+            if (player.plannedAt(player.shown().frame) != *sent) return false;
+            return true;
+        }
+        pad[1] = b33;
+        for (int f = 34; f < 60; ++f) {
+            r.step(pad, events);
+            if (events[1].locked) return placementId(r.player[1].pair.placement()) == 1;
+            pad[1] = player.frame(madeUpSample14(r, 1, 10, true), {});
+        }
+        return false;
+    };
+    return runScenario(false) && runScenario(true);
+}
+
+static bool testSpawnGap() {
+    const std::array<Pair, 3> pairs{Pair{1, 2}, Pair{2, 3}, Pair{3, 4}};
+    int failed = 0, total = 0;
+    for (int gap : {2, 3, 5}) for (int kind = 0; kind < 5; ++kind) {
+        PrimaryObserver14 observer(Rules{}, primaryTiming14(false));
+        ai::Observation o;
+        PrimarySample14 s;
+        s.generation = 1, s.serial = 100;
+        for (int i : {0, 1}) s.seat[i] = seatOf(i, 100, 4, false, pairs, true);
+        observer.observe(s, 1, {0, 0}, o);
+        s.serial += gap + 1;
+        for (int i : {0, 1}) {
+            s.seat[i] = seatOf(i, uint32_t(s.serial), 4, true, pairs);
+            auto& p = s.seat[i]->pose;
+            p.fall = kind == 0 ? (gap - 1) * (5.f / 128) : 0.f;
+            if (kind == 1) --p.y;
+            if (kind == 2) ++p.y;
+            if (kind == 3) p.y = 0, p.upper = false, p.fall = .9998f;
+        }
+        const bool read = observer.observe(s, 1, {0, 0}, o);
+        for (int i : {0, 1}) {
+            ++total;
+            const int age = kind == 0 ? gap - 1 : kind == 1 ? 2 : kind == 4 ? 0 : -1;
+            if (!read || observer.shownOnly(i) != (kind == 4) || observer.recoveredAge(i) != age) ++failed;
+        }
+    }
+    std::printf("spawn gap: %d failed of %d\n", failed, total);
+    return !failed;
+}
+
 int main(int argc, char** argv) {
+    if (argc == 2 && std::string(argv[1]) == "--round-end") {
+        for (int seat : {0, 1})
+            for (int field : {5, 8, 9, 10, 11, 12})
+                if (!endedRoundLetsGo(field, field == 9 ? 1 : 6, seat)) return 1;
+        return 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--spawn-gap") return testSpawnGap() ? 0 : 1;
+    if (argc == 2 && std::string(argv[1]) == "--clock-gap") return testClockGap() && testClockOtherSeat() && testClockPoseMatch() && testClockLateSample() ? 0 : 1;
     if (argc == 2 && std::string(argv[1]) == "delay") {
         const bool ok = testQuickTurnDelay() && testMeasuredDelays();
         std::printf("回転の遅延測定: %s\n", ok ? "成功" : "失敗");
@@ -920,6 +1383,11 @@ int main(int argc, char** argv) {
         ++checks;
         if (!b) ++failed, std::printf("FAIL %s\n", s);
     };
+    check(testSpawnGap(), "the first frame in the hands after missing samples");
+    check(testClockGap(), "one missing sample on the slide: same buttons and lock as the complete round");
+    check(testClockOtherSeat(), "clock sender checks that the other seat is read, playing, and on the same frame");
+    check(testClockPoseMatch(), "clock sender checks the re-read pose against expected() and requires zero delay");
+    check(testClockLateSample(), "late sample after a clock send treats that frame as already sent and resumes next frame");
     checkRow14Fall(check);
     if (argc == 2 && std::string(argv[1]) == "--fall-frames-row14") return failed ? 1 : 0;
     check(testQuickTurnDelay(), "クイックターンを入力遅延と誤認しない。回戦間の測定を引き継がない");

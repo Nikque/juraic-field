@@ -216,6 +216,13 @@ inline int waveFramesOf(const Timing& timing, const BitField& before, FieldBits 
     return timing.waveFrames(fall.colour, fall.garbage);
 }
 
+// How high the columns stand for garbage that falls (Timing::garbageFrames): 14 = the 14th row is taken as well.
+inline void garbageFloors(const GameField& g, int floors[W]) {
+    g.heights(floors);
+    for (int x = 0; x < W; ++x)
+        if (floors[x] == H && g.row14[size_t(x)] != EMPTY) floors[x] = H + 1;
+}
+
 // Adds `count` garbage pieces on top of column x; those above the 13th row are lost.
 // Returns the number actually added.
 inline int addGarbage(GameField& g, int x, int count) {

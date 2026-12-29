@@ -168,11 +168,13 @@ inline int otherPadsCounted(int countedWithout, int virtualSlot, int count) {
 // no other. Another pad, a pad in the row of 1P too, the count of the pads not known, or 2P decided forget it.
 class VirtualPadSeat2 {
 public:
-    static constexpr int STEADY = 3, KEEP = 180;
+    // (BLINK: the screen of the characters slides in, and reads as none for some pictures after it was read first - seen on
+    //  the real game, five frames -: so long it is waited for)
+    static constexpr int STEADY = 3, KEEP = 180, BLINK = 30;
 
     void step(Menu menu, bool players, bool secondOnly, int otherPads, int64_t at) {
         if (otherPads != 0 || (players && !secondOnly) || menu == Menu::Decided ||
-            (choosing && menu != Menu::Characters && !players)) {
+            (choosing && menu != Menu::Characters && !players && (menu != Menu::None || at - since > BLINK))) {
             *this = {};
         } else if (players) {
             choosing = false;

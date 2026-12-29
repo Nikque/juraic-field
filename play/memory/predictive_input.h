@@ -53,14 +53,14 @@ class PredictiveInput {
     // The own side the expected one was played on from, and the pairs known then (undelivered).
     juraic::Player expectedFrom_;
     juraic::Tsumo expectedKnown_{};
-    static bool sameControl(const juraic::Player& a,const juraic::Player& b){
-        return a.phase==b.phase && a.nextPair==b.nextPair && a.field==b.field &&
-            (a.phase!=juraic::Phase::Control || (a.colors.axis==b.colors.axis && a.colors.child==b.colors.child && a.pair==b.pair));
-    }
     uint8_t at(int64_t frame)const{
         uint8_t b=applied_;for(const auto& c:sent_){if(c.at>frame)break;b=c.buttons;}return b;
     }
 public:
+    static bool sameControl(const juraic::Player& a,const juraic::Player& b){
+        return a.phase==b.phase && a.nextPair==b.nextPair && a.field==b.field &&
+            (a.phase!=juraic::Phase::Control || (a.colors.axis==b.colors.axis && a.colors.child==b.colors.child && a.pair==b.pair));
+    }
     // Frames spent in the physical input queue; zero means a direct local game.
     int delay() const { return delay_; }
     void setDelay(int frames) {
@@ -89,11 +89,13 @@ public:
     // The own side as the model has it after the frame the buttons last given are for (nothing: not known). For records.
     const std::optional<juraic::Player>& expected()const{return expected_;}
     void reset(){sent_.clear();expected_.reset();last_=-1;held_=applied_=0;predictionComplete=false;again_=false;}
-    uint8_t tick(const juraic::ai::Observation& current){return advance(current,false);}
+    uint8_t tick(const juraic::ai::Observation& current){return advance(current,false,{});}
     // A frame the sender was not called in, made up afterwards: the buttons stayed as they were for it. The AI is shown
     // the frame all the same (it misses no frame: not the one before its pair appears), what it answers is not sent, and
-    // the way of its pair is planned again in the next frame from where the buttons that did go out bring it.
-    uint8_t stay(const juraic::ai::Observation& current){return advance(current,true);}
+    // the way of its pair is planned again in the next frame unless `sent` from the clock matched what the AI answered.
+    uint8_t stay(const juraic::ai::Observation& current, std::optional<uint8_t> sent = {}){
+        return advance(current,true,sent);
+    }
     // The buttons last given went out too late for the frame they were for: that frame went by with the buttons before
     // them. The buttons kept for it and the side expected after it are made so, and the way of the pair is planned again
     // in the next frame (as after stay).
@@ -112,7 +114,7 @@ public:
 private:
     int delay_;
     bool again_=false;
-    uint8_t advance(const juraic::ai::Observation& current,bool keep){
+    uint8_t advance(const juraic::ai::Observation& current,bool keep,std::optional<uint8_t> sent){
         if(current.me<0 || current.me>=current.players || current.players>2 || current.frame<0 || current.state!=juraic::RoundState::Playing){reset();return 0;}
         if(current.frame==last_)return held_;
         if(current.frame<last_){reset();return 0;}
@@ -133,7 +135,7 @@ private:
         }
         predicted.frame=current.frame+delay_;
         ageUnplayed(predicted,delay_); // (the other seat and the busy frames as of that frame too)
-        if(!predictionComplete){if(!keep)held_=0;expected_.reset();}
+        if(!predictionComplete){if(sent)held_=*sent;else if(!keep)held_=0;expected_.reset();}
         else {
             const bool off=expected_ && (current.frame!=last_+1 || (pairOnly?mine.phase==juraic::Phase::Control && !sameControl(*expected_,mine):!sameControl(*expected_,mine)));
             if(off || (again_ && mine.phase==juraic::Phase::Control)){
@@ -143,7 +145,6 @@ private:
                 ++corrections;if(auto* placing=dynamic_cast<juraic::ai::PlacementAgent*>(&agent_))placing->steer(predicted);
 #endif
             }
-            again_=keep;
 #if JURAIC_NET_SEAT
             uint8_t answered=agent_->frame(predicted);
             if(refine && !keep)answered=refine(predicted,answered);
@@ -151,7 +152,9 @@ private:
             uint8_t answered=agent_.frame(predicted);
 #endif
             if(downInHand && current.self().phase==juraic::Phase::Control && mine.phase!=juraic::Phase::Control && mine.phase!=juraic::Phase::Dead)answered|=juraic::BTN_DOWN;
-            if(!keep)held_=answered;
+            if(!keep){held_=answered;again_=false;}
+            else if(sent){held_=*sent;again_=*sent!=answered;}
+            else again_=true;
             expected_=mine;
             if(mine.phase==juraic::Phase::Decide || (mine.phase==juraic::Phase::Next && !visible.known(mine.nextPair)))expected_.reset();
             else {expectedFrom_=mine;expectedKnown_=known;juraic::Incoming nobody;juraic::advancePlayer(*expected_,nobody,held_,known,current.rules,current.timing,predicted.frame);}

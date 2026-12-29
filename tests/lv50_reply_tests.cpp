@@ -379,6 +379,7 @@ static void arrivals(Dice& dice, int depth, int count) {
             for (int id = 0; id < PLACEMENTS; ++id) CHECK(a.each[q][id] == b.each[q][id]);
         whole += c.nodes, ended += d.nodes;
     }
+    std::printf("arrivals (depth %d, %d pos): usual=%lld (thinned=%lld) all=%lld\n", depth, count, (long long)usual.arrivals.load(), (long long)usual.thinned.load(), (long long)all.arrivals.load());
     CHECK(usual.disordered == 0 && ended < whole);
 }
 
@@ -456,7 +457,37 @@ static void sameReading(Dice& dice) {
 
 // With the pairs beyond the window known, the reading goes on after its first answer: never a placement for the worse, the tree is
 // told only of what is new, and it ends when the tree rests. Without those pairs, nothing goes on.
+struct Transfer { friend void checkTransfer(Transfer); };
+template<class Job, auto hand, auto turn, auto next, auto reader, auto asked> struct TransferTest {
+    friend void checkTransfer(Transfer) { run(); }
+    static void run() {
+        beam::Guide g(beam::Mix{});
+        std::unique_ptr<Job> job = std::make_unique<Job>();
+        (g.*reader).deeper = true;
+        (g.*asked).store(true);
+        job->turn = ++(g.*turn);
+        g.rest();
+        (g.*asked).store(true);
+        (g.*hand)(job, ai::BuildResult{});
+        CHECK(job && !(g.*next).load());
+        job->turn = (g.*turn).load();
+        job->kept.add(0, 123);
+        auto* original = job.get();
+        (g.*hand)(job, ai::BuildResult{});
+        CHECK(!job && (g.*next).load() == original && original->kept.has(0, 123));
+    }
+};
+template struct TransferTest<beam::Guide::Job, &beam::Guide::handOver, &beam::Guide::turn_, &beam::Guide::next_, &beam::Guide::reply_, &beam::Guide::asked_>;
+
 static void goingOn(Dice& dice) {
+    checkTransfer(Transfer{});
+    reply::Kept previous(8);
+    previous.resume(8, 1);
+    previous.add(8, 123);
+    previous.resume(8, 1);
+    CHECK(previous.has(8, 123));
+    previous.resume(8, 2);
+    CHECK(!previous.any(8));
     beam::Mix mix;
     mix.answer = 0.5f, mix.known = 2, mix.ahead = true, mix.exact = 1;
     beam::Guide still(mix); // (one answer, waited for)
@@ -537,7 +568,9 @@ static void carriedOn(Dice& dice) {
         const int need = o.coming + 1;
         reply::Kept kept(v.pub.player[me].nextPair - 1);
         reply::Beam first;
+        CHECK(first.workers(2) == 2);
         first.leaves = &kept;
+        CHECK(first.workers(2) == 1 && first.workers(1) == 1);
         const ai::BuildResult a = first.search(v, need, o.struck(), v.ahead, v.aheadCount, wide);
         if (a.best < 0 || a.each[0][a.best] <= 0) continue;
         put(w, me, a.best);
@@ -662,6 +695,104 @@ static void railOrders() {
     }
 }
 
+// Same board, first move, frame, ledger and garbage made, differing only in carried pool by 1 point: when the next chain
+// splits at need (10 made, stopping) vs need - 1 (9 made, offsetting the 9-piece attack and firing again to reach 13+),
+// the usual search must agree with keeping every arrival.
+static void poolStopMismatch() {
+    const Setup setup = Setup::make(Physics::Real);
+    const Rules& rules = setup.rules;
+    const Timing& timing = setup.timing;
+    const Cell R = rules.palette[0], G = rules.palette[1], B = rules.palette[2], Y = rules.palette[3];
+
+    // Base field (cols 0-4, low heights):
+    //   - move 0 ({B,B} on col 0): clears 5 B (100 pts, 1 garbage, pool += 30 + soft0), leaving col 0 height 3.
+    //   - move 1 ({G,G} on col 5): upright vs upside-down has the same check frame and soft-drop points differing by 1,
+    //     while cols 0-4 clear G or block the chain.
+    //   - move 2 ({R,Y} on col 2 upright): clears 4 R (40 pts) -> 5 G (500 pts) = 540 pts; with initPool chosen so the
+    //     two arrivals total 699 pts (9 garbage, offsets the 9-piece attack and continues) vs 700 pts (10 garbage, stops).
+    //   - move 3 ({Y,B} on col 2): clears 4 Y (40 pts) -> 5 B (500 pts) = 540 pts (+8 garbage, reaching >= 13).
+    const int firstId = placementId({0, UP});
+    const Pair p0{B, B}, p1{G, G}, p2{R, Y}, p3{Y, B};
+    const int fireId = placementId({2, UP});
+    const int fire2Id = placementId({2, UP});
+
+    GameField base;
+    for (int y = 0; y < 3; ++y) detail::putCell(base, 0, y, G);
+    detail::putCell(base, 0, 3, B), detail::putCell(base, 0, 4, B), detail::putCell(base, 0, 5, B); // move 0 clears 5 B (100 pts)
+    detail::putCell(base, 1, 0, R), detail::putCell(base, 1, 1, B), detail::putCell(base, 1, 2, B), detail::putCell(base, 1, 3, G), detail::putCell(base, 1, 4, G);
+    detail::putCell(base, 3, 0, R), detail::putCell(base, 3, 1, R), detail::putCell(base, 3, 2, Y), detail::putCell(base, 3, 3, Y), detail::putCell(base, 3, 4, B);
+    detail::putCell(base, 4, 0, B), detail::putCell(base, 4, 1, B), detail::putCell(base, 4, 2, R);
+    detail::putCell(base, 4, 3, Y), detail::putCell(base, 4, 4, G), detail::putCell(base, 4, 5, G);
+
+    int twinId = -1, initPool = -1;
+    Way w0{}, wA{}, wB{}, w2{};
+    ai::Trial c0{};
+    GameField startField;
+    for (int h5 = 0; h5 <= 9 && initPool < 0; ++h5) {
+        GameField f = base;
+        for (int y = 0; y < h5; ++y) detail::putCell(f, 5, y, GARBAGE);
+        const Way cw0 = wayOf(f, firstId, setup);
+        if (cw0.check <= 0) continue;
+        GameField g1 = f;
+        place(g1, placement(firstId), p0);
+        ai::Trial tc0;
+        ai::resolveBuildChild(g1.f, rules, timing, tc0, true);
+        if (g1.dead()) continue;
+        const int id = placementId({5, UP}), tw = id + PLACEMENTS / 2;
+        const Way a = wayOf(g1, id, setup), b = wayOf(g1, tw, setup);
+        if (a.check <= 0 || a.check != b.check || std::abs(a.soft - b.soft) != 1) continue;
+        GameField g2 = g1;
+        place(g2, placement(id), p1);
+        ai::Trial c2;
+        ai::resolveBuildChild(g2.f, rules, timing, c2, true);
+        if (c2.chains) continue;
+        const Way cw2 = wayOf(g2, fireId, setup);
+        if (cw2.check <= 0) continue;
+        GameField g3 = g2;
+        place(g3, placement(fireId), p2);
+        ai::Trial c3;
+        ai::resolveBuildChild(g3.f, rules, timing, c3, true);
+        GameField g4 = g3;
+        place(g4, placement(fire2Id), p3);
+        ai::Trial c4;
+        ai::resolveBuildChild(g4.f, rules, timing, c4, true);
+        CHECK(tc0.points == 100 && c3.points == 540 && c4.points >= 360);
+        const int pool = 699 - tc0.points - c3.points - (cw0.soft + std::min(a.soft, b.soft) + cw2.soft);
+        if (pool >= 0 && pool < 70) startField = f, twinId = id, w0 = cw0, wA = a, wB = b, w2 = cw2, c0 = tc0, initPool = pool;
+    }
+    CHECK(twinId >= 0 && initPool >= 0 && initPool < 70);
+    if (twinId < 0 || initPool < 0 || initPool >= 70) return;
+
+    // Build a Duel where the opponent has an attack of 9 garbage pieces that confirms before our 3rd pair finishes.
+    ai::Duel d;
+    d.rules = &rules, d.timing = &timing, d.frame = 601, d.state = RoundState::Playing;
+    ai::DuelPlayer &own = d.player[0], &his = d.player[1];
+    own.field = startField, own.phase = ai::DuelPhase::Control, own.spawnFrame = 600, own.nextPair = 1;
+    own.scoring.pool = initPool, own.scoring.allClear = false;
+    own.incoming.pending = 9, own.incoming.confirmAt = 600 + w0.check + c0.frames + timing.nextFrames + wA.check + 1;
+    his.phase = ai::DuelPhase::Control, his.spawnFrame = 600, his.nextPair = 1;
+
+    const Pair pairs[4] = {p0, p1, p2, p3};
+    const InAir air[2] = {{600, 0}, {600, 0}};
+    World world = worldFromDuel(setup, d, pairs, 4, 1, air);
+    world.beyond = true;
+    const View v = view(world, 0);
+
+    ai::Params params = ai::agentParams("lv39ex", ai::Params{});
+    params.beamWidth = 1000, params.beamDepth = 4, params.beamQueues = 1, params.beamThirdMax = 12;
+    params.beamEndPoints = 1 << 30, params.beamLastValues = 0;
+
+    constexpr int NEED = 10, ENOUGH = 13;
+    reply::Beam all, usual;
+    all.everyArrival = true;
+    const ai::BuildResult a = all.search(v, NEED, false, pairs, 4, params, 1, ENOUGH);
+    const ai::BuildResult b = usual.search(v, NEED, false, pairs, 4, params, 1, ENOUGH);
+    std::printf("poolStopMismatch: firstId=%d everyArrival=%d usual=%d (initPool=%d, soft=%d+%d/%d+%d)\n",
+                firstId, a.each[0][firstId], b.each[0][firstId], initPool, w0.soft, wA.soft, wB.soft, w2.soft);
+    CHECK(a.each[0][firstId] >= ENOUGH);
+    CHECK(b.each[0][firstId] == a.each[0][firstId]);
+}
+
 int main(int argc, char** argv) {
     const std::filesystem::path folder = argc > 1 ? argv[1] : "lv50";
     WayTable::Header head{};
@@ -673,6 +804,7 @@ int main(int argc, char** argv) {
     file.close();
     std::string error;
     if (!loadWays(folder, error)) return std::printf("FAILED: %s\n", error.c_str()), 1;
+    poolStopMismatch();
     railOrders();
     railLosing();
     railTwins();

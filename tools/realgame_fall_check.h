@@ -24,8 +24,8 @@ inline bool recordedField(std::string_view digits, juraic::GameField& g) {
     return true;
 }
 
-// frames: the fall's frames as the game has them (Timing::garbageFrames); landsNothing: garbage was taken and none of
-// it is on the field after the fall (Timing::emptyDrop: not reckoned here).
+// frames: the fall's frames as the game has them (Timing::garbageFrames); landsNothing: garbage was taken and the game
+// counts none of it in a column, all of it fell on columns full to the 14th row (Timing::emptyDrop).
 struct RecordedFall {
     int frames = 0;
     bool landsNothing = false;
@@ -34,17 +34,17 @@ struct RecordedFall {
 // A fall on g (the field before it) after which the game counts columns[x] pieces in column x, of `taken` pieces of
 // garbage taken from above the field (no fewer than those it puts on the field).
 inline RecordedFall recordedFall(const juraic::GameField& g, const int columns[juraic::W], int taken, const juraic::Timing& timing) {
-    int heights[juraic::W], placed[juraic::W], all = 0;
-    g.heights(heights);
+    int floors[juraic::W], fell[juraic::W], all = 0;
+    juraic::garbageFloors(g, floors);
     for (int x = 0; x < juraic::W; ++x) {
         int onField = g.row14[size_t(x)] != juraic::EMPTY ? 1 : 0;
         for (int y = 0; y < 13; ++y) onField += g.f.get(x, y) != juraic::EMPTY;
-        placed[x] = std::max(0, columns[x] - onField);
-        all += placed[x];
+        fell[x] = std::max(0, columns[x] - onField);
+        all += fell[x];
     }
     RecordedFall fall;
-    if (all) fall.frames = timing.garbageFrames(heights, placed, std::max(taken, all));
-    else fall.landsNothing = taken > 0;
+    fall.frames = timing.garbageFrames(floors, fell, std::max(taken, all));
+    fall.landsNothing = !all && taken > 0;
     return fall;
 }
 

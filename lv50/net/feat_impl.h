@@ -622,6 +622,7 @@ struct Shape {
 struct Run {
     // 鍵：makeFeat の Duel を進める所が読む物の全部（規則・時計・道の表は PartTable::fit が見る）
     ai::Duel pub;
+    uint64_t order = 0;
     int64_t S = -1, opSpawn = 0;
     int seat = -1, held = 0, loose = 0, behind = 0; // seat −1：空き
     Pair hand;
@@ -632,7 +633,7 @@ struct Run {
     unsigned dying = 0;
     int8_t move[PLACEMENTS][mv::p1w];
     bool of(const View& v) const {
-        return seat == v.seat && S == v.S && opSpawn == v.opSpawn && held == v.held && loose == v.loose && behind == v.behind && hand.axis == v.band[0].axis &&
+        return order == v.orderKey() && seat == v.seat && S == v.S && opSpawn == v.opSpawn && held == v.held && loose == v.loose && behind == v.behind && hand.axis == v.band[0].axis &&
                hand.child == v.band[0].child && !std::memcmp(static_cast<const void*>(&pub), &v.pub, sizeof pub); // （詰め物の違いで外れても、計算し直すだけ）
     }
 };
@@ -691,8 +692,9 @@ inline Run& runOf(PartTable& t, const View& v, bool& hit) {
         for (const FieldBits& plane : p.field.f.plane) add(plane.low()), add(plane.high());
         add(uint64_t(p.at)), add(uint64_t(uint32_t(p.incoming.total())) << 32 | uint32_t(p.scoring.score));
     }
+    if (const uint64_t order = v.orderKey()) add(order);
     Run& r = t.runs[size_t(h) & (PartTable::RUNS - 1)];
-    if (hit = r.of(v); !hit) std::memcpy(static_cast<void*>(&r.pub), &v.pub, sizeof r.pub), r.S = v.S, r.opSpawn = v.opSpawn, r.seat = -1, r.held = v.held, r.loose = v.loose, r.behind = v.behind, r.hand = v.band[0];
+    if (hit = r.of(v); !hit) std::memcpy(static_cast<void*>(&r.pub), &v.pub, sizeof r.pub), r.order = v.orderKey(), r.S = v.S, r.opSpawn = v.opSpawn, r.seat = -1, r.held = v.held, r.loose = v.loose, r.behind = v.behind, r.hand = v.band[0];
     return r;
 }
 
@@ -787,6 +789,10 @@ inline void makeFeat(const View& v, Feat& out) {
 
     ai::Duel start = v.pub;
     start.nextGarbageOrder = {THIRD_LAST, THIRD_LAST};
+    if (v.knownOrder) {
+        if (v.order) start.nextGarbageOrder[size_t(me)] = v.order;
+        if (v.opOrder) start.nextGarbageOrder[size_t(rival)] = v.opOrder;
+    }
     for (ai::DuelPlayer& p : start.player) p.fallen = 0, p.settleFrame = -1, p.confirmFrame = -1;
     const ai::DuelPlayer &own = start.player[me], &op = start.player[rival];
 
@@ -929,7 +935,7 @@ inline void makeFeat(const View& v, Feat& out) {
             allClear = waves && a.scoring.allClear;
             const RoundState lost = me == 0 ? RoundState::Won1 : RoundState::Won0;
             dead = x.state == lost;
-            if (dead && b.fallen > 0) {
+            if (dead && b.fallen > 0 && !(v.knownOrder && v.opOrder)) {
                 // 相手が端数の列しだいで先に（同時に）窒息するなら、必ずではない
                 ai::Duel y = start;
                 y.nextGarbageOrder[size_t(rival)] = THIRD_FIRST;

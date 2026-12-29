@@ -81,6 +81,7 @@ namespace juraic::net::seat {
 // ---- World の作り方 -------------------------------------------------------------------------------------------------
 
 struct WorldSource {
+    bool windowOnly = false;
     virtual ~WorldSource() = default;
     virtual void startRound(int /*seat*/, uint64_t /*seed*/) {}
     // 規則と時計。局の中で色などが変われば、席が作り直す。
@@ -114,8 +115,24 @@ public:
         me_ = seat, seed_ = seed;
         for (Seat& s : seats_) s = Seat{};
         rivalViewAt_ = -1, late_ = {};
+        listed_.clear(), orders_ = 0;
     }
+    uint32_t forgot() const override { return forgot_; }
     void watch(const ai::Observation& o, const Setup& setup) override {
+        if (!windowOnly) {
+            const int orders = int(bool(o.nextGarbageOrder[0])) | int(bool(o.nextGarbageOrder[1])) << 1;
+            bool changed = (orders_ & ~orders) != 0;
+            orders_ = orders;
+            const auto& pairs = o.ownTsumo && o.tsumo1.count() > o.tsumo.count() ? o.tsumo1.pairs : o.tsumo.pairs;
+            const int first = std::max(o.player[0].nextPair, o.player[1].nextPair) + 2;
+            if (!listed_.empty() || int(pairs.size()) >= first + 4) {
+                for (size_t k = size_t(first); k < std::min(pairs.size(), listed_.size()); ++k)
+                    if (pairs[k].axis != listed_[k].axis || pairs[k].child != listed_[k].child) { changed = true; break; }
+                if (int(pairs.size()) >= first + 4) listed_ = pairs;
+                else listed_.clear();
+            }
+            if (changed) ++forgot_, rivalViewAt_ = -1;
+        }
         for (int i = 0; i < 2; ++i) {
             const Player& p = o.player[i];
             Seat& s = seats_[i];
@@ -162,6 +179,7 @@ public:
                 air[i] = {seats_[i].spawn, o.player[i].scoring.score - seats_[i].spawnScore};
         uint64_t s = seed_ * 0x9E3779B97F4A7C15ull + uint64_t(o.frame) * 2 + uint64_t(o.me);
         const ai::Duel d(o);
+        if (windowOnly && int(pairs.size()) > windowKnown(d)) pairs.resize(size_t(windowKnown(d)));
         out = worldFromDuel(setup, d, pairs.data(), int(pairs.size()), splitmix64(s), air);
         return true;
     }
@@ -182,6 +200,9 @@ private:
         int spawnScore = 0, lastScore = 0;
         bool seen = false;
     };
+    std::vector<Pair> listed_;
+    int orders_ = 0;
+    uint32_t forgot_ = 0;
     Seat seats_[2];
     View rivalView_;
     int64_t rivalViewAt_ = -1, frame_ = 0;
@@ -276,6 +297,7 @@ struct Config {
     std::shared_ptr<WorldSource> source; // 空：DuelWorldSource
     std::shared_ptr<Stats> stats;        // 空：席が自分で持つ
     int minTrials = 0, minDepth = 32;    // 「深い答え」の線
+    bool knownOrder = false;
     bool see = true;      // 観測に、窓の先の組やおじゃまの列の順が入っていれば使う（読み取りの設定が入の時だけ入ってくる。切の時は何も変わらない）
     int shallowLimit = 2, slowLimit = 2, missedLimit = 2, deadLimit = 3;
     int missedWait = 1;    // 決め直す時、深い答えの用意が無ければ、下を押したまま待つフレームの上限
@@ -353,7 +375,7 @@ constexpr int WHOLE_WAIT = 2000000;
         {"aexact", true, 0, 100000}, {"afull", true, 0, 100000}, {"bwait", true, 0, 1}, {"bthreads", true, 1, 1}, // （2本目からのスレッドには優先度を付けられない）
         {"bknown", true, 1, BAND}, {"bsee", true, 0, 1}, {"bmore", true, 0, 1},
         // 席だけの物（木とビームの作り手には渡さない）：空中の読み足し
-        {"see", true, 0, 1}, {"air", true, 0, 30}, {"airline", true, 1, 100000000}, {"airgap", false, 0, 1}, {"aircost", false, 0, 1}, {"airstates", true, 1, 10000000},
+        {"knownorder", true, 0, 1}, {"see", true, 0, 1}, {"air", true, 0, 30}, {"airline", true, 1, 100000000}, {"airgap", false, 0, 1}, {"aircost", false, 0, 1}, {"airstates", true, 1, 10000000},
         {"calmend", true, 0, 1}, // 席だけの物：相手の窒息が決まっている間の手選び
     };
     const auto no = [&](const std::string& why) { return error = why, false; };
@@ -384,7 +406,8 @@ constexpr int WHOLE_WAIT = 2000000;
         if (v < known->low || v > known->high || (known->whole && v != std::floor(v)) ||
             (!known->whole && v != 0 && float(v) == 0))
             return no("範囲の外の値（黙って丸められる）：" + part);
-        if (name == "see") air.see = v != 0;
+        if (name == "knownorder") air.knownOrder = v != 0;
+        else if (name == "see") air.see = v != 0;
         else if (name == "calmend") air.calmEnd = v != 0;
         else if (name == "air") air.airRead = int(v);
         else if (name == "airline") air.airLine = int(v);
@@ -423,7 +446,7 @@ constexpr int WHOLE_WAIT = 2000000;
     config.states = parsed.states;
     config.mix = parsed.mix;
     config.calmEnd = air.calmEnd;
-    config.see = air.see, config.airRead = air.airRead, config.airLine = air.airLine, config.airGap = air.airGap, config.airCost = air.airCost, config.airStates = air.airStates;
+    config.knownOrder = air.knownOrder, config.see = air.see, config.airRead = air.airRead, config.airLine = air.airLine, config.airGap = air.airGap, config.airCost = air.airCost, config.airStates = air.airStates;
     config.parsed_ = true;
     error.clear();
     return true;
@@ -672,6 +695,7 @@ public:
         if (beam_) beamFailed_ = beam_->mine.failed, beamSeen_ = beamCounts();
         uint64_t mixed = seed * 0x9E3779B97F4A7C15ull + uint64_t(seatIndex);
         room_->seed(splitmix64(mixed)); // 局ごとの引き方
+        config_.source->windowOnly = !config_.see;
         config_.source->startRound(seatIndex, seed);
         forgot_ = config_.source->forgot();
         std::lock_guard<std::mutex> g(config_.stats->lock);
@@ -694,6 +718,7 @@ public:
                 read(); // （根を替える前に、いまの根の深い控えを受け取る）
                 probe(1);
                 config_.source->watch(o, *setup_);
+                if (const uint32_t now = config_.source->forgot(); now != forgot_) forgot_ = now, forgetSeen();
                 watch(o);
                 follow(o);
                 probe(2);
@@ -835,7 +860,7 @@ protected:
         else ++dead_;
         airPair_ = -1;
         if (config_.airFrames > 0 && rooted && !refused_ && id >= 0 && (from == From::Older || from == From::Policy || from == From::Lowest)) {
-            airPair_ = chosenPair_, airLeft_ = config_.airFrames, airMark_ = chosenMark, airKind_ = from == From::Older ? 0 : 1, airSince_ = o.frame;
+            airPair_ = chosenPair_, airSeen_ = markSeen(o), airLeft_ = config_.airFrames, airMark_ = chosenMark, airKind_ = from == From::Older ? 0 : 1, airSince_ = o.frame;
             std::lock_guard<std::mutex> g(config_.stats->lock);
             ++config_.stats->airWatched[airKind_];
         }
@@ -1274,10 +1299,14 @@ private:
     // 追加の読み取りが入の時だけ観測に入っている物を World に渡す。
     // 先の組は、窓より FAR_LEAST 組以上多い時だけ使う（読み取りは、一度に何組も来る。標本の1〜2フレームのずれを、先の組と取り違えない）。
     static constexpr int FAR_LEAST = 4;
-    void seeMore(const ai::Observation& o, const std::vector<Pair>& pairs, World& w) const {
+    void seeMore(const ai::Observation& o, std::vector<Pair>& pairs, World& w) const {
+        w.knownOrder = config_.see && config_.knownOrder;
         if (!config_.see) {
+            const int limit = windowKnown(w.d);
+            if (int(pairs.size()) > limit) pairs.resize(size_t(limit));
+            w.seen = pairs.data(), w.known = std::min(w.known, limit), w.beyond = false;
             for (int i = 0; i < 2; ++i)
-                if (w.order[i]) w.order[i].reset(), w.d.nextGarbageOrder[size_t(i)].reset();
+                w.order[i].reset(), w.d.nextGarbageOrder[size_t(i)].reset(), w.d.columns[size_t(i)].reset();
             return;
         }
         if (int(pairs.size()) >= windowKnown(w.d) + FAR_LEAST) w.known = int(pairs.size()), w.beyond = true;
@@ -1360,15 +1389,24 @@ private:
         signature_ = ticket_ = olderSign_ = olderTicket_ = 0, olderIncoming_ = 0, olderStale_ = false;
         foreseen_ = postedMark_ = room::Mark{}, foreseenIncoming_ = 0, comparedPair_ = -1, comparedStage_ = 0;
         postedRival_.reset(), postedAhead_ = false, postedBehind_ = 0;
-        aheadValid_ = aheadAgain_ = pendingValid_ = reading_ = false;
+        aheadValid_ = aheadAgain_ = pendingValid_ = false;
+        stopReading();
+        nextCount_ = 0;
     }
 
-    void post(const Root& root, bool more = true) { // more：先読みの姿があれば付ける
+    void post(Root& root, bool more = true) { // more：先読みの姿があれば付ける
         const ai::DuelPlayer& p = root.world.d.player[root.seat];
         const bool own = p.phase == ai::DuelPhase::Control;
         // 置いた後の根には、次に組が出る姿の見込みを付ける（ビームの先読み）。同じ見込みを何度渡しても、読みは1回。
         const View* ahead = more && !own && aheadValid_ && (!predicted_.attacked || aheadAgain_) && p.nextPair == ahead_.pub.player[root.seat].nextPair - 1 ? &ahead_ : nullptr;
         postedMark_ = room::markOf(root, game_, uint32_t(own ? p.nextPair - 1 : p.nextPair));
+        if (root.rivalKnown) root.rivalView.knownOrder = root.world.knownOrder;
+        if (!config_.see && root.rivalKnown) {
+            View& v = root.rivalView;
+            v.aheadCount = 0, v.order.reset(), v.opOrder.reset(), v.pub.nextGarbageOrder = {}, v.columns = {};
+            const int count = std::clamp(windowKnown(v.pub) - v.pub.player[v.seat].nextPair + 1, 0, BAND);
+            while (v.bandCount > count) v.band[--v.bandCount] = Pair{EMPTY, EMPTY};
+        }
         ticket_ = room_->post(root, postedMark_, ahead);
         postedBehind_ = config_.source->behind(), postedAhead_ = raw_ && root.world.d.frame - 1 > raw_->frame;
         postedRival_ = root.rivalNow, postedAt_ = raw_ ? raw_->frame : 0;
@@ -1378,12 +1416,17 @@ private:
         if (!own) ++config_.stats->thinkOnly;
     }
 
-    // 相手の空中の組の動きで、渡してある根の、相手の置き先の割合のどれかが、倍か半分を超えて変わった。間は、木が相手の時刻をまとめる幅（slack フレーム）の半分より空ける。
+    // 相手の空中の組が初めて読めた・読めなくなった時か、渡してある根の相手の置き先の割合が倍か半分を超えて変わった・有効な置き先の確かめの時刻が変わった時。
+    // 読めている間の更新は、木が相手の時刻をまとめる幅（slack フレーム）の半分より空ける。
     bool rivalMoved(const ai::Observation& o) {
         RivalNow now;
-        if (o.frame - postedAt_ < config_.room.extra.slack / 2 || !config_.source->rivalNow(now)) return false;
-        for (int id = 0; id < PLACEMENTS; ++id)
-            if (const float a = now.share[size_t(id)], b = postedRival_ ? postedRival_->share[size_t(id)] : 1.0f; a > 2 * b || b > 2 * a) return true;
+        const bool has = config_.source->rivalNow(now);
+        if (has != postedRival_.has_value()) return true;
+        if (!has || o.frame - postedAt_ < config_.room.extra.slack / 2) return false;
+        for (int id = 0; id < PLACEMENTS; ++id) {
+            if ((now.check[size_t(id)] > 0 || postedRival_->check[size_t(id)] > 0) && now.check[size_t(id)] != postedRival_->check[size_t(id)]) return true;
+            if (const float a = now.share[size_t(id)], b = postedRival_->share[size_t(id)]; a > 2 * b || b > 2 * a) return true;
+        }
         return false;
     }
     // 出来事（置いた・撃った・降る物が変わった・新しい組が見えた・自分が手を決めた）のたびに、根を入れ替える。
@@ -1574,21 +1617,24 @@ private:
         try_.lost = std::max(0, int(o.frame - airSince_) + played.check - direct.check); // （表の道より早く着ける事もある。その時は0）
         return try_.ok = true;
     }
+    bool airCorrected(const ai::Observation& o) const {
+        const Player& p = o.self();
+        if (room::boardDigest(p.field) != airSeen_.board) return true;
+        for (int i = 0; i < 3; ++i) {
+            const uint64_t color = airSeen_.seen >> (16 * (2 - i)) & 0xFFFF;
+            if (!color) continue;
+            const int at = airPair_ + i;
+            if (o.mine().known(at) && room::pairDigest(o.mine().pair(at)) != color) return true;
+            if (!i && p.colors.axis != EMPTY && p.colors.child != EMPTY && room::pairDigest(p.colors) != color) return true;
+        }
+        return false;
+    }
     void readMore(const ai::Observation& o) {
         const Player& p = o.self();
         if (p.phase == Phase::Next && p.nextPair == airPair_) return; // 決めたフレーム
         const bool inHand = o.state == RoundState::Playing && p.phase == Phase::Control && p.nextPair - 1 == airPair_ && !p.pair.locked;
         const bool struckNow = inHand && fired(o.opponent(), rivalMoves_);
-        bool corrected = inHand && room::boardDigest(p.field) != airSeen_.board;
-        if (inHand) {
-            for (int i = 0; i < 3; ++i) {
-                const uint64_t color = airSeen_.seen >> (16 * (2 - i)) & 0xFFFF;
-                if (!color) continue;
-                const int at = airPair_ + i;
-                if (o.mine().known(at) && room::pairDigest(o.mine().pair(at)) != color) corrected = true;
-                if (!i && p.colors.axis != EMPTY && p.colors.child != EMPTY && room::pairDigest(p.colors) != color) corrected = true;
-            }
-        }
+        const bool corrected = inHand && airCorrected(o);
         const room::Answer& a = held_.last; // （前の根の深い控えは、相手が動く前の値なので使わない）
         const bool mine = !corrected && held_.hasLast && a.ticket == ticket_ && a.mark.samePlace(airMark_) && a.count > 0;
         bool turned = false;
@@ -1657,7 +1703,7 @@ private:
         if (airPair_ < 0) return;
         const Player& p = o.self();
         if (p.phase == Phase::Next && p.nextPair == airPair_) return; // 決めたフレーム
-        if (o.state != RoundState::Playing || p.phase != Phase::Control || p.nextPair - 1 != airPair_ || p.pair.locked) {
+        if (o.state != RoundState::Playing || p.phase != Phase::Control || p.nextPair - 1 != airPair_ || p.pair.locked || airCorrected(o)) {
             std::lock_guard<std::mutex> g(config_.stats->lock);
             ++config_.stats->airNone[airKind_];
             pendingValid_ = false; // （古い予測の根は渡さない。aim が今の姿で渡す）
@@ -1757,7 +1803,7 @@ private:
             if (!bits) break;
         }
         for (int i = 0; i < 2; ++i)
-            if (!w.d.nextGarbageOrder[size_t(i)]) w.order[i].reset(); // （その間に降って、使い終わった順）
+            if (w.order[i]) w.order[i] = w.d.nextGarbageOrder[size_t(i)];
         return (bits >> me_ & 1) && w.d.state == RoundState::Playing;
     }
 

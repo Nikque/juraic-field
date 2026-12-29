@@ -25,8 +25,6 @@ namespace juraic {
 // least, and the next pair can be moved that and 13 frames after the lock with no chain (4,144 of 4,145 pairs and 6,771 of
 // 6,772 in two sets of records).
 inline constexpr int LOCK_WAIT_FLOOR = 1;
-// Timing::emptyDrop: frames of a drop of which no piece stays on the field (two records, both 1).
-inline constexpr int EMPTY_DROP_FRAMES = 1;
 // What Timing::placeFrames counts after the lock at the end of its way, whatever a clock has for them: the landing, and the
 // frames from the check that finds nothing to the next pair (Timing::spawnToLock takes them off).
 inline constexpr int PLACE_LAND_FRAMES = 16, PLACE_NEXT_FRAMES = 10;
@@ -164,8 +162,11 @@ struct Timing {
     // the 13th row and the other falls one row (every split of the records). In the records a pair has lain a frame at least
     // when it locks: Timing::lockLag.
     int splitLandFrames = 14;
-    // A drop of which no piece stays on the field takes this long (garbageFrames).
-    int emptyDrop = EMPTY_DROP_FRAMES;
+    // The frames of a drop of n pieces (30 for more) that all go to columns full to the 14th row, so that nothing falls:
+    // garbageFrames. [M] 1, 15 and 29 frames for one, two and four; the others by the field's shake, which the records show
+    // whole: it is what the drop waits for (tests/frame_tests.cpp).
+    int emptyDrop[31] = {0,  1,  15, 23, 29, 33, 37, 39, 42, 44, 47, 48, 50, 52, 53, 54,
+                         56, 57, 58, 59, 60, 61, 62, 63, 64, 64, 65, 66, 67, 67, 68};
     // The preview (game/turn.h, the ledger of Incoming). [M] every frame of the records but three: an attack shows in
     // the other's preview attackFlight frames after it is released and lands attackFlight frames later; a wave of a
     // player with something to offset makes the offset and releases what is left attackOffset frames after it starts.
@@ -405,17 +406,16 @@ struct Timing {
                : garbageFall > 0 ? garbageWaveBase + wavePerCell * garbageFall
                                  : waveQuick;
     }
-    // placed[x] garbage pieces were added on top of columns that were heights[x] high, `taken` pieces taken from the
-    // preview for it (dropGarbage).
-    int garbageFrames(const int heights[W], const int placed[W], int taken) const {
-        int total = 0, slowest = 0;
-        for (int x = 0; x < W; ++x) {
-            if (placed[x] <= 0) continue;
-            total += placed[x];
-            const int y = heights[x] < 13 ? heights[x] : 13;
-            if (garbageCell[y][x] > slowest) slowest = garbageCell[y][x];
-        }
-        return total ? slowest + garbageShake[taken < 30 ? taken : 30] : taken > 0 ? emptyDrop : 0;
+    // fell[x] garbage pieces fall in column x, which stood floors[x] high (garbageFloors: 14 with its 14th row taken), of
+    // `taken` pieces taken from the preview (dropGarbage). A piece that falls on a column 13 high is lost, but takes the
+    // time of its fall to the 14th row. [M] every drop of the records whose pieces all went to such columns: 17 of 17. On a
+    // column full to the 14th row nothing falls: emptyDrop when it is so for every piece.
+    int garbageFrames(const int floors[W], const int fell[W], int taken) const {
+        int slowest = 0;
+        for (int x = 0; x < W; ++x)
+            if (fell[x] > 0 && floors[x] <= 13 && garbageCell[floors[x]][x] > slowest) slowest = garbageCell[floors[x]][x];
+        const int counted = taken < 0 ? 0 : taken < 30 ? taken : 30;
+        return slowest ? slowest + garbageShake[counted] : emptyDrop[counted];
     }
     // The same tables: every member equal.
     bool operator==(const Timing&) const = default;

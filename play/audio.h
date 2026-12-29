@@ -148,12 +148,17 @@ public:
             tone(pcm[SND_CHAIN_1 + n], 0.07, f * 1.5, f * 1.5, 0.20, 0.3, 1);
         }
 #ifndef _WIN32
+        return openPlayback();
+    }
+    // Retry opening a device without mixing the sound effects into their buffers again.
+    bool openPlayback() {
         if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) return false;
         device = SDL_OpenAudioDevice(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, nullptr);
-        if (!device) return false;
+        if (!device) return SDL_QuitSubSystem(SDL_INIT_AUDIO), false;
         const SDL_AudioSpec format{SDL_AUDIO_S16, 1, RATE};
         for (auto& v : voice)
-            if (!(v = SDL_CreateAudioStream(&format, nullptr)) || !SDL_BindAudioStream(device, v)) return silence(), false;
+            if (!(v = SDL_CreateAudioStream(&format, nullptr)) || !SDL_BindAudioStream(device, v))
+                return silence(), SDL_QuitSubSystem(SDL_INIT_AUDIO), false;
         SDL_ResumeAudioDevice(device);
         return true;
 #else

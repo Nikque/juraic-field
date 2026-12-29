@@ -50,7 +50,7 @@ int main() {
               "use the height below the 14th row");
         const int same[juraic::W]{7, 8, 0, 0, 0, 0};
         const auto empty = recordedFall(field, same, 2, timing);
-        check(empty.frames == 0 && empty.landsNothing, "count the 14th row among pieces already on the field");
+        check(empty.frames == timing.emptyDrop[2] && empty.landsNothing, "count the 14th row among pieces already on the field");
         check(!recordedField("12", field) && !recordedField(std::string(84, '7'), field), "reject an invalid board");
         check(matchFall(100, 100, 0) == FallMatch::Exact && matchFall(99, 100, 0) == FallMatch::Off &&
                   matchFall(99, 100, 1) == FallMatch::StartUnread && matchFall(97, 100, 2) == FallMatch::Off &&

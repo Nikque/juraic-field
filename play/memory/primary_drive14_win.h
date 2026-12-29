@@ -106,7 +106,7 @@ public:
             stop_ = false, agent_ = std::move(agent), next_.reset(), status_ = {};
         }
 #if JURAIC_NET_SEAT
-        netSeat_.begin(agent_, std::move(spare), setup.me, setup.cancel);
+        netSeat_.begin(agent_, std::move(spare), setup.me, setup.cancel, setup.level);
 #endif
 
         if (!setup_.record.empty()) {
@@ -126,7 +126,7 @@ public:
                          "\tall_two_pairs_learned\tall_two_pairs_cut\tall_second_two_pairs\n";
 #if JURAIC_NET_SEAT
             if (netSeat_.enabled()) {
-                std::ofstream(setup_.record / "net-seat-format.txt", std::ios::binary) << netSeatSettings14() << '\n';
+                std::ofstream(setup_.record / "net-seat-format.txt", std::ios::binary) << netSeatSettings14(setup_.level) << '\n';
                 netFile_.open(setup_.record / "net-seat.tsv");
                 netFile_ << kPrimaryNetSeatHeader14;
             }
@@ -322,6 +322,19 @@ public:
     static constexpr uint64_t LATE_US = 12000;
     static uint8_t swapTurns(uint8_t b) {
         return uint8_t((b & ~(juraic::BTN_CW | juraic::BTN_CCW)) | (b & juraic::BTN_CW ? juraic::BTN_CCW : 0) | (b & juraic::BTN_CCW ? juraic::BTN_CW : 0));
+    }
+    // Re-read both seats independently on a missed sample and decide whether the clock button may be sent.
+    template <class Current, class Clock>
+    static std::optional<uint8_t> clockProbeButton(const PrimaryPlayer14& player, uint64_t due, const FieldRead14& read, Current&& current, Clock&& clock) {
+        if (!due || clock() >= due + PrimaryPlayer14::CLOCK_WINDOW_US) return {};
+        const auto& from = player.clockFrom();
+        const auto& otherFrom = player.clockOther();
+        bool placed = false, otherPlaced = false;
+        const auto pose = readPrimaryPose14(from.owner.context, from.owner.player, read, placed);
+        if (!pose || !placed) return {};
+        const auto other = readPrimaryPose14(otherFrom.owner.context, otherFrom.owner.player, read, otherPlaced);
+        if (!other || !current(from, otherFrom)) return {};
+        return player.clockButton(clock(), *pose, *other);
     }
 
 private:
@@ -520,14 +533,41 @@ private:
             player->onRound = [this] { noteThinking(); };
         };
         make();
-        uint64_t serial = 0, slowest = 0, statusGeneration = 0;
+        uint64_t serial = 0, slowest = 0, statusGeneration = 0, tried = 0;
         long delayChanges = 0;
         PadButtons14 pad; // the buttons of the play known to be on the pad
         int idle = 0; // samples in a row with no round played
         while (!stopped()) {
-            runtime_.wait(serial, 50);
+            const uint64_t due = player->clockDue();
+            const uint64_t at = PrimaryRuntime14::clockUs();
+            const bool armed = due && due != tried && pad.known && !lateTrial.load();
+            const int waitMs = armed ? (due > at ? int((due - at + 999) / 1000) : 0) : 50;
+            if (waitMs) runtime_.wait(serial, waitMs);
             const auto fresh = runtime_.since(serial);
             if (fresh.empty()) {
+                if (armed) {
+                    tried = due;
+                    // The reader may itself be late. Check both seats independently, on resident pages only.
+                    try {
+                        const auto& from = player->clockFrom();
+                        std::wstring why;
+                        PageQueryReader14 probe;
+                        if (!stopped() && PrimaryRuntime14::clockUs() < due + PrimaryPlayer14::CLOCK_WINDOW_US && probe.open(from.owner.context.process, why)) {
+                            const FieldRead14 read = [&](uint64_t a, void* b, size_t n) { return probe.checked(a, b, n); };
+                            const auto current = [&](const OwnedPublicPose14& own, const OwnedPublicPose14& other) {
+                                return runtime_.stillCurrent(serial, own) && runtime_.stillCurrent(serial, other) && !stopped() && !resend_.load();
+                            };
+                            if (const auto next = clockProbeButton(*player, due, read, current, [] { return PrimaryRuntime14::clockUs(); })) {
+                                const uint8_t out = setup_.turnsSwapped ? swapTurns(*next) : *next;
+                                // (set too late for that frame, as with a sample: it went by with the buttons before them)
+                                if ((!pad.due(out) || pad.took(out, send(out))) && PrimaryRuntime14::clockUs() <= player->clockLatest(LATE_US)) player->clockSent(*next);
+                            }
+                        }
+                    } catch (...) {
+                        // No verified delivery: account for the old buttons when the samples resume.
+                    }
+                    continue;
+                }
                 // (the seats are not read: nothing is held)
                 if (!runtime_.sample() && pad.releaseDue()) pad.took(0, send(0));
                 continue;

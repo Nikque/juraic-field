@@ -384,6 +384,20 @@ LV50_INLINE void prefetch(const void* p) { __builtin_prefetch(p, 0, 2); }
 #endif
 
 #if LV50_X64
+// 4バイトを、全部の筋へ広げる。MSVC では、整数の変数に読んでから広げると普通のレジスターを通る（余分に待つ）ので、メモリーから直に広げる。
+LV50_INLINE __m128i four128(const void* p) {
+#ifdef _MSC_VER
+    return _mm_shuffle_epi32(_mm_loadu_si32(p), 0);
+#else
+    int x;
+    std::memcpy(&x, p, 4);
+    return _mm_set1_epi32(x);
+#endif
+}
+#ifdef _MSC_VER
+LV50_INLINE __m256i four256(const void* p) { return _mm256_castps_si256(_mm256_broadcast_ss(static_cast<const float*>(p))); }
+LV50_INLINE __m512i four512(const void* p) { return _mm512_castps_si512(_mm512_set1_ps(*static_cast<const float*>(p))); }
+#endif
 struct V128 {
     using F = __m128;
     using I = __m128i;
@@ -417,11 +431,7 @@ struct V128 {
     // 16ビットの和 sum ＝ a＋b が溢れた筋に、0 でない印を付ける
     static LV50_INLINE I lost(I a, I b, I sum) { return _mm_xor_si128(sum, _mm_adds_epi16(a, b)); }
     static LV50_INLINE bool any(I a, I b) { return !_mm_testz_si128(a, b); } // a と b の両方に立つビットがあるか
-    static LV50_INLINE I pair(const int16_t* p) {
-        int x;
-        std::memcpy(&x, p, 4);
-        return _mm_set1_epi32(x);
-    }
+    static LV50_INLINE I pair(const int16_t* p) { return four128(p); }
     static LV50_INLINE I dot(I sum, I a, I b) { return _mm_add_epi32(sum, _mm_madd_epi16(a, b)); }
     static LV50_INLINE I zeroI() { return _mm_setzero_si128(); }
     static LV50_INLINE void done() {}
@@ -490,11 +500,7 @@ struct V256 {
     // 16ビットの和 sum ＝ a＋b が溢れた筋に、0 でない印を付ける
     static LV50_INLINE I lost(I a, I b, I sum) { return _mm256_xor_si256(sum, _mm256_adds_epi16(a, b)); }
     static LV50_INLINE bool any(I a, I b) { return !_mm256_testz_si256(a, b); } // a と b の両方に立つビットがあるか
-    static LV50_INLINE I pair(const int16_t* p) {
-        int x;
-        std::memcpy(&x, p, 4);
-        return _mm256_set1_epi32(x);
-    }
+    static LV50_INLINE I pair(const int16_t* p) { return four256(p); }
     static LV50_INLINE I dot(I sum, I a, I b) { return _mm256_add_epi32(sum, _mm256_madd_epi16(a, b)); }
     static LV50_INLINE I zeroI() { return _mm256_setzero_si256(); }
     static LV50_INLINE void done() { _mm256_zeroupper(); }
@@ -512,15 +518,13 @@ struct V256 {
 struct V256n : V256 { // AVX-VNNI（12世代以後の Intel、Zen 5）
     static LV50_INLINE I dot(I sum, I a, I b) { return _mm256_dpwssd_avx_epi32(sum, a, b); }
     static constexpr bool BYTES = true;
-    static LV50_INLINE I quad(const uint8_t* p) {
-        int x;
-        std::memcpy(&x, p, 4);
-        return _mm256_set1_epi32(x);
-    }
+    static LV50_INLINE I quad(const uint8_t* p) { return four256(p); }
     static LV50_INLINE I dot8(I sum, I u, I s) { return _mm256_dpbusd_avx_epi32(sum, u, s); }
 };
 
+#include "net/lnet_512.h"
 struct V512 {
+    using Colours = Colours512;
     using F = __m512;
     using I = __m512i;
     static constexpr int N = 16, NV = 4;
@@ -555,20 +559,12 @@ struct V512 {
     // 16ビットの和 sum ＝ a＋b が溢れた筋に、0 でない印を付ける
     static LV50_INLINE I lost(I a, I b, I sum) { return _mm512_xor_si512(sum, _mm512_adds_epi16(a, b)); }
     static LV50_INLINE bool any(I a, I b) { return _mm512_test_epi32_mask(a, b) != 0; } // a と b の両方に立つビットがあるか
-    static LV50_INLINE I pair(const int16_t* p) {
-        int x;
-        std::memcpy(&x, p, 4);
-        return _mm512_set1_epi32(x);
-    }
+    static LV50_INLINE I pair(const int16_t* p) { return four512(p); }
     static LV50_INLINE I dot(I sum, I a, I b) { return _mm512_dpwssd_epi32(sum, a, b); }
     static LV50_INLINE I zeroI() { return _mm512_setzero_si512(); }
     static LV50_INLINE void done() { _mm256_zeroupper(); }
     static constexpr bool BYTES = true;
-    static LV50_INLINE I quad(const uint8_t* p) {
-        int x;
-        std::memcpy(&x, p, 4);
-        return _mm512_set1_epi32(x);
-    }
+    static LV50_INLINE I quad(const uint8_t* p) { return four512(p); }
     static LV50_INLINE I dot8(I sum, I u, I s) { return _mm512_dpbusd_epi32(sum, u, s); }
     static LV50_INLINE void narrow(const int16_t* from, uint8_t* to, int n) {
         const __m256i flip = _mm256_set1_epi8(char(-128));
@@ -577,7 +573,16 @@ struct V512 {
 };
 
 #include "net/lnet_body.h"
-inline std::unique_ptr<Engine> engineOf(Isa isa, const Raw& raw, const Options& options) {
+// LV50_KERNELS_APART：網の計算の本体を、別の翻訳単位（net/lnet_kernels.cpp）に置く。Windows の PGO は、実行した回数の多い関数だけを速さ優先で
+// 組む。網の計算が一緒だと回数のほとんどを占め、木の探索や返しの読みまで、小ささ優先に回される。
+#ifdef LV50_KERNELS_APART
+std::unique_ptr<Engine> engineOf(Isa isa, const Raw& raw, const Options& options);
+#endif
+#if !defined(LV50_KERNELS_APART) || defined(LV50_KERNELS_HERE)
+#ifndef LV50_KERNELS_APART
+inline
+#endif
+std::unique_ptr<Engine> engineOf(Isa isa, const Raw& raw, const Options& options) {
     switch (isa) {
     case Isa::Sse41:
         if (options.int8 || options.int8Policy) return std::make_unique<Body<V128e>>(raw, options);
@@ -588,6 +593,7 @@ inline std::unique_ptr<Engine> engineOf(Isa isa, const Raw& raw, const Options& 
     default: return nullptr;
     }
 }
+#endif
 #else
 namespace sse41 {
 #include "net/lnet_body.h"
@@ -678,7 +684,9 @@ struct V256n : V256 { // AVX-VNNI（12世代以後の Intel、Zen 5）
 #pragma GCC target("avx2,fma,avx512f,avx512dq,avx512bw,avx512vl,avx512vnni")
 namespace avx512 {
 using avx2::V256;
+#include "net/lnet_512.h"
 struct V512 {
+    using Colours = Colours512;
     using F = __m512;
     using I = __m512i;
     static constexpr int N = 16, NV = 4;
@@ -823,21 +831,26 @@ public:
         lnet::Isa best;
         if (!lnet::bestIsa(best)) return error = "SSE4.1 の無い CPU では動かない", false;
         if (options.force && !lnet::has(lnet::cpuCaps(), options.isa)) return error = std::string("この CPU に無い命令：") + lnet::isaName(options.isa), false;
-        isa_ = options.force ? options.isa : best;
+        const auto isa = options.force ? options.isa : best;
         lnet::Raw raw;
         if (!raw.read(path, error)) return false;
         lnet::Options wide = options;
         wide.int8 = wide.int8Policy = false;
-        make(raw, wide);
+        auto engine = lnet::engineOf(isa, raw, wide);
         char text[96];
         std::snprintf(text, sizeof text, "lnet-c%ub%ul%ud%u-%016llx", raw.head.ch, raw.head.blocks, raw.head.layers, raw.head.d,
                       static_cast<unsigned long long>(raw.mark ^ uint64_t(std::llround(raw.head.vscale * 1e6))));
-        mark_ = text, eye_ = raw.eye;
-        if (options.int8) mark_ += "-i8";
-        if (options.int8Policy) mark_ += "-p8";
-        if (!check(raw, path.filename().string(), error)) return false;
-        if (options.int8 || options.int8Policy) make(raw, options);
-        else engine_->strip(); // 見本の置き場は、席ができる前に返す
+        std::string mark = text;
+        if (options.int8) mark += "-i8";
+        if (options.int8Policy) mark += "-p8";
+        if (!check(*engine, raw, path.filename().string(), error)) return false;
+        if (options.int8 || options.int8Policy) {
+            engine.reset();
+            engine = lnet::engineOf(isa, raw, options);
+        } else engine->strip();
+        isa_ = isa, eye_ = raw.eye;
+        mark_.swap(mark);
+        engine_.swap(engine);
         return true;
     }
     void eval(const Feat* in, int n, Eval* out) override { engine_->eval(in, n, out, nullptr); }
@@ -853,14 +866,11 @@ public:
     int colours() const { return engine_->colours(); }
 
 private:
-    void make(const lnet::Raw& raw, const lnet::Options& options) {
-        engine_ = lnet::engineOf(isa_, raw, options);
-    }
     // 重みに添えた見本の答えと比べる。
-    bool check(const lnet::Raw& raw, const std::string& path, std::string& error) {
+    static bool check(lnet::Engine& engine, const lnet::Raw& raw, const std::string& path, std::string& error) {
         std::vector<Eval> got(raw.sample.size());
         std::vector<lnet::Sight> seen(raw.eye ? got.size() : 0);
-        engine_->eval(raw.sample.data(), int(raw.sample.size()), got.data(), raw.eye ? seen.data() : nullptr);
+        engine.eval(raw.sample.data(), int(raw.sample.size()), got.data(), raw.eye ? seen.data() : nullptr);
         for (size_t i = 0; i < got.size(); ++i) {
             const float *want = &raw.want[i * size_t(raw.answers)], *build = want + PLACEMENTS + 1, *fire = build + PLACEMENTS;
             bool ok = std::fabs(got[i].value - want[PLACEMENTS]) <= 0.01f; // （数でない値も落とす）
@@ -869,7 +879,7 @@ private:
             for (int k = 0, m = 0; raw.eye && k < 1 + lnet::EYE_BIGS; ++k)
                 for (int s = 0; s < 2; ++s)
                     for (int t = 0; t < lnet::EYE_TIMES; ++t, ++m) ok = ok && std::fabs((k ? seen[i].reach[k - 1][s][t] : seen[i].level[s][t]) - fire[m]) <= 0.02f;
-            if (!ok) return error = path + "：見本の答えと合わない（" + std::to_string(i) + " 件目）", engine_.reset(), false;
+            if (!ok) return error = path + "：見本の答えと合わない（" + std::to_string(i) + " 件目）", false;
         }
         return true;
     }

@@ -170,6 +170,17 @@ static void testVirtualPadSeat2() {
         seat.step(Menu::Characters, false, false, 0, at + 30);
         check(seat.menuForPress(Menu::Characters, 0, at + 30) == Menu::None, "2P decided: the next screen of the characters is not pressed");
     }
+    for (const int64_t none : {int64_t(5), int64_t(VirtualPadSeat2::BLINK) + 1}) {
+        // The screen of the characters slides in: read, then not for some pictures, then read again.
+        VirtualPadSeat2 seat;
+        int64_t at = confirmed(seat, 100) + 85;
+        seat.step(Menu::Characters, false, false, 0, at);
+        for (int64_t k = 1; k <= none; ++k) seat.step(Menu::None, false, false, 0, at + k);
+        at += none + 1;
+        seat.step(Menu::Characters, false, false, 0, at);
+        check((seat.menuForPress(Menu::Characters, 0, at) == Menu::Characters) == (none == 5),
+              none == 5 ? "the screen of the characters not read for five pictures as it slides in: still this one's" : "... not read for longer than BLINK: forgotten");
+    }
     check(otherPadsCounted(1, 1, 0) == 0 && otherPadsCounted(1, 1, 2) == 2,
           "the pads counted without the virtual one's number: those are the others");
     check(otherPadsCounted(-1, 1, 0) == -1 && otherPadsCounted(0, 1, 0) == -1 && otherPadsCounted(1, -1, 0) == -1,

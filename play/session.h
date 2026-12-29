@@ -299,7 +299,7 @@ struct Versus {
                               : L"AI（" + std::wstring(name.begin(), name.end()) + L"）";
         chance[i].reset(), lv50Missing[i].clear();
         // (Lv50: the match on the screen only - the Ex of the last level, made above, plays where Lv50 cannot)
-        if (live && !realGameEx && !name.empty() && seatPicksLv50(s, i)) {
+        if (live && !realGameEx && !name.empty() && seatNetLevel(s, i)) {
             const bool both = chance[1 - i] != nullptr;
             seatLv50(i, s, both ? 2 : 1);
             if (both && chance[i] && lv50Seats[1 - i] != 2) seatLv50(1 - i, s, 2); // (two of them: the threads are shared out)
@@ -308,15 +308,16 @@ struct Versus {
     }
     void seatLv50([[maybe_unused]] int i, [[maybe_unused]] const Settings& s, [[maybe_unused]] int seats) {
 #if JURAIC_NET_SEAT
-        if (!lv50::ready()) lv50Missing[i] = "準備ができていません";
-        else if (!lv50::fits(s.rules)) lv50Missing[i] = "4色・4個で消えるルール・通常の速さの時だけ打ちます";
+        const int net = seatNetLevel(s, i);
+        if (!lv50::ready(net)) lv50Missing[i] = "準備ができていません";
+        else if (!lv50::fits(net, s.rules)) lv50Missing[i] = "4色・4個で消えるルール・通常の速さの時だけ打ちます";
         else {
             auto shown = std::make_shared<lv50::Chance>();
-            if (auto made = lv50::makeMatchAgent(shown, seats, lv50Missing[i], agent[i])) { // （いまの席の Lv39Ex は、Lv50 が打てなくなった時の控えになる）
+            if (auto made = lv50::makeMatchAgent(net, shown, seats, lv50Missing[i], agent[i])) { // （いまの席の Lv39Ex は、Lv50 が打てなくなった時の控えになる）
                 agent[i] = std::move(made), chance[i] = std::move(shown), lv50Seats[i] = seats;
-                agentName[i] = L"Lv50";
+                agentName[i] = L"Lv" + std::to_wstring(net);
                 seatLog[i] = AiLog{};
-                seatLog[i].name = "lv50";
+                seatLog[i].name = "lv" + std::to_string(net);
             }
         }
 #endif

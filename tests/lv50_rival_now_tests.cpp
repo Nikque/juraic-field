@@ -47,7 +47,7 @@ void walks(const Setup& setup) {
     env::RivalReach reach;
     Rng rng(1, 0x6E6F77);
     constexpr int64_t S = 1000;
-    long seen = 0, exact = 0, turned = 0, floating = 0;
+    long seen = 0, exact = 0, turned = 0, floating = 0, delayed = 0;
     for (int n = 0; n < 12000; ++n) {
         GameField field = board(rng, 4 + int(rng.below(9)));
         if (n % 3 == 2) // (pieces left in the 14th row above a gap, as a chain leaves them)
@@ -63,6 +63,9 @@ void walks(const Setup& setup) {
             env::InHand hand;
             hand.pose.x = p.x, hand.pose.y = p.y, hand.pose.upper = p.upper, hand.pose.dir = p.dir; // (what is seen of it)
             hand.at = S + played, hand.rested = p.owned ? p.ownFrames : 0;
+            hand.input = held;
+            if (!hands.empty()) hand.moved = hand.pose.dir == hands.back().pose.dir && std::abs(hand.pose.x - hands.back().pose.x) == 1;
+            if (hand.moved && held && route.moveFrames == 2) CHECK(p.moveWait == 1);
             hands.push_back(hand);
             uint8_t b = rng.below(4) < uint64_t(slow) && played < 40 ? uint8_t(0) : uint8_t(BTN_DOWN);
             if (rng.below(8) < uint64_t(turns)) b |= rng.below(2) ? BTN_CW : BTN_CCW;
@@ -81,10 +84,19 @@ void walks(const Setup& setup) {
             const int64_t check = reach.check(hand, id);
             ++seen, exact += check == over, floating += env::floatingColumns(field) != 0;
             CHECK(check > 0 && check <= over);
+            if (hand.moved && hand.input.value_or(0)) {
+                auto unknown = hand;
+                unknown.input.reset();
+                const auto before = reach.check(unknown, id);
+                unknown.input = 0;
+                CHECK(reach.check(unknown, id) == before && check >= before);
+                delayed += check > before;
+            }
         }
         CHECK(reach.check(hands.front(), id) <= S + reach.soonest(id));
     }
     std::printf("places seen %ld (the soonest is the frame itself in %ld, a piece floats in %ld), quick turns %ld\n", seen, exact, floating, turned);
+    CHECK(delayed > 0);
     CHECK(seen > 100000 && exact > seen / 50 && turned > 500 && floating > seen / 10);
 }
 
@@ -176,9 +188,27 @@ struct Trees {
                 ++moves, later += a > b;
                 CHECK(a >= b && a >= now.check[size_t(id)] && (a == b || a == now.check[size_t(id)]));
             }
+            // (a pair that has only just appeared, with rivalNow set: the tree takes it too)
+            m.leave();
+            d.player[1].spawnFrame = NOW;
+            const InAir sameAir[2] = {{NOW, 0}, {NOW, 0}};
+            Root spawnedRoot;
+            spawnedRoot.world = worldFromDuel(setup, d, pairs, 4, 1, sameAir), spawnedRoot.seat = 0, spawnedRoot.rivalNow = now;
+            if (m.prepare(spawnedRoot, params)) {
+                CHECK(m.rivalNow.has_value());
+                const auto& rnode = m.table[m.rival];
+                for (int id = 0; id < PLACEMENTS; ++id) {
+                    if (!((rnode.open ? rnode.open : rnode.legal) >> id & 1)) continue;
+                    World with = m.base;
+                    m.place(with, 1, id, 0, m.rivalBehind, m.rivalNow ? &*m.rivalNow : nullptr);
+                    CHECK(with.d.player[1].at >= now.check[size_t(id)]);
+                }
+                m.leave();
+            }
             // (a pair that has only just appeared, and a root without it: nothing of the one before is left)
             root.rivalNow.reset();
             CHECK(m.prepare(root, params) && !m.rivalNow && m.rivalSlow == slow && std::equal(std::begin(before), std::end(before), std::begin(m.rivalPrior)));
+            m.leave();
         }
         m.leave();
         std::printf("first moves %ld, later than from the appearance on %ld\n", moves, later);

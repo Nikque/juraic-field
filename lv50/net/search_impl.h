@@ -62,6 +62,7 @@ struct Guide {
     virtual bool fresher() const { return false; }
     // 木が休む（次の根が来るまで mix を呼ばない）。
     virtual void rest() {}
+    virtual void generation(uint32_t) {}
     // 裏のスレッドで読んでいる（ほかのスレッドから聞いてよい）。何本かで読む木は、その間は手伝いを1本休ませて、合わせた本数を保つ。
     virtual bool busy() const { return false; }
     // 直前の mix の一番の手の見込み：本線の勝ちやすさ（winChance）の、列の平均。静かな時だけ（ほかは0）。
@@ -306,15 +307,21 @@ inline uint32_t sureLosses(const View& v, const Feat& f) {
         if ((f.legal >> id & 1) && f.move[id][mv::dead] && f.move[id][mv::sent] <= 0) sure |= 1u << id, last = std::max<int>(last, f.move[id][mv::nextT3]);
     if (!sure) return 0;
     // 1〜5個だけが降る手は、降る列で窒息が遅れる事がある：列による違いの最大だけ、相手の方を早く見る。
+    // 組を置いた後に14段目まで詰まった列があれば、そこへ向かう1個は落ちない（1フレームで済む）ので、違いはその分だけ大きい。
     static const int8_t ROW = feat::GAR(W);
     const auto& cell = v.pub.timing->garbageCell;
     const auto [low, high] = std::minmax_element(&cell[0][0], &cell[0][0] + 14 * W);
-    const int spread = *high - *low;
+    const int least = v.pub.timing->emptyDrop[1], spread = *high - std::min<int>(*low, least);
+    const auto margin = [&](int id) {
+        GameField g = v.pub.player[v.seat].field;
+        place(g, placement(id), v.band[0]);
+        return std::any_of(g.row14.begin(), g.row14.end(), [](Cell c) { return c != EMPTY; }) ? spread : *high - *low;
+    };
     const int64_t limit = last >= 127 ? feat::FOREVER : (last + 1) * 600 / RAW_ONE + 1 + spread, rival = stacksOut(v, v.S + limit) - v.S;
     for (uint32_t left = sure; left; left &= left - 1) {
         const int id = std::countr_zero(left);
         const int8_t* m = f.move[id];
-        const int64_t first = rival - (m[mv::drop] > 0 && m[mv::drop] < ROW ? spread : 0);
+        const int64_t first = rival - (m[mv::drop] > 0 && m[mv::drop] < ROW ? margin(id) : 0);
         // （特徴と同じ目盛りで比べる。目盛りが切れて見分けられない時は外さない）
         if (!(m[mv::nextT2] < feat::T2(first) || m[mv::nextT3] < feat::T3(first))) sure &= ~(1u << id);
     }
@@ -778,7 +785,7 @@ struct Search::Impl {
         if (!top->past) return false;
         World x = *top->past;
         const int64_t S = w.d.player[s].spawnFrame, now = w.d.frame;
-        x.hidden = w.hidden, x.order[s] = w.order[s];
+        x.hidden = w.hidden, x.order[s] = w.order[s], x.d.columns[s] = w.d.columns[s];
         x.d.garbageRng[s] = w.d.garbageRng[s], x.d.nextGarbageOrder[size_t(s)] = w.d.nextGarbageOrder[size_t(s)];
         ai::DuelPlayer& p = x.d.player[s];
         const ai::DuelPlayer &me = x.d.player[1 - s], &root = top->base.d.player[1 - s];
@@ -792,7 +799,7 @@ struct Search::Impl {
         const bool dead = p.phase == ai::DuelPhase::Dead; // （相手が、もう窒息している：局はそこで終わる）
         if (dead) w.d.state = x.d.state;
         else if (x.d.state != RoundState::Playing || waves(me) != waves(root)) return false;
-        w.d.player[s] = p, w.before[s] = x.before[s], w.order[s] = x.order[s];
+        w.d.player[s] = p, w.before[s] = x.before[s], w.order[s] = x.order[s], w.d.columns[s] = x.d.columns[s];
         w.d.garbageRng[s] = x.d.garbageRng[s], w.d.nextGarbageOrder[size_t(s)] = x.d.nextGarbageOrder[size_t(s)];
         if (p.chain.chains) w.d.player[1 - s].incoming = me.incoming; // （撃った手が、自席へ送り始めている）
         return true;
@@ -972,13 +979,16 @@ struct Search::Impl {
         if (!rootBits) return true;
 
         const bool together = q.spawnFrame == base.d.frame - 1;
-        if (extra.slack && (rootBits >> other & 1) && !together) {
-            rivalBehind = root.rivalBehind, rivalNow = root.rivalNow;
-            if (rivalBehind >= env::HELD_LAST && root.past) {
-                past = root.past;
-                past->setup = base.setup, past->d.rules = base.d.rules, past->d.timing = base.d.timing;
-                past->d.exchangeTrace = nullptr, past->d.firstDrops = nullptr;
-                past->seen = base.seen, past->known = base.known, past->held = base.held;
+        if (extra.slack && (rootBits >> other & 1)) {
+            rivalNow = root.rivalNow;
+            if (!together) {
+                rivalBehind = root.rivalBehind;
+                if (rivalBehind >= env::HELD_LAST && root.past) {
+                    past = root.past;
+                    past->setup = base.setup, past->d.rules = base.d.rules, past->d.timing = base.d.timing;
+                    past->d.exchangeTrace = nullptr, past->d.firstDrops = nullptr;
+                    past->seen = base.seen, past->known = base.known, past->held = base.held;
+                }
             }
         }
         Key key[2];

@@ -125,12 +125,13 @@ inline int offset(Incoming& own, int garbage) {
 
 // Lets up to rules.maxGarbagePerDrop of the confirmed garbage fall: whole rows
 // first, then the rest one each in distinct random columns.
-// placed[x] = pieces that stayed in column x (the 13th row is the limit).
+// placed[x] = pieces that stayed in column x (the 13th row is the limit); fell[x] = those that fell in it, the lost ones too.
 // Returns the number taken from `incoming`.
 inline int dropGarbage(GameField& g, Incoming& incoming, const Rules& rules, Rng& rng, int placed[W],
-                       const std::array<uint8_t, W>* observedOrder = nullptr) {
+                       const std::array<uint8_t, W>* observedOrder = nullptr, int* fell = nullptr) {
     const int n = incoming.confirmed < rules.maxGarbagePerDrop ? incoming.confirmed : rules.maxGarbagePerDrop;
     for (int x = 0; x < W; ++x) placed[x] = 0;
+    if (fell) std::fill(fell, fell + W, 0);
     if (n <= 0) return 0;
     incoming.confirmed -= n;
     int column[W] = {0, 1, 2, 3, 4, 5};
@@ -140,6 +141,7 @@ inline int dropGarbage(GameField& g, Incoming& incoming, const Rules& rules, Rng
     // Consume the usual stream even for an observed drop so subsequent simulated drops keep their order.
     for (int i = 0; i < n % W; ++i) ++count[observedOrder ? int((*observedOrder)[size_t(i)]) : column[i]];
     for (int x = 0; x < W; ++x) placed[x] = addGarbage(g, x, count[x]);
+    if (fell) std::copy(count, count + W, fell);
     return n;
 }
 
@@ -187,6 +189,7 @@ struct WaveReport {
 
 // Clears the next wave, scores it and exchanges garbage at the given rate.
 // Returns false when nothing clears.
+template <bool Offsets = true>
 inline bool chainWave(PlayerCore& me, Incoming& opponent, const Rules& rules, int rate, ChainState& chain,
                       WaveReport& report) {
     BitField& f = me.field.f;
@@ -216,9 +219,12 @@ inline bool chainWave(PlayerCore& me, Incoming& opponent, const Rules& rules, in
     chain.held = 0;
     const int made = convert(me.scoring, report.points, rate);
     report.made = made;
-    report.sent = offset(me.incoming, made);
-    report.offsetted = made - report.sent;
-    opponent.pending += report.sent;
+    // (without Offsets the caller's ledger takes the attack: neither side's incoming garbage is read or written here)
+    if constexpr (Offsets) {
+        report.sent = offset(me.incoming, made);
+        report.offsetted = made - report.sent;
+        opponent.pending += report.sent;
+    }
     return true;
 }
 
@@ -387,13 +393,8 @@ inline void ledgerChainWave(Incoming& me, Incoming& opponent, const Timing& timi
 // set when the chain is confirmed (Timing::earlyConfirm).
 inline bool waveAt(PlayerCore& me, Incoming& opponent, const Rules& rules, const Timing& timing, int64_t frame,
                    ChainState& chain, WaveReport& report) {
-    const Incoming kept = me.incoming;
-    me.incoming = {};
-    Incoming none;
     const BitField before = me.field.f;
-    const bool waved = chainWave(me, none, rules, rules.rateAt(frame), chain, report);
-    me.incoming = kept;
-    if (!waved) return false;
+    if (!chainWave<false>(me, opponent, rules, rules.rateAt(frame), chain, report)) return false;
     if (chain.chains == 1) chain.confirmAt = -1;
     chain.lastWave = frame, chain.lastFrames = report.frames(timing);
     if (timing.earlyConfirm) {
@@ -489,10 +490,10 @@ inline TurnResult playTurn(PlayerCore& me, Incoming& opponent, Placement p, Pair
     // move so far without the time the next pair takes to appear.
     resolveChain(me, opponent, rules, timing, frame + r.frames - timing.nextFrames, r);
     r.chainEndFrame = r.frames;
-    int h[W], placed[W];
-    me.field.heights(h);
-    r.dropped = dropGarbage(me.field, me.incoming, rules, garbageRng, placed);
-    r.frames += timing.garbageFrames(h, placed, r.dropped);
+    int floors[W], placed[W], fell[W];
+    garbageFloors(me.field, floors);
+    r.dropped = dropGarbage(me.field, me.incoming, rules, garbageRng, placed, nullptr, fell);
+    r.frames += timing.garbageFrames(floors, fell, r.dropped);
     r.dead = me.field.dead();
     return r;
 }

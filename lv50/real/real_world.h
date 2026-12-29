@@ -147,12 +147,17 @@ struct PairFact {
     int64_t seenLo = -1, seenHi = -1; // 同：見えた物から（標本が続いていれば lo == hi）
     int64_t notBefore = -1;           // 同：この前にはまだ終わっていない（続いた標本で、終わりの印がまだ見えない）
     bool blind = false;               // 標本の抜けの間に、終わりの印が過ぎたかもしれない
+    bool gapped = false;              // 固定が標本の抜けの中にあった
+    bool uncertain = false;           // 抜けの後の静かな盤が、着地前か確かめ後かまだ分かっていない
+    int64_t quietFirst = -1;          // 抜けの後に初めて盤が静か（印0）に見えた標本の時計
+    int16_t minDelay = 0, maxDelay = 0; // 同じ盤になる置き方の、固定から確かめまでの最小・最大フレーム
     int soft = 0, rested = 0; // 下入力の点、固定までに横たわったフレーム数（0：横たわる所が見えなかった）
     GameField after; // 固定を見た標本の盤（連鎖の終わりの形）
     // 降った列（降り始めの標本で分かる）
     int fell = 0;
     int64_t fellAt = -1; // 降り始めが見えた標本の時計（降ったフレームは、その2つ前）
     std::optional<std::array<uint8_t, W>> order;
+    ai::Duel::Columns columns{};
     std::optional<std::array<uint8_t, W>> coming; // 降る前に読めた、この手の後（降らなければ、その次）に降る列の順（乱数の読み取りが入の時だけ）
     int64_t next = -1; // 降り始めの列の数から、または盤が静かになった標本から出した、次の組の S（-1：出せない）
     // 降り始めか、盤が静かになった標本で分かる（置いた所を見ていない組でも）：D はこのフレームか、その前（-1：まだ）。次の組が出る時の盤（降った物も
@@ -215,6 +220,21 @@ struct Step {
 class RealWorld {
 public:
     static constexpr int NEXT = 11; // 着地・連鎖の終わりから、次の組の S まで
+    // 1〜5個のおじゃまが別々の列に1個ずつ降る（列は分からない）時の、降る時間の一番短い所と長い所。floors：降る前の列の高さ（garbageFloors）。
+    // 14段目まで詰まった列の物は落ちない。全部がそういう列に向かう降り方もあり得れば、その時間（Timing::emptyDrop）も入れる。
+    struct FallRange {
+        int soonest, latest;
+    };
+    static FallRange fallRange(const int floors[W], int count, const Timing& timing) {
+        int frames[W], full = 0;
+        for (int x = 0; x < W; ++x) frames[x] = floors[x] <= 13 ? timing.garbageCell[floors[x]][x] : 0, full += !frames[x];
+        std::sort(frames, frames + W);
+        const int shake = timing.garbageShake[count], none = timing.emptyDrop[count];
+        if (full == W) return {none, none};
+        const int last = frames[W - 1] + shake;
+        if (full < count) return {frames[count - 1] + shake, last};
+        return {std::min(none, frames[full] + shake), std::max(none, last)};
+    }
     // cancel：キャンセル有り（Ex）。lobby：通信の部屋（席ごとの組の列を別々に覚える）。next：試験のためだけに変える。
     explicit RealWorld(int me, bool cancel = true, bool lobby = true, int next = NEXT) : me_(me) {
         base_ = play::realgame::primaryRules14(cancel);
@@ -235,25 +255,27 @@ public:
         if (made) return step;
         step = {};
         if (fresh(s)) clear();
-        watch(s);
-        if (!inRound(s)) return step.playing = ready(), step;
+        PrimarySample14 cleanBuf;
+        const PrimarySample14& sample = sanitizeOpponent(s, cleanBuf);
+        watch(sample);
+        if (!inRound(sample)) return step.playing = ready(), step;
         if (live_ && over_) over_ = false, lost_ = true; // （終わりの印が、局の途中で外れて読めただけだった。今の姿から作り直す）
         askReads(step);
         clash_ = same_ = listBad_ = false;
         for (int i = 0; i < 2; ++i)
-            if (s.seat[size_t(i)]) take(i, *s.seat[size_t(i)], step);
+            if (sample.seat[size_t(i)]) take(i, *sample.seat[size_t(i)], step);
         clashes_ = clash_ ? std::min(clashes_ + 1, 4) : same_ ? std::max(clashes_ - 1, 0) : clashes_;
         separate_ = clashes_ >= 2;
         recount();
-        if (step.rules = colours(s); step.rules) rebind();
+        if (step.rules = colours(sample); step.rules) rebind();
         if (!live_) {
-            if (!begin(s)) return step;
+            if (!begin(sample)) return step;
             step.began = true, step.restarted = joined_;
         } else if (lost_) {
             step.restarted = restart();
             if (!step.restarted) return step;
         }
-        settleLedger(s);
+        settleLedger(sample);
         advance();
         step.playing = ready();
         return step;
@@ -276,6 +298,8 @@ public:
     const GameField* rivalHand(int pair, env::InHand& hand) const {
         const Track& t = track_[size_t(1 - me_)];
         if (!t.poseRead || !t.beforeSure || (t.operating ? t.pairs : t.pairs - 1) != pair) return nullptr;
+        hand.input = inputOn_ ? t.input : std::nullopt;
+        hand.moved = t.moved;
         hand.pose = t.pose, hand.at = t.poseAt, hand.rested = int(std::max<int64_t>(0, t.poseAt - t.aloft));
         return &t.before;
     }
@@ -297,13 +321,15 @@ public:
     uint32_t forgot() const { return forgot_; }
     int pairInPlay(int seat) const { return track_[size_t(seat)].pairs; }
     // World w の席 seat に次に降る端数の列の順。読めた後に、w の中でもう降っていれば、無い。
-    std::optional<std::array<uint8_t, W>> comingOrder(const World& w, int seat) const {
+    std::optional<std::array<uint8_t, W>> comingOrder(const World& w, int seat, std::optional<ai::Duel::Columns>* columns = nullptr) const {
         const Track& t = track_[size_t(seat)];
         const ai::DuelPlayer& p = w.d.player[seat];
         const PairFact* f = fact(seat, t.orderFor);
         if (!f || !f->coming) return {};
         const int next = p.nextPair - (p.phase == ai::DuelPhase::Spawn ? 0 : 1); // 次の降りの前に置く組
-        return next == t.orderFor || (next == t.orderFor + 1 && !p.dropped) ? f->coming : std::nullopt;
+        if (next != t.orderFor && !(next == t.orderFor + 1 && !p.dropped)) return {};
+        if (columns) *columns = f->columns;
+        return f->coming;
     }
     bool holding(int seat) const { return track_[size_t(seat)].operating; }
     int knownPairs() const { return count_; }
@@ -440,6 +466,8 @@ public:
 
 private:
     struct Track {
+        std::optional<uint8_t> input;
+        bool moved = false;
         bool have = false, operating = false, beforeSure = false, poseRead = false, slid = false;
         bool busy = false; // 前の標本で、組が手に無く、盤が動いていた
         int falls = 0;     // 続けて「降っている」印だった標本の数（標本が抜けた後の初めの1つは、2と数える）
@@ -447,6 +475,9 @@ private:
         int pairs = 0, garbage = -1;
         uint32_t phase = 0;
         GameField before;
+        bool rawHave = false, rawFromOperating = false; // 相手席の仮置き判定に使う基準盤（rawFromOperating：操作中に拾った盤）
+        int rawPairs = -1;
+        GameField raw;
         Pair hand{};
         PairControl pose;
         int64_t lay = -1, ground = -1, poseAt = -1; // lay：横たわり始めた時計
@@ -652,6 +683,75 @@ private:
     }
 
     // ---- 標本から事実を取り出す（1席ぶん）-------------------------------------------------------------------------
+    // 相手の組が手の中にある間（operating が1で組の数が増えていない）に盤メモリーへ現れた仮置きの駒は、固定されるまで盤に入れない。
+    // 自席には掛けない。仮置きが無い標本（基準盤と一致）はそのまま返す。
+    const PrimarySample14& sanitizeOpponent(const PrimarySample14& s, PrimarySample14& copy) const {
+        const int opp = 1 - me_;
+        if (!s.seat[size_t(opp)]) return s;
+        const PrimarySeat14& orig = *s.seat[size_t(opp)];
+        const OwnedPublicPose14& p = orig.pose;
+        const Track& t = track_[size_t(opp)];
+        if (!PrimaryObserver14::playing(p) || !p.operating || !t.rawHave || t.rawPairs != int(p.lockedPairs) || orig.field == t.raw) return s;
+        int rawPieces = 0, rawGarbage = 0, rawCol[W]{};
+        int curPieces = 0, curGarbage = 0, curCol[W]{};
+        bool addedOnly = true, removedOnly = true;
+        int addedColor = 0, addedGarbage = 0;
+        for (int x = 0; x < W; ++x) {
+            for (int y = 0; y < 13; ++y) {
+                const Cell a = t.raw.f.get(x, y), b = orig.field.f.get(x, y);
+                if (a != EMPTY) ++rawPieces, rawGarbage += a == GARBAGE, ++rawCol[x];
+                if (b != EMPTY) ++curPieces, curGarbage += b == GARBAGE, ++curCol[x];
+                if (a != b) {
+                    if (a != EMPTY) addedOnly = false;
+                    else addedColor += b != GARBAGE, addedGarbage += b == GARBAGE;
+                    if (b != EMPTY) removedOnly = false;
+                }
+            }
+            const Cell a = t.raw.row14[size_t(x)], b = orig.field.row14[size_t(x)];
+            if (a != EMPTY) ++rawPieces, rawGarbage += a == GARBAGE, ++rawCol[x];
+            if (b != EMPTY) ++curPieces, curGarbage += b == GARBAGE, ++curCol[x];
+            if (a != b) {
+                if (a != EMPTY) addedOnly = false;
+                else addedColor += b != GARBAGE, addedGarbage += b == GARBAGE;
+                if (b != EMPTY) removedOnly = false;
+            }
+        }
+        // 数えの無い標本で、操作前の抜けの間におじゃまだけが盤へ直接増えた場合は本当の降り。
+        if (!t.operating && !orig.counted && addedOnly && addedColor == 0 && addedGarbage > 0) return s;
+        // 途中参加・抜け直後に操作中で拾った盤から仮置きが消えた場合は、減った後の盤を基準へ戻す。
+        if (t.rawFromOperating && removedOnly && curPieces < rawPieces) return s;
+        copy = s;
+        PrimarySeat14& seat = *copy.seat[size_t(opp)];
+        seat.field = t.raw;
+        if (seat.counted) {
+            const int dPieces = curPieces - rawPieces, dGarbage = curGarbage - rawGarbage;
+            const auto countsFit = [&](int pieces, int garbage, const int col[W]) {
+                const int extra = pieces - rawPieces;
+                if (extra < 0 || garbage - rawGarbage != extra) return false;
+                if (!seat.columnsKnown) return true;
+                int sum = 0;
+                for (int x = 0; x < W; ++x) {
+                    const int more = col[x] - rawCol[x];
+                    if (more < 0) return false;
+                    sum += more;
+                }
+                return sum == extra;
+            };
+            int rawC[W]{}, adjC[W]{};
+            for (int x = 0; x < W; ++x) rawC[x] = int(seat.columnPieces[size_t(x)]), adjC[x] = rawC[x] - (curCol[x] - rawCol[x]);
+            const bool rawOk = countsFit(seat.pieces, seat.garbagePieces, rawC);
+            const bool adjOk = countsFit(seat.pieces - dPieces, seat.garbagePieces - dGarbage, adjC);
+            const bool useAdj = adjOk && (!rawOk || (dGarbage > 0 && t.operating && t.garbage >= 0 && seat.garbagePieces - dGarbage == t.garbage));
+            if (useAdj) {
+                seat.pieces -= dPieces;
+                seat.garbagePieces -= dGarbage;
+                if (seat.columnsKnown)
+                    for (int x = 0; x < W; ++x) seat.columnPieces[size_t(x)] = uint8_t(adjC[x]);
+                if (const int d5 = curCol[5] - rawCol[5]; d5 > 0) seat.sixthHeight = std::max(0, seat.sixthHeight - d5);
+            }
+        }
+        return copy;
+    }
     void take(int i, const PrimarySeat14& seat, Step& step) {
         Track& t = track_[size_t(i)];
         const OwnedPublicPose14& p = seat.pose;
@@ -703,12 +803,29 @@ private:
             t.scoreAt = seat.score ? int(seat.score->total) : -1;
             t.lay = t.ground = -1, t.aloft = f.lo - 1, t.restless = false, t.pose = PairControl{}, t.poseRead = false;
             t.before = field, t.beforeSure = fallen.sure;
+            // 前の組の固定が標本の抜けの中にあった時、次の組の出現時刻から着地の終わりと固定時刻をさかのぼって絞る。
+            if (begun && pairs > 0) {
+                PairFact& prev = t.at(pairs - 1);
+                if (prev.put && prev.gapped && prev.solved.id >= 0 && prev.fellAt < 0 && prev.solved.waves <= int(prev.solved.frames.size())) {
+                    const int64_t wf = waveFrames(prev), nextF = setup_->timing.nextFrames;
+                    const int64_t sp = prev.solved.waves ? prev.solved.spread : 0;
+                    if (fallen.sure && field == prev.after && allBelow13(prev.after))
+                        tightenLock(prev, f.lo - nextF - wf - sp, f.hi - nextF - wf + sp);
+                    else if (const int gf = fallen.sure ? gapFallFrames(prev.after, field) : -1; gf > 0)
+                        tightenLock(prev, f.lo - nextF - gf - wf - sp, f.hi - nextF - gf - wf + sp);
+                    else
+                        tightenLock(prev, prev.soonest, f.hi - nextF - wf + sp);
+                }
+            }
             step.spawned |= 1 << i;
         }
         if (p.operating) {
             const bool taken = !t.operating || pairs != t.pairs;
             const PairControl old = t.pose;
             if (seat.placed) {
+                t.input = inputOn_ && i != me_ ? seat.input : std::nullopt;
+                if (!same || taken || !t.poseRead || old.x != int(p.x) || old.dir != p.dir)
+                    t.moved = !taken && t.poseRead && t.poseAt + 1 == c && old.dir == p.dir && std::abs(int(old.x) - int(p.x)) == 1;
                 t.pose = control(p), t.poseRead = true, t.poseAt = c;
                 t.hand = {Cell(p.currentColors[0]), Cell(p.currentColors[1])};
                 const int64_t lay = t.lay; // （横たわり始めた時計）
@@ -746,12 +863,46 @@ private:
                         std::max(1, timing.landFrames - std::max(1, f.rested)) + timing.checkFrames);
                 }
             }
+            // 着地の終わり直前（fieldActive で印0）：固定が抜けの中にあった組の確かめと固定時刻を絞る。
+            if (f.put && f.gapped && f.solved.id >= 0 && !same && f.fellAt < 0 && f.done < 0 && t.phase == 0 && p.fieldActive && p.phase == 0) {
+                const int cf = setup_->timing.checkFrames;
+                const int64_t lo = next && !t.busy && !t.operating ? c + cf - 1 : c;
+                f.blind = false, f.uncertain = false;
+                tightenLock(f, lo, c + cf - 1);
+            }
+            // 抜けの後に盤が静か（印0）：1フレームも抜けずに nextFrames − 2 フレーム以上続いたら着地の前と確定する。
+            if (f.put && f.gapped && f.solved.id >= 0 && f.fellAt < 0 && f.done < 0 && !p.fieldActive && p.phase == 0) {
+                if (begun && !next && !same) {
+                    f.quietFirst = f.seenLo < 0 ? c : -1;
+                    if (f.seenLo < 0 && f.soonest <= c - 2) f.uncertain = true;
+                }
+                if (f.quietFirst >= 0 && !field.dead() && c >= f.quietFirst - 2 + setup_->timing.nextFrames) {
+                    f.blind = false, f.uncertain = false;
+                    tightenLock(f, c + setup_->timing.checkFrames, f.latest);
+                }
+            } else if (f.put && f.gapped) {
+                f.quietFirst = -1;
+            }
             // 着地の終わり（最初の波、または波の無い終わり）が見えた。後の波の始まりからも、波の長さを引いて分かる。
             if (f.put && begun && !same && f.solved.id >= 0) {
-                if (p.phase == 1 && t.phase != 1) {
-                    int64_t back = 0;
-                    for (int n = 0; n < std::min(f.solved.waves, int(f.solved.frames.size())); back += f.solved.frames[size_t(n++)]) narrow(f, was - back, c - 1 - back);
-                } else if (p.phase == 8 && t.phase != 8 && f.solved.waves == 0) narrow(f, was, c - 1);
+                if (f.gapped) {
+                    if (p.phase == 1 && t.phase != 1) {
+                        int64_t back = 0, uLo = INT64_MAX, uHi = INT64_MIN;
+                        for (int n = 0; n < std::min(f.solved.waves, int(f.solved.frames.size())); back += f.solved.frames[size_t(n++)]) {
+                            const int64_t lo = std::max(was - back - f.solved.spread, f.soonest), hi = std::min(c - 1 - back + f.solved.spread, f.latest);
+                            if (lo <= hi) uLo = std::min(uLo, lo), uHi = std::max(uHi, hi);
+                        }
+                        if (uLo <= uHi) tightenLock(f, uLo, uHi);
+                    } else if (p.phase == 8 && t.phase != 8 && f.solved.waves <= int(f.solved.frames.size())) {
+                        const int64_t wf = waveFrames(f), sp = f.solved.waves ? f.solved.spread : 0;
+                        tightenLock(f, was - wf - sp, c - 1 - wf + sp);
+                    }
+                } else {
+                    if (p.phase == 1 && t.phase != 1) {
+                        int64_t back = 0;
+                        for (int n = 0; n < std::min(f.solved.waves, int(f.solved.frames.size())); back += f.solved.frames[size_t(n++)]) narrow(f, was - back, c - 1 - back);
+                    } else if (p.phase == 8 && t.phase != 8 && f.solved.waves == 0) narrow(f, was, c - 1);
+                }
             }
             if (f.put && f.seenLo < 0 && f.fellAt < 0) {
                 f.blind = f.blind || (begun && !next && !same && f.check < c - 1);
@@ -770,8 +921,13 @@ private:
             if (f.fellAt < 0 && (f.put ? (more > 0 && (p.phase == 10 || !next)) || (gone > 0 && t.phase == 8) : next && more > 0 && p.phase == 10 && t.phase != 10)) {
                 f.fell = std::max(more, 0), f.fellAt = begun && t.phase == 8 && was < c ? was + 1 : c;
                 f.order = fallOrder(seat, std::max(gone, f.fell));
-                if (next || f.fellAt < c) f.next = fallNext(seat, std::max(gone, f.fell), f.fellAt);
+                if (next || f.fellAt < c) f.next = fallNext(seat, std::max(gone, f.fell), f.fellAt, !next);
                 if (f.next >= 0 && fallen.sure) f.done = f.fellAt - 2, f.still = field, f.left = seat.trayKnown ? seat.trayConfirmed : -1;
+                if (f.put && f.gapped && f.solved.id >= 0 && f.solved.waves <= int(f.solved.frames.size())) {
+                    const int64_t wf = waveFrames(f), sp = f.solved.waves ? f.solved.spread : 0;
+                    const int64_t lo = (next || f.fellAt < c) ? f.fellAt - 2 - wf - sp : f.soonest;
+                    tightenLock(f, lo, f.fellAt - 2 - wf + sp);
+                }
                 step.fell |= 1 << i;
             }
         }
@@ -781,8 +937,14 @@ private:
             const bool after = p.operating || !f || f->fellAt >= 0; // pairs - 1 番の組の後の降りは、もう済んだ（か、始まっている）
             if (after || p.phase != 10) {
                 t.orderFor = after ? pairs : pairs - 1;
+                t.at(t.orderFor).columns = {*seat.garbageRandom, uint8_t(*seat.garbageCursor)};
                 t.at(t.orderFor).coming = play::realgame::primaryGarbageOrder14(*seat.garbageRandom, *seat.garbageCursor);
             }
+        }
+        else if (randomOn_ && t.orderFor >= 0) {
+            t.at(t.orderFor).coming.reset();
+            t.orderFor = -1;
+            ++forgot_;
         }
         // 予告に攻めが見えた（増えた分）
         if (seat.trayKnown) {
@@ -792,6 +954,24 @@ private:
             const int more = !t.trayRead ? seat.trayFlying : arrived ? seat.trayFlying : seat.trayFlying - t.flying;
             if (more > 0) t.shown.push_back({c - 1, more});
             t.flying = seat.trayFlying, t.landed = landed, t.trayRead = true;
+        }
+        if (i != me_) {
+            if (!p.operating) {
+                const PairFact* pf = pairs > 0 ? fact(i, pairs - 1) : nullptr;
+                const bool staleLock = pf && pf->put && pf->solved.id < 0 &&
+                    (seat.field == t.before || (t.rawHave && t.rawPairs == pairs - 1 && seat.field == t.raw));
+                const bool midChain = !seat.counted && (p.phase == 1 || p.phase == 2);
+                if (!staleLock && !midChain) t.raw = seat.field, t.rawPairs = pairs, t.rawHave = true, t.rawFromOperating = false;
+                else t.rawHave = false, t.rawPairs = -1, t.rawFromOperating = false;
+            } else if (!t.rawHave || t.rawPairs != pairs) {
+                t.raw = seat.field, t.rawPairs = pairs, t.rawHave = true, t.rawFromOperating = true;
+            } else if (!(seat.field == t.raw)) {
+                t.raw = seat.field;
+                if (t.rawFromOperating && t.operating && pairs == t.pairs) {
+                    PairFact& f = t.at(pairs);
+                    f.board = field, f.boardSure = fallen.sure;
+                }
+            }
         }
         t.confirmed = seat.trayKnown ? seat.trayConfirmed : -1;
         t.scoreLast = seat.score ? int(seat.score->total) : -1;
@@ -811,6 +991,57 @@ private:
         if (turned && !moved) return halves != 2 && halves != 4;
         return moved ? halves <= 0 : halves <= 1;
     }
+    // 連鎖の全波のフレーム数。
+    static int64_t waveFrames(const PairFact& f) {
+        int64_t sum = 0;
+        for (int n = 0; n < std::min(f.solved.waves, int(f.solved.frames.size())); ++n) sum += f.solved.frames[size_t(n)];
+        return sum;
+    }
+    // 盤の全列が13段未満（おじゃまが1個でも降れば盤面が変わる）。
+    static bool allBelow13(const GameField& g) {
+        for (int x = 0; x < W; ++x)
+            if (g.f.get(x, 12) != EMPTY || g.row14[size_t(x)] != EMPTY) return false;
+        return true;
+    }
+    // 前の組の後に降ったおじゃまのフレーム数（1回分で、全列13段未満に収まる時だけ出す。出せなければ -1）。
+    int gapFallFrames(const GameField& before, const GameField& after) const {
+        int more[W]{}, floors[W]{}, total = 0;
+        garbageFloors(before, floors);
+        for (int x = 0; x < W; ++x) {
+            int h0 = 0, h1 = 0;
+            for (int y = 0; y < 13; ++y) {
+                const Cell a = before.f.get(x, y), b = after.f.get(x, y);
+                if (a != EMPTY) {
+                    if (a != b) return -1;
+                    h0 = y + 1;
+                } else if (b != EMPTY) {
+                    if (b != GARBAGE) return -1;
+                    ++more[x];
+                }
+                if (b != EMPTY) h1 = y + 1;
+            }
+            if (before.row14[size_t(x)] != after.row14[size_t(x)] || h1 >= 13 || h0 + more[x] != h1) return -1;
+            total += more[x];
+        }
+        if (total <= 0 || total > base_.maxGarbagePerDrop) return -1;
+        return setup_->timing.garbageFrames(floors, more, total);
+    }
+    // 固定が標本の抜けの中にあった組について、後から分かった着地の終わり（lo〜hi）から確かめと固定時刻をさかのぼって絞る。
+    void tightenLock(PairFact& f, int64_t lo, int64_t hi) const {
+        if (!f.put || !f.gapped || f.solved.id < 0 || f.minDelay <= 0) return;
+        lo = std::max(lo, f.soonest), hi = std::min(hi, f.latest);
+        if (lo > hi) return;
+        if (f.seenLo < 0) f.seenLo = lo, f.seenHi = hi;
+        else if (lo <= f.seenHi && hi >= f.seenLo) f.seenLo = std::max(f.seenLo, lo), f.seenHi = std::min(f.seenHi, hi);
+        else return;
+        f.uncertain = false;
+        f.check = std::clamp(std::max(f.check, f.notBefore), f.seenLo, f.seenHi);
+        const int64_t lLo = std::max(f.lockLo, f.seenLo - f.maxDelay);
+        const int64_t lHi = std::min(f.lockHi, f.seenHi - f.minDelay);
+        if (lLo <= lHi) f.lockLo = lLo, f.lockHi = lHi;
+        if (f.lock < f.lockLo) f.lock = f.solved.split == 0 && setup_->timing.dropRested() >= 2 ? std::min(f.lockLo + 1, f.lockHi) : f.lockLo;
+        else if (f.lock > f.lockHi) f.lock = f.lockHi;
+    }
     // 着地の終わりは lo 以上 hi 以下。いまの見込みから離れた物（別の波）は使わない。
     static void narrow(PairFact& f, int64_t lo, int64_t hi) {
         const int64_t guess = std::max(f.check, f.notBefore); // （印がまだ見えないまま延びた分も含める）
@@ -827,6 +1058,7 @@ private:
         ++counts.puts[i];
         f.put = true;
         f.lock = f.lockHi = c - 1, f.lockLo = std::min<int64_t>(t.tick, c - 1);
+        f.gapped = f.lockLo < f.lockHi;
         if (!t.beforeSure) ++counts.unsureBefore[i];
         solve(i, t, seat, f, c);
         if (f.solved.answers > 1) f.solved.byPose ? ++counts.byPose[i] : ++counts.many[i];
@@ -863,12 +1095,17 @@ private:
         // 一番早い終わり：同じ盤になる置き方のどれかで打ち、着地の時計が aloft のすぐ後に動き出した時（固定した後の残りの最短は1F：lockWait）。
         // 一番遅い終わり：固定が一番遅く、着地の時計も固定のフレームに動き出した時。
         f.soonest = f.latest = f.check;
+        int minD = 1 << 14, maxD = 0;
         for (uint32_t left = f.solved.ids; left; left &= left - 1) {
             GameField g = t.before;
             const PlaceResult r = juraic::place(g, placement(std::countr_zero(left)), t.hand);
+            const int loD = r.split > 0 ? timing.lockToCheck(r.split, r.lockY) : 1 + timing.checkFrames;
+            const int hiD = r.split > 0 ? timing.lockToCheck(r.split, r.lockY) : timing.landFrames - 1 + timing.checkFrames;
+            minD = std::min(minD, loD), maxD = std::max(maxD, hiD);
             f.soonest = std::min(f.soonest, r.split > 0 ? f.lockLo + timing.lockToCheck(r.split, r.lockY) : std::max(f.lockLo + 1, timing.firstOwnLanding ? t.aloft + timing.landFrames - 1 : 0) + timing.checkFrames);
             f.latest = std::max(f.latest, f.lockHi + (r.split > 0 ? timing.lockToCheck(r.split, r.lockY) : timing.landFrames - 1 + timing.checkFrames));
         }
+        if (minD <= maxD) f.minDelay = int16_t(minD), f.maxDelay = int16_t(maxD);
         f.soft = seat.score && t.scoreAt >= 0 ? std::max(0, int(seat.score->total) - t.scoreAt) : 0;
         // （標本が抜けて、固定を見た標本でもう最初の波が始まっている：その波の点を除く）
         const int begunWave = seat.pose.phase == 1 && f.solved.waves > 0 ? f.solved.first : 0;
@@ -914,29 +1151,47 @@ private:
         }
     }
     // 降った列：dropGarbage は、並びの前から端数を置く。予告から取った個数 taken の段数より1個多い列が先。
-    // 13段まで詰まった列は、積めた分しか数に出ないので、端数だったかもしれない列として次に置く。
+    // 14段目まで詰まった列は、それ以上に向かった物が数に出ないので、端数だったかもしれない列として次に置く。
     static std::optional<std::array<uint8_t, W>> fallOrder(const PrimarySeat14& seat, int taken) {
         if (!seat.columnsKnown || taken <= 0) return {};
-        int more[W], had[W], heights[W];
+        int more[W], had[W], floors[W];
         fallen(seat, more, had);
-        seat.field.heights(heights);
+        garbageFloors(seat.field, floors);
         const int rows = taken / W;
         std::array<uint8_t, W> order{};
         int n = 0;
         for (int turn = 0; turn < 3; ++turn)
             for (int x = 0; x < W; ++x)
-                if ((more[x] > rows ? 0 : heights[x] + more[x] >= 13 ? 1 : 2) == turn) order[size_t(n++)] = uint8_t(x);
+                if ((more[x] > rows ? 0 : floors[x] > 13 ? 1 : 2) == turn) order[size_t(n++)] = uint8_t(x);
         return order;
     }
     // 降り始めの標本（時計 c）で分かる、次の組の S：盤の列の高さと、列ごとに見えた数で Timing::garbageFrames を引く。
-    // （13段の列の上に落ちて消える物も、落ちる時間がかかる。Duel は、残る物が無い降りを Timing::emptyDrop ＝1F と数える）
-    int64_t fallNext(const PrimarySeat14& seat, int taken, int64_t c) const {
+    // （13段の列の上に落ちて消える物も、落ちている間は列の個数に入っている。14段目まで詰まった列に向かった物は、数に出ない）
+    int64_t fallNext(const PrimarySeat14& seat, int taken, int64_t c, bool gapped = false) const {
         if (!seat.columnsKnown) return -1;
-        int more[W], had[W], heights[W], all = 0;
+        int more[W], had[W], floors[W], all = 0;
         fallen(seat, more, had);
-        seat.field.heights(heights);
-        for (int x = 0; x < W; ++x) all += more[x];
-        return all ? c - 2 + setup_->timing.garbageFrames(heights, more, std::max(taken, all)) + setup_->timing.nextFrames : -1;
+        garbageFloors(seat.field, floors);
+        bool anyFall = false;
+        for (int x = 0; x < W; ++x) {
+            all += more[x];
+            if (more[x] > 0 && floors[x] <= 13) anyFall = true;
+        }
+        const int total = std::max(taken, all);
+        if (total <= 0) return -1;
+        if (!anyFall) {
+            // 14段目まで詰まった列が足りない個数を受けられるだけある時だけ短い時間を使う。
+            // 標本が抜けていて13段で14段目が空の列もある時は、そこで落ちて消えた物を見逃したか分からないため -1。
+            int full = 0, open13 = 0;
+            for (int x = 0; x < W; ++x) {
+                if (floors[x] > 13) ++full;
+                else if (floors[x] == 13) ++open13;
+            }
+            const int cap = full * (total / W) + std::min(full, total % W);
+            if (cap < total - all || (gapped && open13 > 0)) return -1;
+        }
+        const int frames = setup_->timing.garbageFrames(floors, more, total);
+        return frames ? c - 2 + frames + setup_->timing.nextFrames : -1;
     }
 
     // ---- 事実を当てて進める ---------------------------------------------------------------------------------------
@@ -1046,14 +1301,12 @@ private:
         if (p.phase != ai::DuelPhase::Spawn || p.settleFrame != s.w.d.frame - 1 || p.dropped <= 0 || p.dropped >= W) return;
         if (const PairFact* f = fact(1 - me_, p.nextPair - 1); f && (f->order || f->coming)) return;
         const Timing& timing = setup_->timing;
-        int heights[W], frames[W];
-        before.heights(heights);
-        for (int x = 0; x < W; ++x) frames[x] = heights[x] < 13 ? timing.garbageCell[heights[x]][x] : 0;
-        std::sort(frames, frames + W);
-        const int soonest = frames[p.dropped - 1] ? frames[p.dropped - 1] + timing.garbageShake[p.dropped] : 0; // （全部が13段の列に落ちて消える時は、降っても降らなくても、見える盤は同じ）
+        int floors[W];
+        garbageFloors(before, floors);
+        const auto [soonest, latest] = fallRange(floors, p.dropped, timing);
         const int64_t takes = p.at - p.settleFrame - timing.nextFrames;
         s.loose[size_t(1 - me_)] += int(std::max<int64_t>(0, takes - soonest));
-        s.over += int(std::max<int64_t>(0, frames[W - 1] + timing.garbageShake[p.dropped] - takes));
+        s.over += int(std::max<int64_t>(0, latest - takes));
     }
     void step(Sim& s, int64_t until) const {
         World& w = s.w;
@@ -1111,7 +1364,7 @@ private:
         // 終わりは、見えた幅の中（まだ見えていなければ、固定と着地の時計から）で、どれだけ早い事があり得るか。
         // 同じ盤になる置き方が2つ以上あれば、連鎖の長さの違いの分も。
         if (i != me_) s.over = int(std::max<int64_t>(0, (f.seenHi >= 0 ? f.seenHi : f.latest) - check)) + f.solved.spread, s.last = -1;
-        s.loose[size_t(i)] = int(std::max<int64_t>(0, check - (f.seenLo >= 0 ? f.seenLo : std::max(f.notBefore, f.soonest)))) + f.solved.spread;
+        s.loose[size_t(i)] = int(std::max<int64_t>(0, check - (f.seenLo >= 0 ? f.seenLo : f.uncertain ? f.soonest : std::max(f.notBefore, f.soonest)))) + f.solved.spread;
         // 相手の手の遅れ：出た時の盤が分かり、着地の終わりが SURE フレームより狭い幅で見えた組だけ（連鎖の長さが決まらない組は、終わりも決まらない）。
         // 出たのは幅の一番早い方（earliest）、終わりは遅い方で数えるので、本当の遅れより小さくは測らない。
         if (i != me_ && !f.late && !f.joined && !f.solved.spread && f.boardSure && p.field == f.board && f.seenLo >= 0 && f.seenHi - f.seenLo < SURE && env::wayTables.ready)

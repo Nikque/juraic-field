@@ -138,6 +138,11 @@ def main():
     if not fixed or fixed != wanted.read_text(encoding='utf-8').splitlines():
         raise ValueError('the fixed rounds of Lv50 differ from ' + str(wanted) + ':\n' + result)
     print('Lv50', result.splitlines()[-2], result.splitlines()[-1], flush=True)
+    if not args.recheck:
+        # (long readings, as in a match: the fixed rounds read little)
+        profile = target / 'lv50-profile.txt'
+        run(game, '--check-lv50-profile', profile, 80)
+        print(profile.read_text(encoding='utf-8'), flush=True)
     if args.recheck:
         print(f'route tables in all rounds: {lookups[0]} hits, {lookups[1]} misses', flush=True)
 

@@ -12,7 +12,7 @@ import sys
 W, ROWS, CLEAR_ROWS = 6, 13, 12  # rows a piece can rest in / rows that connect
 GARBAGE = 6
 COLOR_BONUS = [0, 0, 3, 6, 12, 24]
-# A drop of which no piece stays on the field (every column full) lasts this many frames (the records of the real game).
+# A drop whose every piece goes to a column full to the 14th row lasts this many frames (the records of the real game).
 EMPTY_DROP = 1
 
 
@@ -226,7 +226,12 @@ class Game:
                 slowest = max(t["cell"][min(heights[x], 13)][x] for x in range(W) if placed[x])
                 frames += slowest + t["shake"][min(drop, 30)]  # the shake counts what was taken off the preview
             else:
-                frames += EMPTY_DROP
+                # The pieces are lost, and the log does not tell in which of the full columns: the slowest of those they
+                # fell in, to the 14th row, or a frame when that row is taken as well.
+                lost = {t["cell"][13][x] + t["shake"][min(drop, 30)] for x in range(W) if heights[x] == ROWS}
+                took = f[13] - frames
+                assert took in lost | {EMPTY_DROP}, f"a drop of which nothing stays takes {took} frames"
+                frames += took
         dead = bool(me.grid[2][11])
 
         got = dict(chains=chains, points=points_total, sent=sent, offsetted=offsetted, dropped=drop,

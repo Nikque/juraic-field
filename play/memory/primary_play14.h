@@ -140,6 +140,25 @@ public:
         }
         return out;
     }
+    // Whole rows and the fraction already include the odd half step. Count in 128ths
+    // so a stopped counter near 1 cannot be mistaken for the start of the next row.
+    static int spawnAge(const OwnedPublicPose14& p, int64_t gap) {
+        const juraic::PairControl born;
+        const int halves = 2 * (born.y - p.y) + int(born.upper) - int(p.upper);
+        if (halves < 0 || !(p.fall >= 0 && p.fall < 1)) return -1;
+        const float fraction = p.fall * 128;
+        if (fraction != int(fraction)) return -1;
+        const int total = halves / 2 * 128 + int(fraction);
+        int age = -1;
+        for (int d = 0; d * 64 <= total; ++d) {
+            const int rest = total - d * 64;
+            if (rest % 5 || rest / 5 + d > gap) continue;
+            if (age >= 0) return -1;
+            age = rest / 5 + d;
+        }
+        return age;
+    }
+
     // The pair is where a pair appears, as it appears.
     static bool appearing(const OwnedPublicPose14& p) {
         const juraic::PairControl born;
@@ -380,6 +399,7 @@ public:
             const OwnedPublicPose14& p = seat.pose;
             const int64_t at = stale[i] ? tick : int64_t(p.count108);
             const int index = int(p.lockedPairs); // (the number of the pair in play, or of the one that comes)
+            spawnAge_[i] = -1;
             placed_[i] = !p.operating || seat.placed;
             // The all-clear bonus as the game has it, where it was read: it goes in the frame the pair of the chain that
             // takes it is put (without it: told from the boards, below).
@@ -420,6 +440,11 @@ public:
                 // (its place not read in that frame: it is the first frame when the seat had no pair the frame before)
                 if (taken) shown_[i] = seat.placed ? appearing(p) && (busy_[i] < 0 || at <= busy_[i] + quietFrames) : !operated_[i] && seen_[i] == at - 1;
                 else shown_[i] = false;
+                if (taken && !stale[i] && seat.placed && seen_[i] >= 0 && at > seen_[i] + 1 &&
+                    juraic::detail::Cells(fields[i]).canStepDown(hand_[i])) {
+                    spawnAge_[i] = spawnAge(p, at - seen_[i] - 1);
+                    if (spawnAge_[i] >= 0) shown_[i] = spawnAge_[i] == 0;
+                }
                 if (seat.placed) learn(index, {juraic::Cell(p.currentColors[0]), juraic::Cell(p.currentColors[1])});
                 if (seat.pairsKnown) learn(index + 1, seat.pairs[1]), learn(index + 2, seat.pairs[2]);
                 // (the pairs beyond the window, when they are read: PrimarySeat14::listed)
@@ -433,7 +458,8 @@ public:
                     beforePieces_[i] = piecesIn(before_[i]);
                 }
                 // (the first pair of the round appears in the frame Timing::firstSpawn of the round)
-                if (index == 0 && shown_[i] && !timed_) start_ = at + 1 - timing.firstSpawn, timed_ = true;
+                if (index == 0 && (shown_[i] || spawnAge_[i] >= 0) && !timed_)
+                    start_ = at - std::max(0, spawnAge_[i]) + 1 - timing.firstSpawn, timed_ = true;
                 // the frames the pair has lain (the landing animation runs from the first of them)
                 if (seat.placed && !stale[i]) lie(i, at, fields[i], was, !taken);
             } else {
@@ -631,8 +657,10 @@ public:
                     if (!falling) fallFrom_[i] = fallDue_[i] = -1;
                     else {
                         if (fallFrom_[i] < 0) fallFrom_[i] = phaseWas_[i] == LAST_BUSY && seen_[i] < at ? seen_[i] + 1 : at, fallTaken_[i] = confirmedWas_[i] >= 0 && seat.trayKnown ? confirmedWas_[i] - seat.trayConfirmed : 0;
-                        if (fallDue_[i] < 0)
-                            if (const int frames = fallFrames(seat, fallTaken_[i]); frames > 0) fallDue_[i] = fallFrom_[i] + frames - 1 + quietFrames;
+                        if (fallDue_[i] < 0) {
+                            const bool gapped = at > fallFrom_[i] || seen_[i] < 0 || at != seen_[i] + 1;
+                            if (const int frames = fallFrames(seat, fallTaken_[i], gapped); frames > 0) fallDue_[i] = fallFrom_[i] + frames - 1 + quietFrames;
+                        }
                     }
                 }
                 shown_[i] = false;
@@ -896,6 +924,7 @@ public:
     bool placed(int seat) const { return placed_[size_t(seat)]; }
     // The seat's pair is in the player's hands and not moved yet (the frame before its first): shown to the AI as about to appear.
     bool shownOnly(int seat) const { return shown_[size_t(seat)]; }
+    int recoveredAge(int seat) const { return spawnAge_[size_t(seat)]; }
     // The rounds begun so far: one more as a new round (a counter or a count of pairs put that went back, another
     // binding) is first observed with something to show.
     uint64_t round() const { return round_; }
@@ -924,6 +953,7 @@ private:
     std::array<uint32_t, 2> put_{};      // pairs put, as last read
     std::array<bool, 2> operated_{};     // a pair was in the seat's hands in the last sample
     std::array<bool, 2> shown_{};        // ... in its first frame: shown, not moved yet
+    std::array<int, 2> spawnAge_{-1, -1};
     std::array<bool, 2> slid_{};         // the seat's window has been seen to slide since its last pair was put
     // The counter in the first frame of the clock of the landing animation of the pair in play (PairControl::owned,
     // ownFrames; -1: none), and in the frame it last landed (PairControl::grounded, groundFrames; -1: not lying).
@@ -1260,18 +1290,34 @@ private:
     }
     // The frames of a fall of garbage on the seat (Timing::garbageFrames): the board's columns as they were before it
     // (the board has the garbage only once the next pair is put), the pieces the game counts in each column beyond them,
-    // and of the garbage taken from above the field (`taken`) no fewer than those. 0 when the counts were not read.
-    int fallFrames(const PrimarySeat14& seat, int taken) const {
+    // and of the garbage taken from above the field (`taken`) no fewer than those. (The game counts a piece that falls on a
+    // column 13 high until its fall is over, from the first frame of the fall on, and none on a column full to the 14th
+    // row.) 0 when the counts were not read.
+    int fallFrames(const PrimarySeat14& seat, int taken, bool gapped = false) const {
         if (!seat.counted || !seat.columnsKnown) return 0;
-        int heights[juraic::W], placed[juraic::W], all = 0;
-        seat.field.heights(heights);
+        int floors[juraic::W], fell[juraic::W], all = 0;
+        juraic::garbageFloors(seat.field, floors);
+        bool anyFall = false;
         for (int x = 0; x < juraic::W; ++x) {
             int onField = seat.field.row14[size_t(x)] != juraic::EMPTY ? 1 : 0;
             for (int y = 0; y < 13; ++y) onField += seat.field.f.get(x, y) != juraic::EMPTY;
-            placed[x] = std::max(0, int(seat.columnPieces[size_t(x)]) - onField);
-            all += placed[x];
+            fell[x] = std::max(0, int(seat.columnPieces[size_t(x)]) - onField);
+            all += fell[x];
+            if (fell[x] > 0 && floors[x] <= 13) anyFall = true;
         }
-        return all ? timing.garbageFrames(heights, placed, std::max(taken, all)) : 0;
+        const int total = std::max(taken, all);
+        if (total <= 0) return 0;
+        if (!anyFall) {
+            // Use emptyDrop only when row-14-full columns can absorb all missing pieces and no gap could have hidden a row-13 drop.
+            int full = 0, open13 = 0;
+            for (int x = 0; x < juraic::W; ++x) {
+                if (floors[x] > 13) ++full;
+                else if (floors[x] == 13) ++open13;
+            }
+            const int cap = full * (total / juraic::W) + std::min(full, total % juraic::W);
+            if (cap < total - all || (gapped && open13 > 0)) return 0;
+        }
+        return timing.garbageFrames(floors, fell, total);
     }
     // The frames the pair in the seat's hands has lain, as the engine counts them (lay_, ground_, restless_), from where
     // it is read now (hand_) and where it was read before (`was`; `same`: of the same pair), on `field`.
@@ -1446,6 +1492,7 @@ public:
     // 観測と送信済みの入力を保ち、同じ局の種で打ち手だけを替える。
     bool playingRound() const { return playing_; }
     void takeAgent(juraic::ai::Agent& agent, bool cancel, bool starting = false) {
+        clockAt_ = 0;
         agent_ = &agent;
         input_.takeAgent(agent);
         preparePrimaryAgent14(&agent, cancel);
@@ -1477,6 +1524,7 @@ public:
     bool foreseenWhole() const { return input_.predictionComplete; }             // (false: a pair to come is not known yet)
     int delay() const { return input_.delay(); }
     void setDelay(int frames) {
+        clockAt_ = 0, clocked_.reset(), clockedFrame_ = false;
         input_.setDelay(frames);
         pose_.reset();
         resetMeasure();
@@ -1493,14 +1541,54 @@ public:
     // The buttons of the last frame were set too late to reach the game in it (PredictiveInput::undelivered); a tap
     // measured from this frame is not measured.
     void undelivered() {
+        clockAt_ = 0;
+        // A late sample for a frame already sent by the clock must not roll back to the button before the clock send.
+        if (clockedFrame_) return;
         input_.undelivered();
         if (tapAt_ == last_) tapAt_ = -1;
+    }
+
+    // Wake after the usual sample and its settling read. Time alone is never proof of a game frame.
+    static constexpr uint64_t CLOCK_WINDOW_US = 7000;
+    uint64_t clockDue() const { return clockAt_ ? clockAt_ + 20000 : 0; }
+    // The latest time a button for the frame of clockDue still counts as given in it, `late` after a sample of it is due.
+    uint64_t clockLatest(uint64_t late) const { return clockAt_ ? clockAt_ + 16667 + late : 0; }
+    const OwnedPublicPose14& clockFrom() const { return clockFrom_; }
+    const OwnedPublicPose14& clockOther() const { return clockOther_; }
+    std::optional<uint8_t> clockButton(uint64_t now, const OwnedPublicPose14& p, const OwnedPublicPose14& other) const {
+        // Only with delay() == 0 does expected() describe the frame last_ + 1 that p is re-read from.
+        if (!clockAt_ || now < clockDue() || now - clockDue() >= CLOCK_WINDOW_US || !playing_ ||
+            input_.delay() != 0 || !expected() ||
+            int64_t(p.count108) != last_ + 1 || p.seat != me_ || !PrimaryObserver14::playing(p) ||
+            !p.operating || p.cpuControlled || p.fieldHold || p.lockedPairs != clockFrom_.lockedPairs ||
+            p.owner.player != clockFrom_.owner.player || p.owner.field != clockFrom_.owner.field || p.owner.operate != clockFrom_.owner.operate ||
+            p.currentColors != clockFrom_.currentColors ||
+            other.seat != 1 - me_ || !PrimaryObserver14::playing(other) || other.count108 != p.count108 ||
+            other.owner.player != clockOther_.owner.player || other.owner.field != clockOther_.owner.field || other.owner.operate != clockOther_.owner.operate) return {};
+        juraic::Player actual = *expected();
+        actual.phase = juraic::Phase::Control;
+        actual.nextPair = int(p.lockedPairs) + 1;
+        actual.colors = {juraic::Cell(p.currentColors[0]), juraic::Cell(p.currentColors[1])};
+        actual.pair.x = int8_t(p.x);
+        actual.pair.y = int8_t(p.y);
+        actual.pair.upper = p.upper;
+        actual.pair.dir = uint8_t(p.dir);
+        const juraic::detail::Cells cells(actual.field);
+        actual.pair.grounded = !actual.pair.upper && !cells.canStepDown(actual.pair);
+        if (!PredictiveInput::sameControl(*expected(), actual)) return {};
+        return clockNext_;
+    }
+    void clockSent(uint8_t buttons) {
+        clockAt_ = 0;
+        clocked_ = buttons;
+        held_ = buttons;
     }
 
     static constexpr int FILL = 6; // so many frames without a sample are played on as the engine has them
 
     uint8_t frame(const PrimarySample14& s, const std::array<int, 2>& notice) {
         if (s.generation != generation_) {
+            clockAt_ = 0, clocked_.reset(), clockedFrame_ = false;
             generation_ = s.generation;
             observer.reset();
             input_.reset();
@@ -1515,6 +1603,9 @@ public:
             playing_ = false;
         }
         const auto& own = s.seat[size_t(me_)];
+        for (const auto& seat : s.seat)
+            if (seat && !PrimaryObserver14::playing(seat->pose)) clockAt_ = 0;
+        if (own && (!own->pose.operating || own->pose.cpuControlled || own->pose.fieldHold)) clockAt_ = 0;
 #if JURAIC_NET_SEAT
         const bool ended = roundEnded(s);
         if (ended && onEnded) onEnded();
@@ -1532,6 +1623,7 @@ public:
                 last_ = -1;
                 playing_ = false;
             }
+            clocked_.reset(), clockedFrame_ = false;
             return held_ = 0;
         }
         const int64_t tick = PrimaryObserver14::tickOf(s, me_);
@@ -1553,6 +1645,7 @@ public:
             //  taken as a frame no sample came for, the buttons staying, for up to FILL frames)
             if (playing_ && !observer.roundComing() && tick > last_ && tick - last_ <= FILL) return held_;
             // (no round: nothing is pressed, and what was planned is forgotten)
+            clockAt_ = 0, clocked_.reset(), clockedFrame_ = false;
             input_.reset(), pose_.reset(), last_ = tick, playing_ = false, aimless_ = 0, recoveredPair_ = -1;
             resetMeasure();
             return held_ = 0;
@@ -1590,17 +1683,36 @@ public:
             skipped += long(gap), frames += long(gap);
             // Frames no sample came for: the AI is shown them as the engine has them from the last one it saw (its own
             // side played on with the buttons sent), so that it misses none - not the frame before its pair appears.
-            // No buttons were sent in them: those of the frame before stayed (PredictiveInput::stay).
-            if (gap <= FILL && seen_.frame == shown_.frame + gap + 1)
+            // Only the first can have a new button sent by the clock. It stays for any further gap.
+            if (gap <= FILL && seen_.frame == shown_.frame + gap + 1) {
+                for (int i = 0; i < 2; ++i) {
+                    auto& q = shown_.player[i];
+                    const int age = observer.recoveredAge(i);
+                    if (age >= 0 && age <= gap && q.phase == juraic::Phase::Next && q.moves == seen_.player[i].moves)
+                        q.wait = int(gap) + 2 - age;
+                }
                 for (int64_t k = 0; k < gap; ++k) step(between(), true, true), ++filled;
-            else
+            } else
                 input_.reset(), pose_.reset(), aimless_ = 0;
         } else if (playing_ && tick < last_) {
             input_.reset(), pose_.reset(), aimless_ = 0;
         }
+        // When the sample for tick == last_ + 1 arrives late after a clock send, treat that frame as already sent.
+        const bool alreadySent = playing_ && tick == last_ + 1 && clocked_.has_value();
+        if (!alreadySent) clocked_.reset();
         last_ = tick, playing_ = true, ++frames;
         const uint8_t before = held_;
-        held_ = step(seen_, false, observer.placed(me_));
+        held_ = step(seen_, alreadySent, observer.placed(me_));
+        clockedFrame_ = alreadySent;
+        clocked_.reset();
+        clockAt_ = 0;
+        const auto& other = s.seat[size_t(1 - me_)];
+        // Require the other seat to be read and playing, and delay() == 0 so expected() matches the next frame last_ + 1.
+        if (clockNext_ && *clockNext_ != held_ && input_.delay() == 0 && own->placed && own->pose.operating && !own->pose.fieldHold && PrimaryObserver14::playing(own->pose) &&
+            other && PrimaryObserver14::playing(other->pose) &&
+            shown_.self().phase == juraic::Phase::Control && input_.predictionComplete && expected() &&
+            expected()->phase == juraic::Phase::Control && expected()->nextPair == shown_.self().nextPair)
+            clockAt_ = s.observedUs, clockFrom_ = own->pose, clockOther_ = other->pose;
         measure(tick, uint8_t(held_ & ~before));
         return held_;
     }
@@ -1612,6 +1724,10 @@ private:
     juraic::ai::Agent& agent_;
 #endif
     PredictiveInput input_;
+    uint64_t clockAt_ = 0;
+    OwnedPublicPose14 clockFrom_, clockOther_;
+    std::optional<uint8_t> clockNext_, clocked_;
+    bool clockedFrame_ = false;
     PoseInputModel pose_;
     juraic::ai::Observation seen_, shown_;
     int me_ = 0;
@@ -1637,11 +1753,10 @@ private:
         for (int seat = 0; seat < 2; ++seat) {
             if (!sample.seat[size_t(seat)]) continue;
             const auto& pose = sample.seat[size_t(seat)]->pose;
-            const bool terminal = pose.fieldState == 5 || pose.fieldState == 8 ||
-                                  (pose.fieldState >= 9 && pose.fieldState <= 12);
+            const bool terminal = terminalField14(pose.fieldState);
             auto& last = terminalSeen_[size_t(seat)];
-            const bool confirmed = terminal && last.seen &&
-                (last.serial != sample.serial || last.us != sample.observedUs || last.tick != pose.count108);
+            const bool confirmed = terminal && (sample.terminalConfirmed[size_t(seat)] || (last.seen &&
+                (last.serial != sample.serial || last.us != sample.observedUs || last.tick != pose.count108)));
             last = {sample.serial, sample.observedUs, pose.count108, terminal};
             if (!decided && ((pose.fieldState == 9 && pose.playerState == 1) || confirmed)) {
                 endedSeat_ = seat, endedGeneration_ = sample.generation;
@@ -1708,7 +1823,7 @@ private:
     // placed false: where the pair in the hands is was not read in this frame - it is where the buttons sent brought it.
     uint8_t step(const juraic::ai::Observation& o, bool stayed, bool placed) {
         shown_ = pose_.observe(o, input_.plannedAt(o.frame - 1), placed);
-        const uint8_t buttons = stayed ? input_.stay(shown_) : input_.tick(shown_);
+        const uint8_t buttons = stayed ? input_.stay(shown_, std::exchange(clocked_, std::nullopt)) : input_.tick(shown_);
         // A pair in the air that the AI has no placement for (it never saw the frame before the pair appeared: a round
         // joined on its way, the first pair of a round with buttons that reach the game late): taken up where it is.
 #if JURAIC_NET_SEAT
@@ -1717,6 +1832,7 @@ private:
         auto* placing = dynamic_cast<juraic::ai::PlacementAgent*>(&agent_);
 #endif
         const juraic::Player& mine = input_.predicted.self();
+        clockNext_ = placing && !stayed && mine.phase == juraic::Phase::Control ? placing->nextWayButton(mine.nextPair) : std::nullopt;
         if (placing && input_.predictionComplete && mine.phase == juraic::Phase::Control && placing->targetPlacement() < 0) {
             if (++aimless_ >= 2 && recoveredPair_ != mine.nextPair && placing->recoveryReady()) {
                 recoveredPair_ = mine.nextPair, ++recovered;

@@ -27,7 +27,9 @@
 namespace play::lv50 {
 namespace {
 std::mutex lock_;
-std::shared_ptr<const Prepared> prepared_;
+std::shared_ptr<const Prepared> prepared_[2];
+std::mutex loading_; // 道の表の置き場は共通。
+const char* weightName(int level) { return level == 51 ? "net51.lbin" : "net.lbin"; }
 
 // 物理コアの数（分からない時は、論理コアの半分）。
 int physicalCores() {
@@ -203,7 +205,8 @@ public:
 } // namespace
 
 std::shared_ptr<const Prepared> load(const fs::path& tables, const fs::path& weight, const std::string& settings) {
-    if (!fs::exists(weight)) throw std::runtime_error("lv50 フォルダーの net.lbin がありません");
+    std::lock_guard<std::mutex> loading(loading_);
+    if (!fs::exists(weight)) throw std::runtime_error("lv50 フォルダーの " + weight.filename().string() + " がありません");
     auto p = std::make_shared<Prepared>();
     p->settings = settings;
     configure(*p, weight);
@@ -222,23 +225,24 @@ std::shared_ptr<const Prepared> load(const fs::path& tables, const fs::path& wei
     return p;
 }
 
-std::shared_ptr<const Prepared> prepared() {
+std::shared_ptr<const Prepared> prepared(int level) {
+    if (level != 50 && level != 51) return {};
     std::lock_guard<std::mutex> hold(lock_);
-    return prepared_;
+    return prepared_[level == 51];
 }
 
-std::string prepare(const std::filesystem::path& directory) {
+std::string prepare(const std::filesystem::path& directory, int level) {
     std::string why;
     const auto work = [&] {
         try {
-            auto p = load(directory / "lv50", directory / "lv50" / "net.lbin", settingsOf(threadsOf(1)));
+            auto p = load(directory / "lv50", directory / "lv50" / weightName(level), settingsOf(threadsOf(1)));
             std::lock_guard<std::mutex> hold(lock_);
-            prepared_ = std::move(p);
+            prepared_[level == 51] = std::move(p);
         } catch (const std::exception& e) {
             why = e.what();
-            if (why.empty()) why = "Lv50 の準備に失敗しました";
+            if (why.empty()) why = "Lv" + std::to_string(level) + " の準備に失敗しました";
         } catch (...) {
-            why = "Lv50 の準備に失敗しました";
+            why = "Lv" + std::to_string(level) + " の準備に失敗しました";
         }
     };
     try {
@@ -250,23 +254,23 @@ std::string prepare(const std::filesystem::path& directory) {
     return why;
 }
 
-bool ready() { return prepared() != nullptr; }
+bool ready(int level) { return prepared(level) != nullptr; }
 
-void settle() {
+void settle(int level) {
     retired_.wait();
     std::shared_ptr<const Prepared> gone;
     std::lock_guard<std::mutex> hold(lock_);
-    gone.swap(prepared_);
+    gone.swap(prepared_[level == 51]);
 }
 
-bool fits(const juraic::Rules& rules) {
-    if (!rules.cancel || rules.colorsInPlay() != 4 || rules.clearCount != 4 || rules.speedPercent != 100 || !ready()) return false;
+bool fits(int level, const juraic::Rules& rules) {
+    if (!rules.cancel || rules.colorsInPlay() != 4 || rules.clearCount != 4 || rules.speedPercent != 100 || !ready(level)) return false;
     return net::waysFit(net::Setup::of(rules, juraic::recordedRules(juraic::Timing{})));
 }
 
-std::unique_ptr<juraic::ai::Agent> makeMatchAgent(std::shared_ptr<Chance> chance, int seats, std::string& reason, std::unique_ptr<juraic::ai::Agent>& spare) {
-    const auto p = prepared();
-    if (!p) return reason = "Lv50 の準備ができていません", nullptr;
+std::unique_ptr<juraic::ai::Agent> makeMatchAgent(int level, std::shared_ptr<Chance> chance, int seats, std::string& reason, std::unique_ptr<juraic::ai::Agent>& spare) {
+    const auto p = prepared(level);
+    if (!p) return reason = "Lv" + std::to_string(level) + " の準備ができていません", nullptr;
     try {
         auto config = seatConfig(*p);
         config.room.params.threads = threadsOf(seats);
@@ -277,7 +281,7 @@ std::unique_ptr<juraic::ai::Agent> makeMatchAgent(std::shared_ptr<Chance> chance
     } catch (const std::exception& e) {
         reason = e.what();
     } catch (...) {
-        reason = "Lv50 を始められません";
+        reason = "Lv" + std::to_string(level) + " を始められません";
     }
     return nullptr;
 }
@@ -303,7 +307,7 @@ juraic::Round roundOf(uint64_t seed) {
 }
 
 // 決まった局：両方の席を Lv50 が打つ。時計を止め、1組ごとに決まった量だけ読む。手はどの PC・どの OS でも同じ。
-bool sameRound(const Prepared& p, int index, std::ostream& report) {
+bool sameRound(const Prepared& p, int index, std::ostream& report, const Prepared* second = nullptr) {
     fake::Gate gate[2];
     std::unique_ptr<seat::NetSeat> seats[2];
     struct Release {
@@ -312,7 +316,7 @@ bool sameRound(const Prepared& p, int index, std::ostream& report) {
     } release{gate};
     juraic::Round r = roundOf(uint64_t(4000 + index));
     for (int i = 0; i < 2; ++i) {
-        auto config = p.config;
+        auto config = second ? seatConfig(i ? *second : p) : p.config;
         config.room.threads = 0, config.room.params.threads = 1, config.room.idleMillis = 0;
         config.room.params.simulations = 32, config.minDepth = 32;
         config.slowLimit = config.shallowLimit = 1 << 30;
@@ -327,13 +331,13 @@ bool sameRound(const Prepared& p, int index, std::ostream& report) {
         seats[i]->startRound(i, uint64_t(index * 2 + i + 1));
     }
     juraic::ai::Observation seen;
-    while (r.state == juraic::RoundState::Playing && r.frame < 20000 && std::min(r.player[0].moves, r.player[1].moves) < 25) {
+    while (r.state == juraic::RoundState::Playing && r.frame < 20000 && (second || std::min(r.player[0].moves, r.player[1].moves) < 25)) {
         uint8_t buttons[2];
         for (int i = 0; i < 2; ++i) juraic::ai::observe(r, i, seen), buttons[i] = seats[i]->frame(seen);
         juraic::PlayerEvents events[2];
         r.step(buttons, events);
     }
-    bool good = true;
+    bool good = !second || r.state != juraic::RoundState::Playing;
     for (int i = 0; i < 2; ++i) {
         gate[i].close();
         seats[i]->suspend();
@@ -376,11 +380,17 @@ bool sameByOthers(const Prepared& p, const fs::path& weight, const std::string& 
 }
 
 // 実時間の局：アプリの対戦と同じ席を、毎秒60フレームで動かす。相手は Lv39Ex（考え終わるのを待たずに進む）。
-bool liveRound(int frames, std::ostream& report) {
+bool liveRound(int level, int frames, std::ostream& report, const Prepared* profile = nullptr,
+               std::chrono::steady_clock::time_point until = {}, int64_t* tried = nullptr) {
     auto chance = std::make_shared<Chance>();
     std::string reason;
     auto spare = juraic::ai::makeAgent("lv39ex");
-    auto mine = makeMatchAgent(chance, 1, reason, spare);
+    std::unique_ptr<juraic::ai::Agent> mine;
+    if (profile) {
+        auto seat = std::make_unique<MatchAgent>(profile->config, chance);
+        seat->adopt(spare);
+        mine = std::move(seat);
+    } else mine = makeMatchAgent(level, chance, 1, reason, spare);
     if (!mine) return report << "実時間の局 始められない " << reason << '\n', false;
     auto other = juraic::ai::makeAgent("lv39ex");
     if (auto* placing = dynamic_cast<juraic::ai::PlacementAgent*>(other.get())) placing->thinking = juraic::ai::Thinking::Free;
@@ -390,7 +400,9 @@ bool liveRound(int frames, std::ostream& report) {
     auto next = std::chrono::steady_clock::now();
     int64_t slow = 0, worst = 0;
     while (r.state == juraic::RoundState::Playing && r.frame < frames) {
-        next += std::chrono::microseconds(16667);
+        // 学習時だけ時計を遅くし、同じ根を長く読む。
+        next += std::chrono::microseconds(profileFrameMicros(profile != nullptr));
+        if (profile && (next >= until || std::chrono::steady_clock::now() >= until)) break;
         std::this_thread::sleep_until(next);
         uint8_t buttons[2];
         juraic::ai::observe(r, 0, seen), buttons[0] = other->frame(seen);
@@ -408,6 +420,12 @@ bool liveRound(int frames, std::ostream& report) {
     std::lock_guard<std::mutex> hold(stats->lock);
     std::vector<int64_t> depth;
     for (const auto& row : stats->log) depth.push_back(int64_t(row.trials) + row.carried);
+    if (profile) {
+        int64_t fresh = 0, carried = 0;
+        for (const auto& row : stats->log) fresh += row.trials, carried += row.carried;
+        report << "新規 " << fresh << " 引継ぎ " << carried << '\n';
+        if (tried) *tried += fresh;
+    }
     std::sort(depth.begin(), depth.end());
     int64_t reads = 0;
     const size_t points = chance->read(reads).size();
@@ -591,20 +609,86 @@ bool returnRounds(const Prepared& p, const std::string& wanted, std::ostream& re
 }
 } // namespace
 
-int checkMatch(const fs::path& directory, const fs::path& file, int seconds) {
+#ifdef JURAIC_MIXED_TEST
+bool mixedRound(std::ostream& report) {
+    const auto first = prepared(50), second = prepared(51);
+    return first && second && first->config.room.evaluator != second->config.room.evaluator &&
+           sameRound(*first, 1, report, second.get());
+}
+#endif
+
+int checkProfile(const fs::path& directory, const fs::path& file, int seconds) {
+    using std::chrono::steady_clock;
+    using net::lnet::Isa;
+    if (seconds < 1 || seconds > 180) return 2;
+    std::ofstream report(file);
+    if (!report) return 2;
+    int64_t tried = 0;
+    const auto end = steady_clock::now() + std::chrono::seconds(seconds);
+    std::vector<Isa> available;
+    for (auto isa : {Isa::Sse41, Isa::Avx2, Isa::AvxVnni, Isa::Avx512, Isa::Neon})
+        if (net::lnet::has(net::lnet::cpuCaps(), isa)) available.push_back(isa);
+    if (available.empty()) return 1;
+    try {
+        seat::tableFolder = directory / "lv50";
+        std::string error;
+        if (!seat::waysReady(error)) throw std::runtime_error(error);
+        int left = int(available.size());
+        for (auto isa : available) {
+            const auto now = steady_clock::now();
+            if (now >= end) break;
+            const auto until = now + (end - now) / left--;
+            Prepared p;
+            p.settings = settingsOf(threadsOf(1));
+            net::lnet::Options options;
+            options.force = true, options.isa = isa;
+            configure(p, seat::tableFolder / weightName(50), options);
+            p.config.mix.more = true;
+            auto& c = net::beam::counts;
+            const int64_t before = c.further, arrived = c.arrived, dropped = c.dropped;
+            report << net::lnet::isaName(isa) << '\n' << std::flush;
+            liveRound(50, 12000, report, &p, until, &tried);
+            retired_.wait();
+            report << "到着 " << c.arrived - arrived << " 不採用 " << c.dropped - dropped
+                   << " 続き " << c.further - before << '\n' << std::flush;
+        }
+    } catch (const std::exception& e) {
+        report << e.what() << '\n';
+        return 1;
+    }
+    if (!tried) report << "一度も読んでいない\n";
+    return report.flush() && tried ? 0 : 1; // （遅い機械では続きの読みまで届かない事がある。数は報告で見る）
+}
+
+int checkMatch(const fs::path& directory, const fs::path& file, int seconds, int level) {
     std::ofstream report(file, std::ios::binary);
     if (!report) return 2;
-    if (const std::string why = prepare(directory); !why.empty()) return report << "Lv50 を使えません " << why << '\n', 1;
+    if (const std::string why = prepare(directory, level); !why.empty()) return report << "Lv" + std::to_string(level) + " を使えません " << why << '\n', 1;
+    std::ifstream fixture;
+    if (level == 51) {
+        const fs::path sample = "tests/fixtures/lv51-match.txt";
+        fixture.open(directory / sample);
+        if (!fixture) fixture.open(sample);
+        if (!fixture) return report << "見本が無い " << sample.string() << '\n', 1;
+    }
     bool good = true;
     try {
-        report << prepared()->about;
+        report << prepared(level)->about;
         std::ostringstream played;
-        for (int i = 1; i <= 3; ++i) good = sameRound(*prepared(), i, played) && good;
+        for (int i = 1; i <= 3; ++i) good = sameRound(*prepared(level), i, played) && good;
         report << played.str() << std::flush;
-        good = sameByOthers(*prepared(), directory / "lv50" / "net.lbin", played.str(), report) && good, report.flush();
-        good = brokenRound(*prepared(), report) && good;
-        good = returnRounds(*prepared(), played.str(), report) && good;
-        if (seconds > 0) good = liveRound(seconds * 60, report) && good;
+        if (level == 51) {
+            std::ostringstream expected;
+            for (std::string line; std::getline(fixture, line);) {
+                if (!line.empty() && line.back() == '\r') line.pop_back();
+                expected << line << '\n';
+            }
+            if (fixture.bad() || expected.str() != played.str()) report << "見本と一致しません\n", good = false;
+        }
+        good = sameByOthers(*prepared(level), directory / "lv50" / weightName(level), played.str(), report) && good, report.flush();
+        good = brokenRound(*prepared(level), report) && good;
+        good = returnRounds(*prepared(level), played.str(), report) && good;
+        if (seconds > 0) good = liveRound(level, seconds * 60, report) && good;
     } catch (const std::exception& e) {
         report << "失敗 " << e.what() << '\n', good = false;
     }

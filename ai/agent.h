@@ -274,6 +274,12 @@ public:
     }
     // The placement the pair in play is brought to (-1: none yet).
     int targetPlacement() const { return target; }
+    // A sender missing one observation may use only a button already on the way of this pair.
+    std::optional<uint8_t> nextWayButton(int pair) const {
+        if (pair != appearedPair || target < 0 || late || revising || second || idle > 0 ||
+            step == againAt || step <= 0 || step >= path.frames()) return {};
+        return path.buttons[size_t(step)];
+    }
 
     void startRound(int seat, uint64_t seed) override {
         finish();

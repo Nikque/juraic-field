@@ -31,7 +31,7 @@ struct Prepared {
 inline constexpr std::chrono::seconds KEEP{30}; // どの席にも貸していない間がこれだけ続いたら、大きい置き場を返す
 // tables：道の表の置き場。settings：席の設定。
 std::shared_ptr<const Prepared> load(const fs::path& tables, const fs::path& weight, const std::string& settings);
-std::shared_ptr<const Prepared> prepared();
+std::shared_ptr<const Prepared> prepared(int level);
 // 席に渡す設定：評価器は、席が（考えるスレッドまで全部）無くなるまでの札を兼ねる。
 inline seat::Config seatConfig(const Prepared& p) {
     seat::Config config = p.config;
@@ -39,10 +39,10 @@ inline seat::Config seatConfig(const Prepared& p) {
     return config;
 }
 
-inline void configure(Prepared& p, const fs::path& weight) {
+inline void configure(Prepared& p, const fs::path& weight, net::lnet::Options options = {}) {
     // 木を分ける本数（threads=）と置き場の希望（cpus=0:2:4）は、設定の作り手の外で渡す。
-    net::weightFile = weight;
-    std::string text = "lnet=@";
+    // netEvaluator は名前が同じなら最初の重みを返す。設定だけを読み、評価器はファイルごとに作る。
+    std::string text = "dummy";
     int tree = 8;
     std::vector<int> cpus;
     bool threads = false, placed = false;
@@ -81,6 +81,9 @@ inline void configure(Prepared& p, const fs::path& weight) {
     }
     std::string error;
     if (!seat::configFrom(text, p.config, error)) throw std::runtime_error(error);
+    auto model = std::make_shared<net::LNet>();
+    if (!model->load(weight, error, options)) throw std::runtime_error(error);
+    p.config.room.evaluator = std::move(model);
     // threads は1つの木を分けて読む本数。葉の本数は1（古い「葉を分ける」形にしない）。
     p.config.room.params.threads = tree;
     p.config.room.threads = 1;

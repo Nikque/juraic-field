@@ -81,10 +81,10 @@ jobs:
             [ "$got" = "$want" ]
           }
           ok=0
-          check "x3 x3" 18025a8c536c135b --a x3 --b x3 || ok=1
-          check "x3 random" fc3a40a378a30d88 --a x3 --b random || ok=1
+          check "x3 x3" 4bec87a820901d2d --a x3 --b x3 || ok=1
+          check "x3 random" 344ae854072227b3 --a x3 --b random || ok=1
           check "x3 x3 old" 74f59f51feb31da --a x3 --b x3 $old || ok=1
-          check "x3 x3 hold" 1b92a30afb826554 --a x3 --b x3 --param-a x3BuildHold=1 || ok=1
+          check "x3 x3 hold" af0bc76f197385e8 --a x3 --b x3 --param-a x3BuildHold=1 || ok=1
           exit $ok
 
       - name: Self tests of the game

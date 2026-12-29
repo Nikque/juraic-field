@@ -82,8 +82,7 @@ public:
         uint32_t board, id, clock;
     };
 
-    static uint64_t digestOf(const uint8_t* p, size_t n) {
-        uint64_t h = 1469598103934665603ull;
+    static uint64_t digestOf(const uint8_t* p, size_t n, uint64_t h = 1469598103934665603ull) {
         for (size_t i = 0; i < n; ++i) h = (h ^ p[i]) * 1099511628211ull;
         return h;
     }
@@ -93,32 +92,36 @@ public:
         std::ifstream in(path, std::ios::binary);
         const std::string name = path.filename().string();
         if (!in) return error = name + "：開けない", false;
-        std::vector<char> all((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
         Header h{};
-        if (all.size() < sizeof h) return error = name + "：短すぎる", false;
-        std::memcpy(&h, all.data(), sizeof h);
+        if (!in.read(reinterpret_cast<char*>(&h), sizeof h)) return error = name + "：短すぎる", false;
         if (std::memcmp(h.magic, MAGIC, sizeof MAGIC) || h.version != VERSION) return error = name + "：この版の道の表ではない", false;
         constexpr uint32_t MOST = 1u << 16;
         if (h.rows > MOST || h.blocks > MOST || h.lines > MOST || h.values > MOST || h.probes > 4096 || h.paths >= MOST || h.buttons > MOST * 64)
             return error = name + "：大きさが合わない", false;
-        const char* at = all.data() + sizeof h;
-        size_t left = all.size() - sizeof h;
-        if (digestOf(reinterpret_cast<const uint8_t*>(at), left) != h.digest) return error = name + "：壊れている", false;
+        uint64_t digest = digestOf(nullptr, 0);
         const auto take = [&](auto& part, size_t count) {
-            const size_t bytes = count * sizeof part[0];
-            if (left < bytes) return false;
             part.resize(count);
-            std::memcpy(part.data(), at, bytes);
-            at += bytes, left -= bytes;
-            return true;
+            if (!count) return true;
+            in.read(reinterpret_cast<char*>(part.data()), std::streamsize(count * sizeof part[0]));
+            digest = digestOf(reinterpret_cast<const uint8_t*>(part.data()), size_t(in.gcount()), digest);
+            return bool(in);
         };
         std::vector<uint8_t> frames;
-        if (!take(top_, size_t(CLOCKS) * PLACEMENTS * HIGH) || !take(rows_, size_t(h.rows) * BLOCKS) || !take(blocks_, size_t(h.blocks) * LINES) ||
-            !take(lines_, size_t(h.lines) * LINE) || !take(values_, h.values) || !take(probes_, h.probes) || !take(frames, h.paths) ||
-            !take(buttons_, h.buttons) || left)
-            return error = name + "：大きさが合わない", false;
+        bool exact = take(top_, size_t(CLOCKS) * PLACEMENTS * HIGH) && take(rows_, size_t(h.rows) * BLOCKS) && take(blocks_, size_t(h.blocks) * LINES) &&
+                     take(lines_, size_t(h.lines) * LINE) && take(values_, h.values) && take(probes_, h.probes) && take(frames, h.paths) && take(buttons_, h.buttons);
+        // 余分な部分も印に含め、長さより先に破損を知らせる。
+        uint8_t tail[4096];
+        while (in) {
+            in.read(reinterpret_cast<char*>(tail), sizeof tail);
+            if (!in.gcount()) break;
+            exact = false;
+            digest = digestOf(tail, size_t(in.gcount()), digest);
+        }
+        if (in.bad() || digest != h.digest) return error = name + "：壊れている", false;
+        if (!exact) return error = name + "：大きさが合わない", false;
         const auto below = [](const std::vector<uint16_t>& part, uint32_t limit) { return std::all_of(part.begin(), part.end(), [&](uint16_t v) { return v < limit; }); };
         if (!below(top_, h.rows) || !below(rows_, h.blocks) || !below(blocks_, h.lines) || !below(lines_, h.values)) return error = name + "：番号が合わない", false;
+        starts_.reserve(frames.size() + 1);
         starts_.assign(1, 0);
         for (const uint8_t n : frames) starts_.push_back(starts_.back() + n);
         if (starts_.back() != buttons_.size()) return error = name + "：道の長さが合わない", false;

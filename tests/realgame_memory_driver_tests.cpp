@@ -13,10 +13,14 @@ struct Spy : ai::Agent {
     void startRound(int,uint64_t) override {}
     uint8_t frame(const ai::Observation& o) override {observations.push_back(o);return 0;}
 };
+// (the round the follower follows: private, set as it follows the first picture of one, which the fixture has no picture for)
+int& roundOf(Follower&);
+template<auto Member> struct RoundOf { friend int& roundOf(Follower& f) { return f.*Member; } };
+template struct RoundOf<&Follower::round>;
 struct Fixture {
     Follower f;std::array<GameField,2> fields;
     Fixture(){
-        f.tracker.frame=100;f.tracker.rounds=1;f.tracker.roundStart=0;f.tracker.fromStart=true;
+        f.tracker.frame=100;f.tracker.rounds=1;roundOf(f)=1;f.tracker.roundStart=0;f.tracker.fromStart=true;
         for(size_t s=0;s<2;++s){
             for(int y=0;y<12;++y)fields[s].f.set(0,y,Cell(1+y%5));
             fields[s].f.set(0,12,GREEN);fields[s].row14[0]=PURPLE;

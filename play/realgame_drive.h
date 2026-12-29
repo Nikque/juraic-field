@@ -34,6 +34,7 @@
 #include <functional>
 #include <iterator>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <tuple>
@@ -48,6 +49,20 @@
 #endif
 
 namespace play::realgame {
+
+// The pad is released under the same lock as the last check by its previous owner.
+class PadAccess {
+    std::mutex lock_;
+public:
+    template<class Blocked, class Send> auto send(Blocked blocked, Send write) {
+        std::lock_guard<std::mutex> hold(lock_);
+        return write(blocked());
+    }
+    template<class Change> void change(Change update) {
+        std::lock_guard<std::mutex> hold(lock_);
+        update();
+    }
+};
 
 class Driver {
 public:
@@ -413,7 +428,7 @@ private:
         lockedPair = -1;
         liftedFor = shownAt = doubtAt = -1;
         windowReadAt = windowPauseAt = -1;
-        stillFrom = stopEnd = -1, stopPair = unfitFor = -1;
+        stillFrom = stopEnd = -1, stillCount = 0, stopPair = unfitFor = -1;
         own = juraic::Player{};
         past.clear();
         lockedHigh = -1;
@@ -766,6 +781,7 @@ private:
     // watchStop: the own side as it stands still: its last reading looked at, the reading it stands as, the frame of the first
     // that showed it so, with a light over it or not, the pair begun last then, and the engine's own side in that frame;
     int64_t stillRead = -1, stillFrom = -1;
+    int stillCount = 0;
     SideRead still;
     bool stillLit = false;
     int stillPair = -1;
@@ -1687,7 +1703,6 @@ private:
     void resume(const Follower& f, int64_t now) {
         if (shownAsStopped(f)) {
             resumeAsStopped(f, now);
-            retaking = active, retakes = 0, retakeTapAt = -1, retakeUnseen = 0;
             return;
         }
         const std::string line = std::string(seatName()) + " pair " + std::to_string(pairsSeen) + " taken up again: the engine put it in frame " + std::to_string(lockedAt) + ", the picture shows " +
@@ -1698,15 +1713,21 @@ private:
     // a light left out - a light that comes over the side begins anew (the game that stops draws one over the field) and
     // its end is an end. Stood still so for STOP_FRAMES frames, the game may have stopped: the engine's own side in the
     // frame it stood still from, and the first reading after it, are kept (stoppedInHand).
+    // Count actual readings too: gaps longer than STOP_GAP_MAX missing frames restart the count, while 1-2 missing frames do not.
+    static constexpr int STOP_GAP_MAX = 3, STOP_SAMPLES = 10;
     void watchStop(const Tracker& t) {
         if (t.frame == stillRead) return;
-        stillRead = t.frame;
+        const int64_t seen = std::exchange(stillRead, t.frame); // (the picture read before this one)
         const SideRead& now = t.last.side[me];
         const bool lit = !t.side[me].clear;
-        if (stillFrom >= 0 && lit == stillLit && sameUnderLight(now, still)) return;
-        if (stillFrom >= 0 && t.frame - stillFrom >= STOP_FRAMES && stillPair == pairsSeen && stillOwn.phase == juraic::Phase::Control)
+        const bool gapTooLong = seen >= 0 && (t.frame < seen || t.frame - seen - 1 > STOP_GAP_MAX);
+        if (stillFrom >= 0 && !gapTooLong && lit == stillLit && sameUnderLight(now, still)) {
+            ++stillCount;
+            return;
+        }
+        if (stillFrom >= 0 && !gapTooLong && seen + 1 - stillFrom >= STOP_FRAMES && stillCount >= STOP_SAMPLES && stillPair == pairsSeen && stillOwn.phase == juraic::Phase::Control)
             stopEnd = t.frame, stopOwn = stillOwn, stopPair = pairsSeen;
-        still = now, stillFrom = t.frame, stillLit = lit, stillPair = pairsSeen;
+        still = now, stillFrom = t.frame, stillLit = lit, stillPair = pairsSeen, stillCount = 1;
         const size_t i = pastIndex(t.frame);
         stillOwn = i < past.size() ? past[i].state : juraic::Player{};
     }
@@ -1726,7 +1747,7 @@ private:
     // one shown in the air is taken from the picture, overdue).
     bool stoppedInHand(const Follower& f, int64_t now) const {
         const SideTrack& side = f.tracker.side[me];
-        if (stopEnd < 0 || stillPair != pairsSeen || !following || unshown() || side.pairs != pairsSeen || !side.clear || shownInAir(f) || !windowWaits(side)) return false;
+        if (stopEnd < 0 || stopPair != pairsSeen || !following || unshown() || side.pairs != pairsSeen || !side.clear || shownInAir(f) || !windowWaits(side)) return false;
 #if JURAIC_REALGAME_MEMORY
         if (nativeControlEnabled()) return false;
 #endif
@@ -1745,7 +1766,7 @@ private:
     // with the pair elsewhere than it is to go: the down button is not held on for it (holdDown), to put it there as the
     // game goes on. (Held on through a stop, the engine running a chain the pair was to make, it did so in a round drawn.)
     bool stoppedAstray(const Tracker& t) const {
-        if (stillPair != pairsSeen || stillOwn.phase != juraic::Phase::Control || t.frame - stillFrom < STOP_FRAMES || t.frame - otherMovedAt < STOP_FRAMES || putAim < 0) return false;
+        if (stillPair != pairsSeen || stillOwn.phase != juraic::Phase::Control || t.frame - stillFrom < STOP_FRAMES || stillCount < STOP_SAMPLES || t.frame - otherMovedAt < STOP_FRAMES || putAim < 0) return false;
         const juraic::Placement want = juraic::placement(putAim);
         return !(stillOwn.pair.x == int(want.x) && stillOwn.pair.dir == want.dir);
     }
@@ -1783,6 +1804,7 @@ private:
             placing->resume(o);
         }
         start(f, now + lag, line);
+        retaking = active, retakes = 0, retakeTapAt = -1, retakeUnseen = 0;
     }
     // The engine takes the pair in play from the last picture, on the field it has, the placement chosen for it kept.
     bool takeUp(const Follower& f, int64_t now, const std::string& line) {
@@ -1823,7 +1845,7 @@ private:
     // they were lost - has the pair taken up once more from that picture, and they are sent again (RETAKES times at
     // most). With no turn or move to send, the down button goes out at once: lost or taken, the pair goes down where it
     // is. Not waited for through more than RETAKE_UNSEEN frames in a row with no clear picture of the pair.
-    static constexpr int RETAKES = 6, RETAKE_SHOWN = 2, RETAKE_UNSEEN = 12;
+    static constexpr int RETAKES = 6, RETAKE_SHOWN = 2, RETAKE_UNSEEN = 6;
     bool retaking = false;        // the pair in play was taken up again, and the game is not known to take buttons yet
     int retakes = 0;              // ... the times it was taken up once more
     int64_t retakeTapAt = -1;     // ... the frame of the pad the last turn or move for it went out in (-1: none yet)

@@ -63,27 +63,29 @@ inline std::string chanceText(float v) {
 
 
 #if JURAIC_NET_SEAT
-// 重み（lv50/net.lbin）と道の表（lv50/ways.bin）を directory から読む。数秒かかるので、裏のスレッドから呼ぶ。空：使える。ほか：使えない訳。
-std::string prepare(const std::filesystem::path& directory);
-bool ready();
+// 重み（lv50/net.lbin・net51.lbin）と道の表（lv50/ways.bin）を directory から読む。数秒かかるので、裏のスレッドから呼ぶ。空：使える。ほか：使えない訳。
+std::string prepare(const std::filesystem::path& directory, int level);
+bool ready(int level);
 // 終わる前に呼ぶ：使い終わった席の後始末と、置き場を返す見張りを待って、読み込んだ物を手放す。
-void settle();
+void settle(int level);
 // この規則で打てるか（キャンセルあり・4色・4個で消える・通常の速さ）。
-bool fits(const juraic::Rules& rules);
+bool fits(int level, const juraic::Rules& rules);
 // アプリの中の対戦の席。seats：Lv50 の席の数（考えるスレッドを分ける）。Lv50 が打てなくなった時（考えるスレッドが止まった、答えが来ない組が続いた）だけ、その局の残りを Lv39Ex が打つ。
 // spare：その控え（普段の設定の Lv39Ex）。Lv50 の席を渡した時は、その席の控えを受け取る。作れた時だけ中身を取る。
-std::unique_ptr<juraic::ai::Agent> makeMatchAgent(std::shared_ptr<Chance> chance, int seats, std::string& reason, std::unique_ptr<juraic::ai::Agent>& spare);
+std::unique_ptr<juraic::ai::Agent> makeMatchAgent(int level, std::shared_ptr<Chance> chance, int seats, std::string& reason, std::unique_ptr<juraic::ai::Agent>& spare);
 // このラウンドの残りを、控えの Lv39Ex が打っているか（Lv50 の席でなければ偽）。
 bool replaced(const juraic::ai::Agent* agent);
 // 終わったラウンドで、Lv50 の答えが間に合わない事が多かったか（ラウンドの後に1回呼ぶ。Lv50 の席でなければ偽）。
 bool shortOfTime(juraic::ai::Agent* agent);
+inline constexpr int profileFrameMicros(bool training) { return training ? 40000 : 16667; }
+int checkProfile(const std::filesystem::path& directory, const std::filesystem::path& report, int seconds);
 // 窓を出さない確かめ（--check-lv50-match）：どの PC でも同じ手になる決まった局と、実時間の seconds 秒。0：合格。
-int checkMatch(const std::filesystem::path& directory, const std::filesystem::path& report, int seconds);
+int checkMatch(const std::filesystem::path& directory, const std::filesystem::path& report, int seconds, int level);
 #else
-inline std::string prepare(const std::filesystem::path&) { return "この版では Lv50 を使えません"; }
-inline bool ready() { return false; }
-inline void settle() {}
-inline bool fits(const juraic::Rules&) { return false; }
+inline std::string prepare(const std::filesystem::path&, int level) { return "この版では Lv" + std::to_string(level) + " を使えません"; }
+inline bool ready(int) { return false; }
+inline void settle(int) {}
+inline bool fits(int, const juraic::Rules&) { return false; }
 inline bool shortOfTime(juraic::ai::Agent*) { return false; }
 inline bool replaced(const juraic::ai::Agent*) { return false; }
 #endif

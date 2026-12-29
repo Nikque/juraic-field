@@ -52,10 +52,59 @@ static void testPlainNone() {
     check(checkStatus(1, 1) == 1 && checkStatus(0, 0) == 0, "the result of the check");
 }
 
-int main() {
+// The table read part by part: a file cut short, too long or with a byte changed is refused.
+static void testOpen(const std::filesystem::path& path) {
+    using namespace juraic::net;
+    namespace fs = std::filesystem;
+    using Header = WayTable::Header;
+    std::string error;
+    WayTable table;
+    check(table.open(path, error), error);
+    const auto oldRead = [&] {
+        std::ifstream in(path, std::ios::binary);
+        std::vector<char> all((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        Header h{};
+        check(all.size() >= sizeof h, "header");
+        std::memcpy(&h, all.data(), sizeof h);
+        check(WayTable::digestOf(reinterpret_cast<const uint8_t*>(all.data()+sizeof h), all.size()-sizeof h) == h.digest, "old digest");
+        return all;
+    };
+    auto bytes = oldRead();
+    Header h{};
+    std::memcpy(&h, bytes.data(), sizeof h);
+    check(table.probes().size() == h.probes, "probe count");
+    const size_t start = bytes.size() - h.buttons - h.paths - sizeof(WayTable::Probe)*h.probes;
+    check(!std::memcmp(bytes.data()+start, table.probes().data(), sizeof(WayTable::Probe)*h.probes), "probe bytes");
+    const auto temp = fs::temp_directory_path() / ("ways-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".bin");
+    auto reject = [&](size_t n) {
+        std::ofstream file(temp, std::ios::binary);
+        check(bool(file.write(bytes.data(), std::streamsize(n))), "write bad table");
+        file.close();
+        WayTable broken;
+        check(!broken.open(temp,error) && !broken.loaded(), "bad table accepted");
+    };
+    reject(0);
+    reject(sizeof h - 1);
+    reject(bytes.size()-1);
+    bytes[8] ^= 1;
+    reject(bytes.size());
+    bytes[8] ^= 1;
+    bytes.back() ^= 1;
+    reject(bytes.size());
+    bytes.back() ^= 1;
+    bytes.push_back(0);
+    reject(bytes.size());
+    h.digest = WayTable::digestOf(reinterpret_cast<const uint8_t*>(bytes.data()+sizeof h), bytes.size()-sizeof h);
+    std::memcpy(bytes.data(), &h, sizeof h);
+    reject(bytes.size());
+    fs::remove(temp);
+}
+
+int main(int argc, char** argv) {
     try {
         testPushes();
         testPlainNone();
+        if (argc > 1) testOpen(std::filesystem::path(argv[1]) / "ways.bin");
         std::puts("all passed");
         return 0;
     } catch (const std::exception& e) {

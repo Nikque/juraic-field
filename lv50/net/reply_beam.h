@@ -19,6 +19,8 @@
 //   y を落とす：x の後の見込み（どの組も一番長い道で置き、駒が全部消える）は本当に使う時間よりずっと長いので、y の遅れはその余りに収まる
 //   （これだけは見込みで、証明ではない）。
 //   need に届いた並びはそこで終わるので、先に届く方を良しとする。need 以上の個数は、続けて撃てた並びより少なく出る事がある。
+//   ただし need より上（enough）まで個数を比べる時（かつ残り2手以上ある時）は、端数の少ない方が need - 1 で止まらずに次の手で上回り得るため、
+//   端数の違う来方を残す。
 // それでも1つの盤に ARRIVALS より多く残る時は、同じ層の盤どうしで分け合う余り（SPARE）を使って残す。同じ組やぞろ目が長く続く列で起きる事が
 // ある。余りも尽きたら、答えに効きにくい物から落とす（thin）。
 #include "ai/build.h"
@@ -40,6 +42,11 @@ public:
     static constexpr size_t MOST = 1 << 16; // 1つの組の後の、盤の数の上限（これより後の盤は控えない）
     explicit Kept(int from = 0) : first(from) {}
     int first; // 根の組の番号
+    uint32_t epoch = 0;
+    void resume(int from, uint32_t generation) {
+        if (generation != epoch || from < first) begin(from);
+        epoch = generation;
+    }
     // 空にして、根の組の番号を替える。置き場は残す。
     void begin(int from) {
         first = from;
@@ -140,7 +147,7 @@ public:
     // 試験用：everyArrival は、来方に優劣を付けず（中身が同じ物だけをまとめる）、盤の値も控えない。limit・spare は、残す来方の数の上限。
     bool everyArrival = false;
     int limit = ARRIVALS, spare = SPARE;
-    std::atomic<int64_t> thinned{0}, listed{0}; // 上限に当たった盤の数、来方を並べた盤の数
+    std::atomic<int64_t> thinned{0}, listed{0}, arrivals{0}; // 上限に当たった盤の数、来方を並べた盤の数、残した来方の数
 #ifdef LV50_SAME_CHECK
     std::atomic<int64_t> disordered{0}; // 来方の並びの順（before）が崩れていた数
 #endif
@@ -148,7 +155,7 @@ public:
     const std::atomic<uint32_t>* turn = nullptr;
     uint32_t mine = 0;
     bool halted = false;
-    // 前の読みの控え（使う）と、この読みの控え（書く。threads が1の時だけ）。空：使わない、書かない。
+    // 前の読みの控え（使う）と、この読みの控え（書く時は1本で読む）。空：使わない、書かない。
     const Kept* held = nullptr;
     Kept* leaves = nullptr;
     bool deeper = false, wider = false; // 直前の search に、読み残しがあったか：深さの限りで（攻めが降る前に組が尽きた）、幅の限りで
@@ -162,6 +169,7 @@ public:
     // −1 でない手。ぞろ目は、2つの向きを別の手として数える。
     // enough：これ以上の個数は、どれも同じに扱う時に渡す（need 以上）。そこに届いた始めの手は、その見本ではもう先を読まず、空いた幅は、まだ
     // 届いていない手に回る（reached）。
+    int workers(int threads) const { return leaves ? 1 : threads; }
     ai::BuildResult search(const View& v, int need, bool struck, const Pair* known, int knownCount, const ai::Params& p, int threads = 1, int enough = NEVER) {
         const int queues = p.queues(), depth = p.depth();
         need_ = need, enough_ = enough, first_ = v.pub.player[v.seat].nextPair - 1;
@@ -196,7 +204,7 @@ public:
                 told[q] = w->told;
                 giveBack(std::move(w));
             };
-            const int cores = int(std::thread::hardware_concurrency()), helpers = std::min(threads, cores) - 1;
+            const int cores = int(std::thread::hardware_concurrency()), helpers = std::min(workers(threads), cores) - 1;
             if (helpers > 0 && queues > 1) ai::Crew::shared(helpers).each(size_t(queues), run, false, helpers);
             else
                 for (int q = 0; q < queues; ++q) run(size_t(q));
@@ -576,6 +584,9 @@ private:
         int early[PLACEMENTS]; // 始めの手ごとの、2 の x（list の番号）
         uint32_t held = 0;     // それがある手
         size_t kept = 0;
+        // need に届いた並びを途中で止める（enough > need）時は、残り2手以上あると、端数の少ない方が
+        // need - 1 で止まらずに次の手で enough まで伸び得るため、端数の違う来方を捨てない。
+        const bool keepPools = need_ < enough_ && left > 1;
         for (size_t i = 0, end = 0; i < list.size(); i = end) {
             // フレームも帳簿も同じ物（端数の多い順）を、続けて見る
             const Race::Line at = list[i].line;
@@ -589,12 +600,14 @@ private:
                 Arrival y = list[end];
                 const int pool = y.line.pool;
                 if (!everyArrival) {
-                    for (; next < kept && list[next].line.pool - pool >= more; ++next) covered |= list[next].firsts;
-                    y.firsts &= ~covered;
+                    if (!keepPools) {
+                        for (; next < kept && list[next].line.pool - pool >= more; ++next) covered |= list[next].firsts;
+                        y.firsts &= ~covered;
+                    }
                     for (uint32_t rest = y.firsts & held; rest; rest &= rest - 1) {
                         const int k = std::countr_zero(rest);
                         const Race::Line& x = list[size_t(early[k])].line;
-                        if (x.pool >= pool && w.race.later(x.state, at.frames) == at.state) y.firsts &= ~(1u << k);
+                        if ((keepPools ? x.pool == pool : x.pool >= pool) && w.race.later(x.state, at.frames) == at.state) y.firsts &= ~(1u << k);
                     }
                     if (!y.firsts) continue;
                 }
@@ -751,6 +764,7 @@ private:
             w.atNext.insert(w.atNext.end(), w.pile.begin(), w.pile.end());
             w.beginNext.push_back(int(w.atNext.size()));
         }
+        arrivals += int64_t(w.atNext.size());
     }
 
     std::mutex lock_; // idle_ を守る

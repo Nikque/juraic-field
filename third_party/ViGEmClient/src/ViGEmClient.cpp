@@ -564,8 +564,16 @@ VIGEM_ERROR vigem_target_add(PVIGEM_CLIENT vigem, PVIGEM_TARGET target)
 		//
 		// TODO: this is mad stupid, redesign, so that the bus fills the assigned slot
 		// 
-		for (target->SerialNo = 1; target->SerialNo <= VIGEM_TARGETS_MAX; target->SerialNo++)
+		// (Juraic Field: the first 8 numbers are gone through from the one after that of the target plugged in last,
+		// starting from the process id so a quick restart does not ask for a slot still being removed. The number of a
+		// device that is still being removed must not be asked for: the driver fails the request and keeps that device,
+		// without an owner, until Windows is started again)
+		// 
+		static volatile LONG lastSerial = static_cast<LONG>(((GetCurrentProcessId() >> 2) ^ GetCurrentProcessId()) % 8);
+		const ULONG after = static_cast<ULONG>(lastSerial);
+		for (ULONG n = 1; n <= VIGEM_TARGETS_MAX; n++)
 		{
+			target->SerialNo = n <= 8 ? (after + n - 1) % 8 + 1 : n;
 			VIGEM_PLUGIN_TARGET_INIT(&plugin, target->SerialNo, target->Type);
 
 			plugin.VendorId = target->VendorId;
@@ -600,6 +608,8 @@ VIGEM_ERROR vigem_target_add(PVIGEM_CLIENT vigem, PVIGEM_TARGET target)
 			// 
 			if (GetOverlappedResult(vigem->hBusDevice, &olPlugIn, &transferred, TRUE) != 0)
 			{
+				InterlockedExchange(&lastSerial, static_cast<LONG>(target->SerialNo));
+
 				/*
 				 * This function is announced to be blocking/synchronous, a concept that
 				 * doesn't reflect the way the bus driver/PNP manager bring child devices
@@ -609,20 +619,53 @@ VIGEM_ERROR vigem_target_add(PVIGEM_CLIENT vigem, PVIGEM_TARGET target)
 				 * supported on drivers v1.17 or higher, so gracefully cause errors
 				 * of this call as a potential success and keep the device plugged in.
 				 */
-				VIGEM_WAIT_DEVICE_READY_INIT(&devReady, plugin.SerialNo);
+				// (Juraic Field: waited for again for up to 4 seconds - on a PC under load, and the first time after
+				// Windows has started, a device can take longer than the driver waits. A request that cannot succeed -
+				// no access, no handle, not known to the driver - is not made again; a device that is not there yet is
+				// waited for)
+				// 
+				const ULONGLONG waitBegan = GetTickCount64();
+				bool ready = false;
+				DWORD waitError = ERROR_SUCCESS;
+				do
+				{
+					VIGEM_WAIT_DEVICE_READY_INIT(&devReady, plugin.SerialNo);
 
-				DeviceIoControl(
-					vigem->hBusDevice,
-					IOCTL_VIGEM_WAIT_DEVICE_READY,
-					&devReady,
-					devReady.Size,
-					nullptr,
-					0,
-					&transferred,
-					&olWait
-				);
+					DeviceIoControl(
+						vigem->hBusDevice,
+						IOCTL_VIGEM_WAIT_DEVICE_READY,
+						&devReady,
+						devReady.Size,
+						nullptr,
+						0,
+						&transferred,
+						&olWait
+					);
 
-				if (GetOverlappedResult(vigem->hBusDevice, &olWait, &transferred, TRUE) != 0)
+					ready = GetOverlappedResult(vigem->hBusDevice, &olWait, &transferred, TRUE) != 0;
+					if (ready)
+						break;
+					waitError = GetLastError();
+					bool retry = true;
+					switch (waitError)
+					{
+					case ERROR_INVALID_PARAMETER:
+					case ERROR_INVALID_FUNCTION:
+					case ERROR_ACCESS_DENIED:
+					case ERROR_INVALID_HANDLE:
+					case ERROR_NOT_SUPPORTED:
+					case ERROR_OPERATION_ABORTED:
+						retry = false;
+						break;
+					default:
+						break;
+					}
+					if (!retry)
+						break;
+					Sleep(20);
+				} while (GetTickCount64() - waitBegan < 4000);
+
+				if (ready)
 				{
 					target->State = VIGEM_TARGET_CONNECTED;
 
@@ -633,7 +676,7 @@ VIGEM_ERROR vigem_target_add(PVIGEM_CLIENT vigem, PVIGEM_TARGET target)
 				//
 				// Backwards compatibility with version pre-1.17, where this IOCTL doesn't exist
 				// 
-				if (GetLastError() == ERROR_INVALID_PARAMETER)
+				if (waitError == ERROR_INVALID_PARAMETER)
 				{
 					target->State = VIGEM_TARGET_CONNECTED;
 					target->IsWaitReadyUnsupported = true;
@@ -644,8 +687,16 @@ VIGEM_ERROR vigem_target_add(PVIGEM_CLIENT vigem, PVIGEM_TARGET target)
 
 				//
 				// Don't leave device connected if the wait call failed
+				// (Juraic Field: it is plugged in, which vigem_target_remove asks for - without that nothing was
+				// unplugged -, and the call has failed even when it is unplugged)
 				// 
+				target->State = VIGEM_TARGET_CONNECTED;
 				error = vigem_target_remove(vigem, target);
+				if (VIGEM_SUCCESS(error))
+				{
+					target->State = VIGEM_TARGET_DISCONNECTED;
+					error = VIGEM_ERROR_TARGET_NOT_PLUGGED_IN;
+				}
 				break;
 			}
 		}

@@ -4653,7 +4653,7 @@ static void testOpponentSplitShown() {
     ai::Params narrow;
     narrow.beamWidth = 30, narrow.beamDepth = 8, narrow.beamQueues = 3;
     struct Shown {
-        long frames = 0, fieldRight = 0, split = 0, shownSplit = 0, wave = 0, shownWave = 0, garbage = 0, shownGarbage = 0;
+        long frames = 0, fieldRight = 0, split = 0, shownSplit = 0, wave = 0, shownWave = 0, garbage = 0, shownGarbage = 0, lost = 0, shownLost = 0;
     };
     // (sixteen rounds: garbage falls for 0 to 270 frames in a round, a quarter of them to all shown so)
     const std::vector<Shown> rounds = playedApart<Shown>(seedsFrom(120, 16), [&](uint64_t seed, Shown& n) {
@@ -4670,35 +4670,46 @@ static void testOpponentSplitShown() {
             follow.step(read(canvas.picture(), l), clock);
         }
         PlayerEvents e[2];
+        // (a fall every piece of which is lost, on columns 13 high: the screen has nothing of it to show - counted apart)
+        bool unseen[2] = {false, false};
+        Phase was[2] = {r.player[0].phase, r.player[1].phase};
+        int pieces[2] = {0, 0};
         for (int f = 0; f < 4000 && r.state == RoundState::Playing; ++f, ++clock) {
             draw(canvas, l, r, false, noise, true);
             follow.step(read(canvas.picture(), l), clock);
             ai::Observation o;
             follow.observeAt(1, rules, r.player[1], clock, o);
             const Player &shown = o.player[0], &game = r.player[0];
+            for (int i = 0; i < 2; ++i) {
+                const int now = r.player[i].field.f.occupied().count();
+                if (r.player[i].phase == Phase::Garbage && was[i] != Phase::Garbage) unseen[i] = now == pieces[i];
+                was[i] = r.player[i].phase, pieces[i] = now;
+            }
             ++n.frames;
             n.fieldRight += Follower::shown(shown.field) == Follower::shown(game.field);
             if (game.phase == Phase::Split) ++n.split, n.shownSplit += shown.phase == Phase::Split;
             if (game.phase == Phase::Wave) ++n.wave, n.shownWave += shown.phase == Phase::Wave;
-            if (game.phase == Phase::Garbage) ++n.garbage, n.shownGarbage += shown.phase == Phase::Garbage;
+            if (game.phase == Phase::Garbage) ++(unseen[0] ? n.lost : n.garbage), (unseen[0] ? n.shownLost : n.shownGarbage) += shown.phase == Phase::Garbage;
             // (garbage falling on 2P as 1P is shown it too: the rounds bring only a few falls of it on either side)
             if (r.player[1].phase == Phase::Garbage) {
                 ai::Observation other;
                 follow.observeAt(0, rules, r.player[0], clock, other);
-                ++n.garbage, n.shownGarbage += other.player[1].phase == Phase::Garbage;
+                ++(unseen[1] ? n.lost : n.garbage), (unseen[1] ? n.shownLost : n.shownGarbage) += other.player[1].phase == Phase::Garbage;
             }
             const uint8_t both[2] = {a->frame(ai::observe(r, 0)), b->frame(ai::observe(r, 1))};
             r.step(both, e);
         }
     });
-    long frames = 0, fieldRight = 0, split = 0, shownSplit = 0, wave = 0, shownWave = 0, garbage = 0, shownGarbage = 0;
+    long frames = 0, fieldRight = 0, split = 0, shownSplit = 0, wave = 0, shownWave = 0, garbage = 0, shownGarbage = 0, lost = 0, shownLost = 0;
     for (const Shown& n : rounds) {
+        lost += n.lost, shownLost += n.shownLost;
         frames += n.frames, fieldRight += n.fieldRight, split += n.split, shownSplit += n.shownSplit;
         wave += n.wave, shownWave += n.shownWave, garbage += n.garbage, shownGarbage += n.shownGarbage;
     }
     const std::string counts = std::to_string(frames) + " frames: the twelve rows of 1P right " + std::to_string(fieldRight) + "; splitting " +
                                std::to_string(split) + ", shown so " + std::to_string(shownSplit) + "; chains " + std::to_string(wave) + ", shown so " +
-                               std::to_string(shownWave) + "; garbage falling " + std::to_string(garbage) + ", shown so " + std::to_string(shownGarbage);
+                               std::to_string(shownWave) + "; garbage falling " + std::to_string(garbage) + ", shown so " + std::to_string(shownGarbage) +
+                               "; lost as it falls " + std::to_string(lost) + ", shown so " + std::to_string(shownLost);
     check(split >= 300 && shownSplit * 100 >= split * 92 && fieldRight * 100 >= frames * 97 && shownWave * 100 >= wave * 99, "the other side split: " + counts);
     check(garbage >= 40 && shownGarbage * 100 >= garbage * 99, "the other side's garbage: " + counts);
     std::cout << "the other side shown splitting: " << counts << "\n";
@@ -8164,7 +8175,337 @@ static void testNoTurnBeforeAPairBetweenWalls() {
 
 #include "image_tail_tests.h"
 
+struct Lift { friend void testLift(Lift); };
+template<auto watch, auto take> struct LiftTest {
+    friend void testLift(Lift) { run(); }
+    static void run() {
+        Follower f;
+        auto& m = f.model[0];
+        auto& t = f.tracker.side[0];
+        m.lying = true;
+        m.landing.pair = t.pairs = 1;
+        m.landing.since = m.landing.seen = 100;
+        t.clear = t.inHand = t.pair.seen = true;
+        t.under.f.set(0, 0, Cell(1));
+        t.pair.at.x = 1, t.pair.at.y = 1, t.pair.at.dir = UP;
+        (f.*watch)(0, 101);
+        check(m.landing.pair < 0, "one picture off the ground kept the old landing");
+        m.lying = false;
+        Pair colors{Cell(1), Cell(2)};
+        t.resting = t.under;
+        place(t.resting, {1, UP}, colors);
+        (f.*take)(0, t.under, placementId({1, UP}), colors, false, 102);
+        check(m.landing.since == 102, "landing started before the pair returned to the ground");
+    }
+};
+template struct LiftTest<&Follower::watchLanding, &Follower::take>;
+
+struct KickMove { friend void testKickMove(KickMove); };
+template<auto presses> struct KickTest {
+    friend void testKickMove(KickMove) { run(); }
+    static void run() {
+        GameField field;
+        for (int x = 0; x < 4; ++x)
+            for (int y = 0; y < (x ? 11 : 12); ++y) field.f.set(x, y, GARBAGE);
+        PairControl p;
+        p.x = 2, p.y = 11, p.dir = RIGHT, p.upper = false;
+        const auto steps = presses(p, field, DRAWN, true), apart = presses(p, field, DRAWN, false);
+        stepPair(p, field, BTN_CW | BTN_LEFT, DRAWN);
+        check(p.x == 1 && p.dir == DOWN && steps[size_t(placementId(p.placement()))] == 1 && apart[size_t(placementId(p.placement()))] == 2, "a turn with a move took two frames");
+    }
+};
+template struct KickTest<&Follower::presses>;
+
+struct StopGap { friend void testStopGap(StopGap); };
+template<auto watch, auto still, auto end, auto stoppedHand, auto stopPairMem, auto stillPairMem, auto pairsSeenMem, auto followingMem, auto ownMem, auto nextMem>
+struct GapTest {
+    friend void testStopGap(StopGap) { run(); }
+    static void run() {
+        for (bool gap : {false, true}) {
+            Driver d;
+            Tracker t;
+            t.frame = 100;
+            (d.*watch)(t);
+            (d.*still).phase = Phase::Control;
+            if (!gap) for (t.frame = 101; t.frame <= 130; ++t.frame) (d.*watch)(t);
+            t.frame = 131;
+            t.side[d.me].clear = !t.side[d.me].clear;
+            (d.*watch)(t);
+            check(d.*end == (gap ? -1 : 131), "missing pictures counted as a stop");
+        }
+        // Two identical frames across a large gap must not be taken as STOP_FRAMES of stillness.
+        {
+            Driver d;
+            Tracker t;
+            t.frame = 100;
+            (d.*watch)(t);
+            (d.*still).phase = Phase::Control;
+            t.frame = 130;
+            (d.*watch)(t);
+            t.frame = 131;
+            t.side[d.me].clear = !t.side[d.me].clear;
+            (d.*watch)(t);
+            check(d.*end == -1, "two identical frames separated by a large gap counted as a stop");
+        }
+        // A gap longer than 3 missing frames restarts the stillness count.
+        {
+            Driver d;
+            Tracker t;
+            t.frame = 100;
+            (d.*watch)(t);
+            (d.*still).phase = Phase::Control;
+            for (t.frame = 101; t.frame <= 110; ++t.frame) (d.*watch)(t);
+            for (t.frame = 115; t.frame <= 135; ++t.frame) (d.*watch)(t);
+            t.frame = 136;
+            t.side[d.me].clear = !t.side[d.me].clear;
+            (d.*watch)(t);
+            check(d.*end == -1, "a gap longer than 3 frames did not restart watchStop");
+        }
+        // Short 1-2 frame gaps must not reset a genuine stop.
+        {
+            Driver d;
+            Tracker t;
+            t.frame = 100;
+            (d.*watch)(t);
+            (d.*still).phase = Phase::Control;
+            for (int64_t f : {int64_t(102), int64_t(105)}) {
+                t.frame = f;
+                (d.*watch)(t);
+            }
+            for (t.frame = 106; t.frame <= 130; ++t.frame) (d.*watch)(t);
+            t.frame = 131;
+            t.side[d.me].clear = !t.side[d.me].clear;
+            (d.*watch)(t);
+            check(d.*end == 131, "1-2 frame gaps broke detection of a real stop");
+        }
+        // Repeated 2-frame gaps across 30+ frames still detect a real stop.
+        {
+            Driver d;
+            Tracker t;
+            t.frame = 100;
+            (d.*watch)(t);
+            (d.*still).phase = Phase::Control;
+            for (t.frame = 103; t.frame <= 130; t.frame += 3) (d.*watch)(t);
+            t.frame = 131;
+            t.side[d.me].clear = !t.side[d.me].clear;
+            (d.*watch)(t);
+            check(d.*end == 131, "repeated 2-frame gaps broke detection of a real stop");
+        }
+        // stoppedInHand must be false when stopPair differs from pairsSeen, even if stillPair has moved on.
+        {
+            Driver d;
+            Follower f;
+            f.tracker.frame = 133;
+            SideTrack& side = f.tracker.side[d.me];
+            side.pairs = 2;
+            side.clear = true;
+            side.nextRead[0] = side.nextRead[1] = true;
+            d.*end = 131;
+            d.*stopPairMem = 1;
+            d.*stillPairMem = 2;
+            d.*pairsSeenMem = 2;
+            d.*followingMem = true;
+            (d.*ownMem).phase = Phase::Next;
+            (d.*ownMem).wait = 1;
+            d.*nextMem = 100;
+            check(!(d.*stoppedHand)(f, 133), "stoppedInHand returned true when stopPair differed from pairsSeen");
+            d.*stopPairMem = 2;
+            check((d.*stoppedHand)(f, 133), "stoppedInHand returned false when stopPair matched pairsSeen");
+        }
+    }
+};
+template struct GapTest<&Driver::watchStop, &Driver::stillOwn, &Driver::stopEnd, &Driver::stoppedInHand, &Driver::stopPair, &Driver::stillPair, &Driver::pairsSeen, &Driver::following, &Driver::own, &Driver::next>;
+
+#if JURAIC_REALGAME_MEMORY
+static void testLateBase() {
+    for (int read : {400, 500, 501}) {
+        Follower f;
+        auto& t = f.tracker.side[0];
+        t.pairs = 5, t.spawnedAt = 500;
+        f.model[0].known = true;
+        GameField field;
+        field.row14[0] = read == 501 ? Cell(7) : Cell(1);
+        f.useMemoryBases({&field, nullptr}, {5, 0}, {}, read);
+        f.tracker.spawned[0] = true;
+        ++t.pairs;
+        check(f.takeMemoryBaseLate(0) == (read == 500), "a late base must match the pair's time and have valid cells");
+    }
+}
+#endif
+
+static void testPadSwitch() {
+    PadAccess access;
+    bool fallback = false;
+    int buttons = 0;
+    const auto send = [&] {
+        return access.send([&] { return fallback; }, [&](bool blocked) {
+            if (!blocked) buttons = BTN_DOWN;
+            return !blocked;
+        });
+    };
+    check(send(), "the memory driver could not send");
+    const bool allowed = !fallback;
+    access.change([&] { fallback = true; buttons = 0; });
+    check(allowed && !send() && !buttons, "an old press reached the pad after release");
+}
+
+struct HiddenResume { friend void testHiddenResume(HiddenResume); };
+template<auto resume, auto end, auto waiting, auto tries, auto stopOwnMem, auto stopPairMem, auto pairsSeenMem, auto roundMem> struct ResumeTest {
+    friend void testHiddenResume(HiddenResume) { run(); }
+    static void run() {
+        {
+            Driver d;
+            Follower f;
+            d.lag = 0;
+            d.*end = 100;
+            d.*tries = 3;
+            (d.*resume)(f, 101);
+            check(d.*waiting && d.*tries == 0, "a hidden pair resumed without waiting for the first tap");
+        }
+        struct TapThenDown : ai::Agent {
+            void startRound(int, uint64_t) override {}
+            uint8_t frame(const ai::Observation& o) override {
+                if (o.self().phase != Phase::Control) return 0;
+                return o.self().pair.x > 1 ? BTN_LEFT : BTN_DOWN;
+            }
+        };
+        const auto runCase = [&](int lag, int y, bool seen, bool movePicture, int& zeroRun, int& maxZeroRun, int& retryCount, uint8_t& atRetry) {
+            Driver d;
+            Follower f;
+            d.lag = lag, d.takeLag = false, d.early = false, d.turnsSwapped = false;
+            d.agent = std::make_unique<TapThenDown>();
+            d.*roundMem = f.tracker.rounds;
+            d.*pairsSeenMem = 1;
+            d.*stopPairMem = 1;
+            d.*end = 100;
+            Player p;
+            p.phase = Phase::Control;
+            p.nextPair = 1;
+            p.colors = {Cell(1), Cell(2)};
+            p.pair.x = 2, p.pair.y = int8_t(y), p.pair.dir = UP;
+            d.*stopOwnMem = p;
+            SideTrack& side = f.tracker.side[d.me];
+            side.pairs = 1, side.inHand = true, side.clear = true;
+            side.pair.seen = seen;
+            side.pair.at = p.pair;
+            f.tracker.frame = 101;
+            (d.*resume)(f, 101);
+            zeroRun = maxZeroRun = 0;
+            atRetry = 0;
+            bool tappedSent = false;
+            for (int64_t now = 101; now <= 116; ++now) {
+                f.tracker.frame = now;
+                side.pair.seen = seen;
+                if (seen && movePicture && now >= 101 + lag + 2) side.pair.at.x = 1;
+                const uint8_t b = d.tick(f, now);
+                if (!tappedSent && (b & BTN_LEFT)) {
+                    tappedSent = true;
+                    continue;
+                }
+                if (tappedSent) {
+                    if (b == 0) ++zeroRun, maxZeroRun = std::max(maxZeroRun, zeroRun);
+                    else zeroRun = 0;
+                    if (now == 101 + lag + 2) atRetry = b;
+                }
+            }
+            retryCount = d.*tries;
+        };
+        // Unseen pair after resumeAsStopped: no picture can show its tap taken, so down waits for few frames only (RETAKE_UNSEEN).
+        {
+            int zr = 0, mzr = 0, rc = 0;
+            uint8_t ar = 0;
+            runCase(5, 10, false, false, zr, mzr, rc, ar);
+            check(mzr <= 7, "down stalled for an unseen pair after resumeAsStopped: " + std::to_string(mzr) + " frames");
+        }
+        // Pair above row 12 and unseen: the same.
+        {
+            int zr = 0, mzr = 0, rc = 0;
+            uint8_t ar = 0;
+            runCase(5, 12, false, false, zr, mzr, rc, ar);
+            check(mzr <= 7, "down stalled for a row-13 unseen pair after resumeAsStopped: " + std::to_string(mzr) + " frames");
+        }
+        // Visible pair with a long lag: down waits for the first picture that can show the tap, and no longer.
+        {
+            int zr = 0, mzr = 0, rc = 0;
+            uint8_t ar = 0;
+            runCase(10, 10, true, false, zr, mzr, rc, ar);
+            check(mzr <= 12, "down held back on a visible retaken pair past the picture that shows its tap: " + std::to_string(mzr));
+        }
+        // Visible pair whose tap was dropped by the game (lag 5): down waits until confirmation and retries the tap.
+        {
+            int zr = 0, mzr = 0, rc = 0;
+            uint8_t ar = 0;
+            runCase(5, 10, true, false, zr, mzr, rc, ar);
+            check(mzr <= 7 && rc >= 1 && (ar & BTN_LEFT), "a dropped tap on a visible retaken pair was not retried before pressing down");
+        }
+    }
+};
+template struct ResumeTest<&Driver::resumeAsStopped, &Driver::stopEnd, &Driver::retaking, &Driver::retakes, &Driver::stopOwn, &Driver::stopPair, &Driver::pairsSeen, &Driver::round>;
+
+static PixelTotals oldPixels(const Picture& p, const Patch& q) {
+    long r = 0, g = 0, b = 0, strong = 0, light = 0, all = 0, pr = 0, pb = 0, bright = 0;
+    for (int j = q.y0; j <= q.y1; ++j) {
+        const uint8_t* row = p.pixels + size_t(j) * size_t(p.stride);
+        for (int i = q.x0; i <= q.x1; ++i) {
+            const int cb = row[4 * i], cg = row[4 * i + 1], cr = row[4 * i + 2];
+            const int high = std::max(cr, std::max(cg, cb)), low = std::min(cr, std::min(cg, cb));
+            ++all;
+            if (100 * high > 45 * 255) ++bright;
+            if (strongColour(high, low)) r += cr, g += cg, b += cb, ++strong;
+            else if (4 * (high - low) < high && 10 * high > 4 * 255) ++light, pr += cr, pb += cb;
+        }
+    }
+    return {r,g,b,strong,light,all,pr,pb,bright};
+}
+
+static void testPixelTotals(bool speed) {
+    std::vector<uint8_t> data(37*37*4);
+    Picture p{data.data(),37,37,37*4};
+    uint32_t seed = 1;
+    std::vector<Patch> patches;
+    for (int n = 0; n < 296; ++n) {
+        for (auto& c : data) c = uint8_t((seed = seed*1664525u + 1013904223u) >> 24);
+        Patch q(p, Scale{}, 17, 17, 16);
+        q.x0 = n%4, q.x1 = q.x0 + (n < 34 ? n : 31+n%2);
+        if (n < 34) {
+            for (int i = 0; i < 37*37; ++i) {
+                data[4*i] = data[4*i+1] = uint8_t((i/4)%128);
+                data[4*i+2] = uint8_t(i%4 < 2 ? 102+i%2 : 114+i%2);
+            }
+        }
+        check(pixelTotals(p,q) == oldPixels(p,q), "pixel totals");
+        patches.push_back(q);
+    }
+    if (!speed) return;
+    using Clock = std::chrono::steady_clock;
+    long long best[2]{INT64_MAX, INT64_MAX};
+    std::vector<PixelTotals> results[2];
+    for (auto& r : results) r.resize(patches.size());
+    for (int n = 0; n < 100; ++n) {
+        const int k = n%2;
+        const auto start = Clock::now();
+        for (size_t i = 0; i < patches.size(); ++i) results[k][i] = k ? pixelTotals(p,patches[i]) : oldPixels(p,patches[i]);
+        best[k] = std::min<long long>(best[k], (Clock::now()-start).count());
+        if (k) check(results[0] == results[1], "timed pixels");
+    }
+    std::printf("pixels %.5fx\n", double(best[0])/double(best[1]));
+}
+
 int main(int argc, char** argv) {
+    if (argc == 2 && std::string(argv[1]) == "--after-stop") return testStillAfterTheStop(), 0;
+    if (argc == 2 && std::string(argv[1]) == "--other-side") return testOpponentSplitShown(), 0;
+    const bool speedPixels = argc == 2 && std::string(argv[1]) == "--speed";
+    testPixelTotals(speedPixels);
+    if (speedPixels || (argc == 2 && std::string(argv[1]) == "--pixels")) return 0;
+    testLift(Lift{});
+    testKickMove(KickMove{});
+    testStopGap(StopGap{});
+#if JURAIC_REALGAME_MEMORY
+    testLateBase();
+#endif
+    testPadSwitch();
+    testHiddenResume(HiddenResume{});
+    if (argc == 2 && std::string(argv[1]) == "--screen-resume") return 0;
     if (argc == 2 && std::string(argv[1]) == "--image-tail") {
         testImageTail();
         testSpareFrame();

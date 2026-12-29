@@ -189,6 +189,14 @@ public:
             if (s.serial > serial) out.push_back(s);
         return out;
     }
+    // A normal sample or a change of binding during the independent read takes precedence.
+    bool stillCurrent(uint64_t serial, const OwnedPublicPose14& from) const {
+        std::unique_lock<std::mutex> hold(lock_, std::try_to_lock);
+        const size_t seat = size_t(from.seat);
+        return hold && !stop_ && !recent_.empty() && recent_.back().serial == serial && seat < 2 &&
+               status_.state == "bound" && status_.bound[seat * 3] == from.owner.player &&
+               status_.bound[seat * 3 + 1] == from.owner.field && status_.operate[seat] == from.owner.operate;
+    }
     // Waits until there is a sample after the one of that serial number, for `ms` at most. Whether there is one.
     bool wait(uint64_t serial, int ms) const {
         std::unique_lock<std::mutex> hold(lock_);

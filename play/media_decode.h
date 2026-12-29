@@ -16,6 +16,16 @@
 
 namespace play {
 
+// A failed start is remembered for the whole music check. Give the playback
+// device the same 20 ms polls as a scene before trying the first track.
+template <class Open, class Wait> bool prepareCheckAudio(Open open, Wait wait) {
+    for (int i = 0; i < 1000; ++i) {
+        if (i) wait();
+        if (open()) return true;
+    }
+    return false;
+}
+
 // The pixels of a picture, 8 bits for each of R, G, B and A, given to use(pixels, width, height) while they are held.
 // A picture of 16 bits a channel is read as such and cut to 8 bits here (stb_image's own cut keeps the pixels it read
 // when the memory for the cut ones cannot be had). False when the picture cannot be read.

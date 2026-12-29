@@ -75,8 +75,12 @@ public:
         out.seen = pairs.data();
         out.setup = &setup;
         out.d.rules = &setup.rules, out.d.timing = &setup.timing;
-        for (int i = 0; i < 2; ++i)
-            if ((out.order[i] = real_.comingOrder(out, i))) out.d.nextGarbageOrder[size_t(i)] = out.order[i];
+        if (windowOnly) {
+            out.known = std::min(out.known, windowKnown(out.d)), out.beyond = false;
+            out.d.nextGarbageOrder = {}, out.d.columns = {};
+            out.order[0].reset(), out.order[1].reset();
+        } else for (int i = 0; i < 2; ++i)
+            if ((out.order[i] = real_.comingOrder(out, i, &out.d.columns[size_t(i)]))) out.d.nextGarbageOrder[size_t(i)] = out.order[i];
         if (o.frame > out.d.frame) advanceUntil(out, o.frame), ++stats.advanced;
         ++stats.worlds;
         return true;
@@ -87,8 +91,13 @@ public:
         const ai::DuelPlayer& q = w.d.player[1 - root.seat];
         air_.pair = -1;
         if (q.phase != ai::DuelPhase::Control) return;
-        air_ = {q.nextPair - 1, q.spawnFrame, s.wide, w.d.frame - 1, s.lates, q.field, *w.setup};
-        if (q.spawnFrame == w.d.frame - 1) return;
+        const int64_t now = w.d.frame - 1, at = shownAt();
+        const int behind = int(std::clamp<int64_t>(std::min(now, at) - real_.heldAt(q.nextPair - 1) + (now > at), -600, 600));
+        air_ = {q.nextPair - 1, q.spawnFrame, s.wide, now - behind, s.lates, q.field, *w.setup};
+        if (q.spawnFrame == now) {
+            if (RivalNow rn; rivalNow(rn)) root.rivalNow = rn;
+            return;
+        }
         root.rivalInAir = true;
         root.rivalKnown = s.rivalAt >= 0 && s.rivalAt == q.spawnFrame;
         ++stats.rivals;
@@ -98,9 +107,9 @@ public:
             ++stats.rivalsKnown;
         }
         root.rivalDelay = s.delay(), root.rivalPairs = s.lateCount;
-        real_.sight(root, shownAt());
-        air_.held = w.d.frame - 1 - root.rivalBehind;
-        if (RivalNow now; rivalNow(now)) root.rivalNow = now;
+        real_.sight(root, at);
+        air_.held = now - root.rivalBehind;
+        if (RivalNow rn; rivalNow(rn)) root.rivalNow = rn;
     }
     // 「相手の入力の読み取り」が入の時：相手の空中の組の、いま見えている姿から分かる事。
     bool rivalNow(RivalNow& now) override {

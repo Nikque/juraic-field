@@ -133,5 +133,46 @@ int main(){
         ahead.tick(ending);
         check(d.last.player[0].wait==1 && d.last.busyLeft[1]==1,"... what ends before that frame shown in its last frame, not past it");
     }
+    {
+        // stay(..., sent): when the clock-sent button matches the engine's answer for that frame, do not replan next frame;
+        // when it differs or no clock button was sent, replan as before.
+        struct FixedAgent:ai::PlacementAgent {
+            uint8_t lastAnswered=0;
+            int choose(const ai::Observation&,Pair,unsigned)override{return 1;}
+            uint8_t frame(const ai::Observation& o)override{return lastAnswered=PlacementAgent::frame(o);}
+        };
+        const auto runStay=[](int mode,long& correctionsAfter){
+            FixedAgent a;play::realgame::PredictiveInput in(a,0);Round q;q.start(Rules{},50,2);
+            bool tested=false;
+            for(int f=0;f<400 && q.state==RoundState::Playing && !tested;++f){
+                const auto o=ai::observe(q,1);
+                if(o.self().phase==Phase::Control && in.predictionComplete && in.expected() &&
+                   in.expected()->phase==Phase::Control && in.expected()->nextPair==o.self().nextPair &&
+                   in.plannedAt(o.frame-1)==BTN_DOWN){
+                    // Determine what the agent would answer on this frame using a copy of the state.
+                    const uint8_t want=a.nextWayButton(o.self().nextPair).value_or(BTN_DOWN);
+                    uint8_t send=want;
+                    if(mode==0)send=in.stay(o,want);
+                    else if(mode==1)send=in.stay(o,uint8_t(want^BTN_LEFT));
+                    else send=in.stay(o);
+                    const uint8_t buttons[]={0,send};PlayerEvents events[2];q.step(buttons,events);
+                    const auto next=ai::observe(q,1);
+                    if(next.self().phase==Phase::Control){
+                        in.tick(next);
+                        correctionsAfter=in.corrections;
+                        tested=true;
+                    }
+                    break;
+                }
+                const uint8_t cmd=in.tick(o);
+                const uint8_t buttons[]={0,cmd};PlayerEvents events[2];q.step(buttons,events);
+            }
+            return tested;
+        };
+        long cSame=-1,cDiff=-1,cNone=-1;
+        check(runStay(0,cSame) && cSame==0,"stay with clock-sent button matching engine answer does not trigger steer");
+        check(runStay(1,cDiff) && cDiff==1,"stay with clock-sent button differing from engine answer still triggers steer");
+        check(runStay(2,cNone) && cNone==1,"stay without clock-sent button still triggers steer even when held matches");
+    }
     std::printf("predictive input: %d checks, %d failures, %d forecasts matched, %d timer reconstructions\n",checks,failed,matched,equal);return failed?1:0;
 }

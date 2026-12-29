@@ -128,7 +128,7 @@ struct RealGameMode {
     bool ex = false;
     int shownLevel() const { return styleLevel(level, style); }
     // Lv50 を選んでいる。控えは Lv39Ex なので、level と ex は Lv39Ex のまま持つ。
-    bool lv50 = false;
+    int selectedNet = 0;
     static constexpr bool lv50Offered() {
 #if JURAIC_NET_SEAT && JURAIC_REALGAME_MEMORY
         return true;
@@ -136,18 +136,19 @@ struct RealGameMode {
         return false;
 #endif
     }
-    int playedLevel() const { return lv50 && lv50Offered() && level == juraic::ai::LAST_LEVEL && cancels() ? AI_LEVEL : shownLevel(); }
-    std::string levelRecord() const { return std::to_string(playedLevel()) + (playedLevel() == AI_LEVEL ? "" : cancels() ? "Ex" : ""); }
+    int playedLevel() const { return selectedNet && lv50Offered() && level == juraic::ai::LAST_LEVEL && cancels() ? selectedNet : shownLevel(); }
+    std::string levelRecord() const { return std::to_string(playedLevel()) + (isNetLevel(playedLevel()) ? "" : cancels() ? "Ex" : ""); }
     void stepLevel(int d) {
-        const bool was = lv50, top = !style && level == juraic::ai::LAST_LEVEL && cancels();
-        lv50 = false;
-        if (was && d < 0) return; // Lv39Ex へ
-        if (!was && d > 0 && top && lv50Offered()) { lv50 = true; return; }
+        const int was = isNetLevel(playedLevel()) ? playedLevel() : 0; // （キャンセルなしの間は、選んであっても Lv39 として動かす）
+        const bool top = !style && level == juraic::ai::LAST_LEVEL && cancels();
+        selectedNet = 0;
+        if (was && d < 0) { selectedNet = was == 51 ? 50 : 0; return; }
+        if (was != 51 && d > 0 && top && lv50Offered()) { selectedNet = was ? 51 : 50; return; }
         const AiLevelPick to = stepAiLevelPick(level, style != 0, cancels(), d);
         level = to.level;
         style = to.quiet;
         useSettingsEx(to.ex);
-        lv50 = !was && d < 0 && to.ex && level == juraic::ai::LAST_LEVEL && lv50Offered(); // Lv1 の前
+        selectedNet = !was && d < 0 && to.ex && level == juraic::ai::LAST_LEVEL && lv50Offered() ? 51 : 0; // Lv1 の前
     }
     // Settings laid over those of the AI that plays 2P (realgame::overlayParams: name=value,...); "": the AI's as a match
     // against it has them.
@@ -191,7 +192,7 @@ struct RealGameMode {
         lateTrial = false, primary.lateTrial = false;
 #endif
         stopPlaying(), stopPress();
-        lv50 = false;
+        selectedNet = 0;
         style = settingsStyle ? 1 : 0;
         level = settingsLevel < 1 ? 1 : settingsLevel > juraic::ai::LAST_LEVEL ? juraic::ai::LAST_LEVEL : settingsLevel;
         stopReading("the mode is opened");
@@ -320,6 +321,7 @@ struct RealGameMode {
     std::atomic<int> otherPads{-1};
     realgame::VirtualPadSeat2 virtualPadSeat2;
     bool padSeat2CharacterPress = false;
+    int seat2Noted = -1; // (for the record: what the pictures and the count of the pads last said of it)
     int otherPadsForSeat2() const { return pad.running() && pad.xinputSlot() >= 0 ? otherPads.load() : -1; }
     void clearPadSeat2() {
         virtualPadSeat2 = {};
@@ -438,7 +440,9 @@ struct RealGameMode {
                 // (a press asked for by hand comes first: the menus; and while the driver of the pictures has taken
                 //  over, the pad is its own. Buttons held back so are told so: the play sends them again with the next
                 //  sample, so that the pad has the play's buttons as soon as it is the play's again)
-                return realgame::pressShared14(handPress.load() || primaryFallback.load(), [&] { return pad.press(b, true); });
+                return padAccess.send([&] { return handPress.load() || primaryFallback.load(); }, [&](bool blocked) {
+                    return realgame::pressShared14(blocked, [&] { return pad.press(b, true); });
+                });
             };
             spareAgent = std::move(spare), primaryFallback = false, primaryLost = 0;
             primary.notice = [this] { return std::array<int, 2>{noticeShown[0].load(), noticeShown[1].load()}; };
@@ -534,7 +538,7 @@ struct RealGameMode {
         keyConfirm = {};
         pressLeft = PRESS_WAIT + PRESS_HOLD, pressBits = PRESS_BUTTON_BITS[pressButton], movePress = false;
 #if JURAIC_REALGAME_MEMORY
-        handPress = true;
+        padAccess.change([&] { handPress = true; });
 #endif
         record.event(tracker.frame, std::string("a press of ") + PRESS_RECORD_NAMES[pressButton] + " asked for");
         return true;
@@ -550,13 +554,20 @@ struct RealGameMode {
     }
     void stopPress() {
         const Hold hold(state);
+        // Release the pad and handPress together under padAccess so the play thread cannot interleave an old button.
+#if JURAIC_REALGAME_MEMORY
+        padAccess.change([&] {
+            if (pressLeft >= 0) pad.hold(0);
+            handPress = false;
+        });
+#else
         if (pressLeft >= 0) pad.hold(0);
+#endif
         pressLeft = -1;
         presser.cancel();
         padSeat2CharacterPress = false, movePress = false;
         keyConfirm = {};
 #if JURAIC_REALGAME_MEMORY
-        handPress = false;
         primary.resend(); // (the pad was the press's: the play's buttons go to it again)
 #endif
     }
@@ -602,7 +613,16 @@ struct RealGameMode {
         if (pressLeft >= 0) {
             --pressLeft;
             const USHORT buttons = pressLeft >= 0 && pressLeft < PRESS_HOLD ? pressBits : USHORT(0);
-            const bool delivered = buttons && keepKey ? true : pad.hold(buttons);
+            bool delivered = true;
+#if JURAIC_REALGAME_MEMORY
+            padAccess.change([&] {
+                handPress = true;
+                if (!(buttons && keepKey)) delivered = pad.hold(buttons);
+                handPress = pressLeft >= 0;
+            });
+#else
+            delivered = buttons && keepKey ? true : pad.hold(buttons);
+#endif
             if (buttons && delivered && keyConfirm.screen != realgame::Menu::None) keyConfirm.delivered = true;
             if (buttons && !movePress) presser.noteDelivery(delivered);
             if (buttons == XUSB_GAMEPAD_A && delivered && menu == realgame::Menu::Characters) picker.confirmed();
@@ -612,19 +632,18 @@ struct RealGameMode {
             }
             held.by = 2;
 #if JURAIC_REALGAME_MEMORY
-            handPress = pressLeft >= 0;
             // (the pad is the press's: the play sends its buttons again once it is the play's - those it holds may be the
             //  same as before the press, which the play would not send again otherwise)
             if (primaryPlaying) primary.resend();
         } else if (playing && primaryPlaying && !primaryFallback.load()) {
             // (memory first: the pad is set by the thread of PrimaryDrive14, as each frame of the game is read)
-            handPress = false;
+            if (handPress.load()) padAccess.change([&] { handPress = false; });
             held.buttons = primary.status().held, held.by = 1;
             watchPrimary();
 #endif
         } else if (playing) {
 #if JURAIC_REALGAME_MEMORY
-            handPress = false;
+            if (handPress.load()) padAccess.change([&] { handPress = false; });
             if (primaryPlaying && primaryBack()) return drive(now, why); // (the memory is read again: its play goes on)
 #endif
             const int corrected = driver.corrected;
@@ -723,7 +742,8 @@ struct RealGameMode {
         padError.clear();
         if (reading == Reading::On && padOnReading && !pad.start(padError)) padError = L"入力方式を開始できません: " + padError;
         presser = realgame::MenuPresser{}, picker = {};
-        if (played) restartWanted = true;
+        // Do not retry starting the pad immediately when pad.start just failed; padError remains shown on screen.
+        if (played && padError.empty()) restartWanted = true;
         record.event(tracker.frame, std::string("the buttons go by ") + RealPad::WAY_RECORD_NAMES[pad.way()]);
     }
     realgame::PrimaryDrive14 primary;
@@ -747,6 +767,7 @@ struct RealGameMode {
     // round again. (In four records of the real game two rounds were not bound at all, and 2P pressed nothing in them.)
     // The driver of the pictures takes over with or without the diagnostic log (it is written only when it is open).
     static constexpr int PRIMARY_LOST = 45;
+    realgame::PadAccess padAccess;
     std::atomic<bool> primaryFallback{false};
     int primaryLost = 0;
     long primaryFallbacks = 0; // times the driver of the pictures took over
@@ -763,13 +784,17 @@ struct RealGameMode {
                                    " us ago, " + std::to_string(primaryLost) + " checks without the seat";
         modelFromMemory(now);
         beginDriver(std::move(spareAgent));
-        primaryFallback = true, primaryLost = 0, ++primaryFallbacks;
-        pad.press(0);
+        padAccess.change([&] {
+            primaryFallback = true;
+            pad.press(0);
+        });
+        primaryLost = 0, ++primaryFallbacks;
         record.event(tracker.frame, "the memory is not read (" + s.reader.state + ") and " + seatName() + " has a pair in its hands: the driver of the pictures takes over (" + detail + ")");
     }
     // The driver of the pictures takes over: the base of the pair in the hands of each side, in its model, is made anew
     // from the memory's last read of that seat where it is still that pair's base and the screen shows the same.
     void modelFromMemory(uint64_t now) {
+        follow.forgetLateBases();
         std::array<std::string, 2> why{"no sample of the memory", "no sample of the memory"};
         std::string read = "-";
         int taken = 0;
@@ -792,7 +817,8 @@ struct RealGameMode {
         spareAgent = driver.takeAgent();
         driver = realgame::Driver{};
         driver.me = seat;
-        primaryFallback = false, primaryLost = 0;
+        padAccess.change([&] { primaryFallback = false; });
+        primaryLost = 0;
         primary.resend();
         record.event(tracker.frame, "the memory is read again: the play by the memory first goes on");
         return true;
@@ -1149,6 +1175,14 @@ private:
             if (!pad.byKeys()) {
                 if (t.leftPadSeat2Menus) clearPadSeat2();
                 virtualPadSeat2.step(menu, t.playersForPadSeat2, t.solePadShownInSeat2, otherPadsForSeat2(), frame);
+                if (record.isOpen()) {
+                    const int now = (t.playersForPadSeat2 ? 1 : 0) | (t.solePadShownInSeat2 ? 2 : 0) | (otherPadsForSeat2() + 1) << 2;
+                    if (now != seat2Noted) {
+                        seat2Noted = now;
+                        record.event(frame, std::string("the pad of 2P: ") + (now & 1 ? "the screen of the players, " : "") +
+                                                (now & 2 ? "alone in the row of 2P, " : "") + "other pads " + std::to_string(otherPadsForSeat2()));
+                    }
+                }
             }
             // (an assignment read anew: the presses of its screen of the characters begin anew)
             if (!seat2WasOpen && keyboardSeat2.open(frame)) {
@@ -1171,7 +1205,7 @@ private:
                 pressLeft = PRESS_HOLD, pressBits = moveBits(to), movePress = true;
                 padSeat2CharacterPress = !pad.byKeys();
 #if JURAIC_REALGAME_MEMORY
-                handPress = true;
+                padAccess.change([&] { handPress = true; });
 #endif
                 record.event(now.back().frame, std::string("the pad of 2P presses ") + realgame::stepName(to) + ": its cursor in row " +
                                                    std::to_string(characterCursor.tile.row + 1) + ", column " + std::to_string(characterCursor.tile.column + 1));
@@ -1182,7 +1216,7 @@ private:
             padSeat2CharacterPress = !pad.byKeys() && menuForPress == realgame::Menu::Characters;
             if (pad.byKeys()) keyConfirm = {menuForPress, false, 0, pace.last()};
 #if JURAIC_REALGAME_MEMORY
-            handPress = true; // (the thread of the play by the memory first does not let the key go)
+            padAccess.change([&] { handPress = true; }); // (the thread of the play by the memory first does not let the key go)
 #endif
             record.event(now.back().frame, std::string("the pad of 2P presses A: ") + realgame::menuName(menu));
         }

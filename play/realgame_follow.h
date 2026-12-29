@@ -167,6 +167,13 @@ public:
     // before the read and was not locked in it - the base stays as it is until that pair locks, however old the read -,
     // and the screen shows that base. A bit for each side taken.
     // Why side s is not taken so (nullptr: it is), for the record.
+    static bool validBase(const juraic::GameField& field) {
+        for (int y = 0; y < 14; ++y)
+            for (int x = 0; x < 6; ++x)
+                if (unsigned(y == 13 ? field.row14[size_t(x)] : field.f.get(x, y)) > 6) return false;
+        return true;
+    }
+    void forgetLateBases() { memoryLate_ = {}; }
     const char* memoryBaseRefused(int s, const juraic::GameField* field, uint32_t lockedPairs, bool held, int64_t readFrame) const {
         const SideTrack& t = tracker.side[s];
         if (!field) return "seat not read";
@@ -178,18 +185,19 @@ public:
         if (int64_t(lockedPairs) + 1 != t.pairs) return int64_t(lockedPairs) >= t.pairs ? "the memory had locked the pair" : "the memory a pair behind";
         if (!held) return "the memory did not see the pair in the hands";
         if (!(shown(*field) == shown(t.under))) return "the screen shows another base";
-        for (int y = 0; y < 14; ++y)
-            for (int x = 0; x < 6; ++x)
-                if (unsigned(y == 13 ? field->row14[size_t(x)] : field->f.get(x, y)) > 6) return "a cell of no kind";
+        if (!validBase(*field)) return "a cell of no kind";
         return nullptr;
     }
     int useMemoryBases(const std::array<const juraic::GameField*,2>& fields, const std::array<uint32_t,2>& lockedPairs, const std::array<bool,2>& held, int64_t readFrame) {
+        forgetLateBases();
         int taken = 0;
         for (int s = 0; s < 2; ++s) {
             const juraic::GameField* field = fields[size_t(s)];
             if (memoryBaseRefused(s, field, lockedPairs[size_t(s)], held[size_t(s)], readFrame)) {
                 // (the memory had locked the pair the screen still shows: its field waits for the next pair)
-                if (field && model[s].known && int64_t(lockedPairs[size_t(s)]) == tracker.side[s].pairs) memoryLate_[size_t(s)] = {true, lockedPairs[size_t(s)], *field};
+                const SideTrack& t = tracker.side[s];
+                if (field && model[s].known && round == tracker.rounds && t.pairs > 0 && t.spawnedAt >= 0 && readFrame >= t.spawnedAt &&
+                    int64_t(lockedPairs[size_t(s)]) == t.pairs && validBase(*field)) memoryLate_[size_t(s)] = {true, lockedPairs[size_t(s)], *field};
                 continue;
             }
             model[s].core.field = *field;
@@ -295,6 +303,9 @@ public:
         tracker.step(r, at);
         seen[0].take(tracker, 0), seen[1].take(tracker, 1);
         if (tracker.rounds != round) {
+#if JURAIC_REALGAME_MEMORY
+            forgetLateBases();
+#endif
             round = tracker.rounds;
             for (SideModel& m : model) m = SideModel{};
             notice[0] = notice[1] = 0;
@@ -821,12 +832,12 @@ private:
             }
             // Two placements may leave the twelve rows alike, one with a piece of the pair in the 13th row (lying across a
             // column twelve high and one eleven high, its child split down onto the lower; standing on the lower, its axis
-            // kicked up): not one the pair seen whole in hand last cannot reach, a press a frame at most, by the frame a piece more
+            // kicked up): not one the pair seen whole in hand last cannot reach, a turn and a move per frame at most, by the frame a piece more
             // was first read at rest (the game's controller: its moves and turns as stepPair makes them). Not when it was
             // read at rest as it was seen: a pair seen standing, its axis in the 13th row, moved on there out of sight.
             const int64_t budget = m.restPair == t.pairs && m.wholePair == t.pairs ? m.restAt - m.wholeAt : -1;
             if (found >= 0 && toldId < 0 && budget > 0 && budget <= PRESSES_MOST) {
-                const std::array<int, juraic::PLACEMENTS> steps = presses(m.whole.at, base, tracker.timing);
+                const std::array<int, juraic::PLACEMENTS> steps = presses(m.whole.at, base, tracker.timing, false);
                 const auto reached = [&](int id) { return steps[size_t(id)] >= 0 && steps[size_t(id)] <= budget; };
                 if (!reached(found)) {
                     juraic::GameField was = foundOn;
@@ -851,7 +862,7 @@ private:
             m.alike = 0;
             if (found >= 0 && toldId < 0 && more == 1) {
                 const bool counted = budget > 0 && budget <= PRESSES_MOST;
-                const std::array<int, juraic::PLACEMENTS> steps = counted ? presses(m.whole.at, base, tracker.timing) : std::array<int, juraic::PLACEMENTS>{};
+                const std::array<int, juraic::PLACEMENTS> steps = counted ? presses(m.whole.at, base, tracker.timing, true) : std::array<int, juraic::PLACEMENTS>{};
                 juraic::GameField put = foundOn;
                 juraic::place(put, juraic::placement(found), foundColors);
                 for (int id = 0; id < juraic::PLACEMENTS; ++id) {
@@ -919,7 +930,7 @@ private:
     void watchLanding(int s, int64_t at) {
         const SideTrack& t = tracker.side[s];
         SideModel& m = model[s];
-        if (m.lying || !t.inHand || !t.pair.seen || pairLying(t.pair, t.under)) return;
+        if ((m.lying && !t.clear) || !t.inHand || !t.pair.seen || pairLying(t.pair, t.under)) return;
         if (m.landing.pair == t.pairs) m.landing.pair = -1; // (lifted, or moved off what it lay on)
         SideModel::Falling& f = m.fallingFrom;
         const juraic::PairControl& now = t.pair.at;
@@ -1038,11 +1049,11 @@ private:
             if (h[x] >= juraic::ROW_14) return false;
         return true;
     }
-    // The fewest presses (a move, a turn; PRESSES_MOST at most) in which a pair at `from` over `g` reaches each placement,
+    // The fewest frames of presses (PRESSES_MOST at most; `together`: a move and a turn may be of one frame) in which a pair at `from` over `g` reaches each placement,
     // its moves and turns as the game's controller makes them (stepPair, detail::rotate: pushed aside, kicked up from the
     // floor, turned over by two presses with both sides closed), at its height or above (-1: not within PRESSES_MOST).
     static constexpr int PRESSES_MOST = 4;
-    static std::array<int, juraic::PLACEMENTS> presses(const juraic::PairControl& from, const juraic::GameField& g, const juraic::Timing& timing) {
+    static std::array<int, juraic::PLACEMENTS> presses(const juraic::PairControl& from, const juraic::GameField& g, const juraic::Timing& timing, bool together) {
         constexpr int MOST = PRESSES_MOST;
         std::array<int, juraic::PLACEMENTS> out;
         out.fill(-1);
@@ -1066,17 +1077,28 @@ private:
                     if (q.x < 0 || q.x >= juraic::W || q.y < 0 || q.y >= juraic::ROW_14) return;
                     if (!visited[size_t(key(q))]) visited[size_t(key(q))] = true, after.push_back(q);
                 };
-                for (const int want : {-1, 1})
-                    if (c.free(p.x + want, p.y) && c.free(p.childX() + want, p.childY())) {
-                        juraic::PairControl q = p;
-                        q.x = int8_t(q.x + want), q.quickWindow = 0;
+                const auto sideways = [&](const juraic::PairControl& at) {
+                    for (const int want : {-1, 1}) {
+                        if (!c.free(at.x + want, at.y)) continue;
+                        juraic::PairControl q = at;
+                        if (!c.free(at.childX() + want, at.childY())) {
+                            if (!together || at.dir != juraic::UP || at.childY() != juraic::ROW_14) continue;
+                            q.dir = want > 0 ? juraic::LEFT : juraic::RIGHT;
+                        }
+                        q.x = int8_t(q.x + want);
+                        if (!together) q.quickWindow = 0;
                         add(q);
                     }
+                };
+                sideways(p);
                 for (const bool clockwise : {true, false}) {
                     juraic::PairControl q = p;
                     juraic::ControlEvents e;
                     juraic::detail::rotate(q, c, clockwise, timing, 0, false, e);
-                    if (e.rotated || q.quickWindow != p.quickWindow) add(q);
+                    if (e.rotated || q.quickWindow != p.quickWindow) {
+                        add(q);
+                        if (together) sideways(q);
+                    }
                 }
             }
             now.swap(after);

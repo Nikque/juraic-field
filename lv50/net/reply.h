@@ -32,6 +32,7 @@ constexpr int SAMPLES = 8;     // 見えない列の見本の数（ビームの�
 inline void deal(ai::Duel& d, const View& v, int sample) {
     const size_t me = size_t(v.seat), him = 1 - me;
     d.garbageRng[me] = Rng(uint64_t(sample), COLUMNS), d.garbageRng[him] = Rng(uint64_t(sample), HIS_COLUMNS);
+    d.columns = v.columns;
     d.nextGarbageOrder[me] = v.order, d.nextGarbageOrder[him] = v.opOrder;
 }
 
@@ -266,10 +267,10 @@ public:
         s.deep = moves;
         if (waits) {
             const Drop& drop = snap.drop;
-            int heights[W], placed[W];
-            board = after, board.heights(heights);
-            for (int x = 0; x < W; ++x) placed[x] = addGarbage(board, x, drop.count[size_t(x)]);
-            s.to.frames += timing_->garbageFrames(heights, placed, drop.taken), s.to.taken += drop.taken;
+            int floors[W], fell[W];
+            board = after, garbageFloors(board, floors);
+            for (int x = 0; x < W; ++x) addGarbage(board, x, fell[x] = drop.count[size_t(x)]);
+            s.to.frames += timing_->garbageFrames(floors, fell, drop.taken), s.to.taken += drop.taken;
             s.fell = true, hidden_ = hidden_ || drop.hidden;
             s.to.state = snap.fell;
             if (board.dead()) s.end = End::Lost;
@@ -476,6 +477,7 @@ private:
             if (const auto& seen = d.nextGarbageOrder[size_t(me_)])
                 for (const uint8_t x : *seen) order = order << 3 | x;
             m.add(order);
+            if (const auto& c = d.columns[size_t(me_)]) m.add(c->key());
         }
         return m.done().a;
     }
@@ -521,7 +523,7 @@ private:
             drop.taken = dropGarbage(empty, in, *rules_, next.garbageRng[me_], placed, order ? &*order : nullptr);
             drop.hidden = drop.taken % W && !order;
             for (int x = 0; x < W; ++x) drop.count[size_t(x)] = int8_t(placed[x]);
-            next.player[me_].incoming.confirmed -= drop.taken, order.reset();
+            next.player[me_].incoming.confirmed -= drop.taken, next.usedOrder(me_, drop.taken);
             const int fell = enter(next, old - drop.taken);
             snaps_[size_t(snap)].drop = drop, snaps_[size_t(snap)].fell = fell;
         }

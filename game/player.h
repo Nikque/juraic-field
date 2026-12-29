@@ -178,11 +178,11 @@ inline PlayerEvents advancePlayer(Player& p, Incoming& opponent, uint8_t buttons
 // Second half of a frame, after both players have advanced.
 inline void settlePlayer(Player& p, const Rules& rules, const Timing& timing, Rng& garbageRng, PlayerEvents& e) {
     if (p.phase != Phase::Decide) return;
-    int heights[W];
-    p.field.heights(heights);
-    if (const int taken = dropGarbage(p.field, p.incoming, rules, garbageRng, p.dropped)) {
+    int floors[W], fell[W];
+    garbageFloors(p.field, floors);
+    if (const int taken = dropGarbage(p.field, p.incoming, rules, garbageRng, p.dropped, nullptr, fell)) {
         e.garbageFell = true;
-        if (const int frames = timing.garbageFrames(heights, p.dropped, taken)) {
+        if (const int frames = timing.garbageFrames(floors, fell, taken)) {
             p.phase = Phase::Garbage;
             p.wait = frames;
             return;

@@ -516,6 +516,23 @@ int main() {
         check(g.bind().both(), "a seat with no pair in its hands and no place to read is bound all the same");
     }
     {
+        // A stationary result screen still needs a second independent read of the same seat.
+        for (uint32_t state : {5u, 8u, 9u, 10u, 11u, 12u}) {
+            Fixture f;
+            const auto b = f.bind();
+            PrimaryFollow14 follow;
+            uint64_t clock = 1000000;
+            const auto now = [&] { return clock; };
+            follow.look(b, 7, f.read, now);
+            f.put(Fixture::field(1) + 0x2d0, state);
+            f.put(Fixture::player(1) + 0x50, uint32_t(6));
+            f.put(Fixture::operate(1) + 0x9d, uint8_t(0));
+            const auto next = [&] { clock += 8000; return follow.look(b, 7, f.read, now).fresh; };
+            check(next() && !follow.last()->terminalConfirmed[1] && next() && follow.last()->terminalConfirmed[1] &&
+                  !follow.last()->terminalConfirmed[0] && !next(), "following: a stationary result is reported twice");
+        }
+    }
+    {
         // Following frame by frame: the counters alone are read while they stand.
         Fixture f;
         const auto b = f.bind();

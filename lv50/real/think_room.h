@@ -377,7 +377,7 @@ private:
     static bool sameRoot(const Job& a, const Job& b) {
         const World &x = a.root.world, &y = b.root.world;
         if (a.seed != b.seed || a.epoch != b.epoch || a.root.seat != b.root.seat || x.setup != y.setup || x.known != y.known || x.beyond != y.beyond || x.order[0] != y.order[0] ||
-            x.order[1] != y.order[1] || x.held != y.held || x.loose != y.loose || y.d.frame < x.d.frame || y.d.state != x.d.state || x.d.nextGarbageOrder != y.d.nextGarbageOrder)
+            x.order[1] != y.order[1] || x.held != y.held || x.loose != y.loose || y.d.frame < x.d.frame || y.d.state != x.d.state || x.d.nextGarbageOrder != y.d.nextGarbageOrder || x.d.columns != y.d.columns)
             return false;
         const int other = 1 - a.root.seat;
         if (env::unseen(x, other) || env::unseen(y, other)) return false;
@@ -569,6 +569,7 @@ public:
             if (now != epoch) {
                 drop();
                 search.clear();
+                if (m.extra.guide) m.extra.guide->generation(now);
                 epoch = now, epochNow_.store(now);
                 clears_.fetch_add(1, std::memory_order_relaxed);
             }

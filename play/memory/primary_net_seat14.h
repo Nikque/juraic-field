@@ -47,6 +47,7 @@ class PrimaryNetSeat14 {
         std::string rows, message;
         int64_t frame = -1;
         bool away = false;
+        int level = 50;
     };
     std::atomic<Record*> records_{nullptr};
     void post(Record& record) noexcept {
@@ -114,6 +115,7 @@ class PrimaryNetSeat14 {
         try {
             Record record;
             record.away = returning_;
+            record.level = seat_->netLevel;
             record.frame = screenFrame ? screenFrame->load(std::memory_order_relaxed) : -1;
             record.message = returning_ ? "合図 " + std::to_string(pending_) : "";
             post(record);
@@ -181,7 +183,7 @@ public:
     bool enabled() const { return seat_ != nullptr; }
     bool returning() const { return returning_; }
     // 画面側の準備の後に呼ぶ。控えは、速さ測り（最初の startRound の中）を操作の糸が始まる前に済ませる。
-    void begin(std::unique_ptr<Agent>& active, std::unique_ptr<Agent> spare, int me, bool cancel) {
+    void begin(std::unique_ptr<Agent>& active, std::unique_ptr<Agent> spare, int me, bool cancel, int level = 50) {
         // 席を使わない始め方（別のレベル）では、止めた局の控えの印を残しておく
         const auto interrupted = spare ? std::exchange(interrupted_, std::nullopt) : std::nullopt;
         active_ = &active;
@@ -190,7 +192,7 @@ public:
         if (!spare) return;
         seat_ = dynamic_cast<RealSeat14*>(active.get());
         if (!seat_) {
-            if (status) status("Lv50 を使えません");
+            if (status) status("Lv" + std::to_string(level) + " を使えません");
             seat_ = nullptr;
             active = std::move(spare);
             preparePrimaryAgent14(active.get(), cancel);
@@ -310,7 +312,7 @@ public:
                 continue;
             }
             if (status) status(record->message);
-            const auto line = record->away ? "席　Lv39Ex　" + record->message : "席　Lv50　新しい局で復帰";
+            const auto line = record->away ? "席　Lv39Ex　" + record->message : "席　Lv" + std::to_string(record->level) + "　新しい局で復帰";
             if (event) event(record->frame, line);
         }
         if (wrote) out.flush();
