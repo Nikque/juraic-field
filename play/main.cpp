@@ -748,6 +748,7 @@ struct App {
             //  Juraic as it is or the one that does not poke, aiStyle and aiStyle1)
             if (item != MENU_TWO) awaitLv50();
             for (auto& before : versus.chance) before.reset(); // (of the match before: not another seat of Lv50 now)
+            versus.watching = item == MENU_WATCH;
             versus.seat(0, item == MENU_WATCH ? aiOfLevel(settings.aiLevel1, settings.aiStyle1) : "", settings);
             versus.seat(1, item == MENU_TWO ? "" : aiOfLevel(settings.aiLevel, settings.aiStyle), settings);
             tellLv50Missing();
@@ -954,7 +955,8 @@ struct App {
             userDirectory = dataDirectory = folder / (std::to_string(rematch) + "-" + std::to_string(seat) + "-" + std::to_string(offset + 7));
             if (!std::filesystem::create_directory(userDirectory)) return false;
             settings = Settings{};
-            if (settings.rules.cancel) return false;
+            if (seatNetLevel(settings, 0) != (lv50::BUILT ? 51 : 0) || seatNetLevel(settings, 1) != (lv50::BUILT ? 51 : 0)) return false; // (as a new installation begins)
+            settings.rules.cancel = false, settings.aiEx = settings.aiEx1 = 0; // (stepped from Lv39 without the cancels)
             const std::string key = seat ? "aiLevel" : "aiLevel1";
             if (rematch) {
                 enter(seat ? MENU_VS_AI : MENU_WATCH);
@@ -1909,7 +1911,7 @@ struct App {
             drawField(gfx, p, view[i], x0[i], y0, settings.ghost, &coming, fieldPicture(i == 0 ? PICTURE_FIELD1 : PICTURE_FIELD2));
             drawNext(gfx, r, p, i == 0 ? x0[0] + W * CELL + 22 : x0[1] - 100, y0);
             drawScore(p, x0[i], y0 + CLEAR_H * CELL + 10);
-            gfx.text(names[i], x0[i], 8, W * CELL, 30, 1, rgb(200, 206, 226), 0);
+            gfx.fitText(names[i], x0[i], 8, W * CELL, 30, 1, rgb(200, 206, 226), 0);
             drawAllClear(p, x0[i], y0);
             const auto tally = [](int won, int of, const wchar_t* full, const wchar_t* empty) {
                 std::wstring marks;
@@ -2874,6 +2876,7 @@ struct App {
             // (JURAIC_SELFTEST_PERSON set: the 1P seat is left to the script, as a person against the AI - for the picture of
             //  such a match on a machine where the AI is short of time)
             if (mode == 6 || mode == 7) awaitLv50();
+            v.watching = (mode == 6 || mode == 7) && !person;
             if (mode == 6 || mode == 7) v.seat(0, person ? "" : aiOfLevel(settings.aiLevel1, settings.aiStyle1), settings), v.seat(1, aiOfLevel(settings.aiLevel, settings.aiStyle), settings);
             v.startMatch(settings, 4242);
             ScriptBot bots[2];

@@ -2,6 +2,7 @@
 #include "lv50_engine.h"
 #include "../game/match.h"
 #include "lv50_gate.h"
+#include "net/rival_reach.h"
 #include <chrono>
 #include <cstdint>
 #include <fstream>
@@ -92,6 +93,62 @@ std::string settingsOf(int threads) {
            "ans=0.5,aexact=600,afull=900,fover=0.6,final=3,fbonus=0.02,qcost=0.01,calmend=1" +
            (usableCpus() >= threads + 2 ? ",bmore=1" : ""); // （返しの続きの読みは、木のほかに1本使う。画面と入力の分も残して、論理コアが2つ余る時だけ）
 }
+
+// 相手の組がいまどこにあるかも読む席の、世界の作り手（観戦の設定「相手の操作を見せる」）。実機モードの「相手の入力の読み取り」と同じ部品を、ゲームの中の
+// 姿で動かす。相手の空中の組の、まだ間に合う置き場所と一番早い確かめのフレーム（env::readRival）を根に付ける。
+class WatchingSource final : public seat::DuelWorldSource {
+    juraic::GameField board_;
+    net::env::InHand hand_;
+    net::env::Lates lates_;
+    net::env::RivalReach reach_;
+    juraic::Pair colors_{};
+    juraic::Phase last_ = juraic::Phase::Dead;
+    int pair_ = -1, me_ = 0, x_ = 0, dir_ = 0;
+    int64_t frame_ = -2, spawn_ = 0;
+    bool sure_ = false;
+    const net::Setup* setup_ = nullptr;
+    struct Air {
+        int pair = -1;
+        int64_t spawn = 0, held = 0;
+        juraic::GameField field;
+    } air_;
+
+public:
+    void startRound(int seat, uint64_t seed) override {
+        DuelWorldSource::startRound(seat, seed);
+        lates_ = {}, last_ = juraic::Phase::Dead, pair_ = -1, me_ = seat, frame_ = -2, sure_ = false, air_.pair = -1, hand_ = {}, setup_ = nullptr;
+    }
+    void watch(const juraic::ai::Observation& o, const net::Setup& setup) override {
+        DuelWorldSource::watch(o, setup);
+        const juraic::Player& q = o.player[1 - o.me];
+        const bool next = o.frame == frame_ + 1;
+        setup_ = &setup;
+        if (q.phase == juraic::Phase::Control) {
+            const bool fresh = !next || last_ != juraic::Phase::Control || pair_ != q.nextPair;
+            if (fresh) sure_ = next && last_ == juraic::Phase::Next, pair_ = q.nextPair, spawn_ = o.frame - 1, board_ = q.field, colors_ = q.colors;
+            // （組は、出たフレームには動かず、次のフレームから動く。姿は「フレーム at − 1 まで済んだ物」で、出た時が at ＝ 出たフレーム）
+            hand_.pose = q.pair, hand_.at = o.frame - 1, hand_.rested = q.pair.groundFrames, hand_.input = q.buttons;
+            hand_.moved = !fresh && q.pair.dir == dir_ && std::abs(q.pair.x - x_) == 1;
+            x_ = q.pair.x, dir_ = q.pair.dir;
+        } else if (next && last_ == juraic::Phase::Control && sure_ && pair_ == q.nextPair && (q.phase == juraic::Phase::Split || q.phase == juraic::Phase::Land)) {
+            if (const int late = net::env::lateBy(board_, net::env::putsTo(board_, q.colors, q.field), int(juraic::ai::Duel(o).player[1 - o.me].at - spawn_), setup); late >= 0) lates_.add(late);
+        }
+        frame_ = o.frame, last_ = q.phase;
+    }
+    void rival(net::Root& root) override {
+        DuelWorldSource::rival(root);
+        const juraic::ai::DuelPlayer& q = root.world.d.player[1 - root.seat];
+        air_.pair = -1;
+        if (q.phase != juraic::ai::DuelPhase::Control) return;
+        const int64_t now = root.world.d.frame - 1;
+        air_ = {q.nextPair, q.spawnFrame, now - (q.spawnFrame == now ? 0 : root.rivalBehind), q.field};
+        if (net::RivalNow seen; rivalNow(seen)) root.rivalNow = seen;
+    }
+    bool rivalNow(net::RivalNow& now) override {
+        if (air_.pair < 0 || last_ != juraic::Phase::Control || pair_ != air_.pair || spawn_ != air_.spawn || !setup_ || !(board_ == air_.field)) return false;
+        return net::env::readRival(reach_, board_, *setup_, hand_, air_.spawn, 0, air_.held, colors_.axis == colors_.child, lates_, now);
+    }
+};
 
 // 勝率を書き出す席。
 class MatchSeat final : public seat::NetSeat {
@@ -268,12 +325,13 @@ bool fits(int level, const juraic::Rules& rules) {
     return net::waysFit(net::Setup::of(rules, juraic::recordedRules(juraic::Timing{})));
 }
 
-std::unique_ptr<juraic::ai::Agent> makeMatchAgent(int level, std::shared_ptr<Chance> chance, int seats, std::string& reason, std::unique_ptr<juraic::ai::Agent>& spare) {
+std::unique_ptr<juraic::ai::Agent> makeMatchAgent(int level, std::shared_ptr<Chance> chance, int seats, std::string& reason, std::unique_ptr<juraic::ai::Agent>& spare, bool rival) {
     const auto p = prepared(level);
     if (!p) return reason = "Lv" + std::to_string(level) + " の準備ができていません", nullptr;
     try {
         auto config = seatConfig(*p);
         config.room.params.threads = threadsOf(seats);
+        if (rival) config.source = std::make_shared<WatchingSource>();
         reason.clear();
         auto made = std::make_unique<MatchAgent>(std::move(config), std::move(chance));
         made->adopt(spare);
@@ -304,6 +362,53 @@ juraic::Round roundOf(uint64_t seed) {
     juraic::Round r;
     r.start(rules, seed, 2);
     return r;
+}
+
+// 観戦の「相手の操作を見せる」：相手の組が空中の間、まだ間に合うと読んだ置き場所に、本当に置いた場所がいつも入っていて、読んだ一番早い時刻が、本当の確かめより遅くない事。
+bool watchedRounds(std::ostream& report) {
+    int pairs = 0, wrong = 0, exact = 0;
+    int64_t left = 0, looks = 0; // （空中の姿1つあたりの、残っている置き場所の数）
+    for (uint64_t seed = 1; seed <= 12; ++seed) {
+        juraic::Round r = roundOf(seed);
+        std::unique_ptr<juraic::ai::Agent> hands[2]{juraic::ai::makeAgent("random"), juraic::ai::makeAgent("random")};
+        for (int i = 0; i < 2; ++i) hands[i]->startRound(i, seed * 2 + uint64_t(i));
+        WatchingSource source;
+        source.startRound(1, seed);
+        const net::Setup setup = net::Setup::of(r.rules, r.timing);
+        juraic::ai::Observation seen;
+        std::optional<net::RivalNow> now;
+        juraic::GameField board;
+        juraic::Phase last = juraic::Phase::Dead;
+        while (r.state == juraic::RoundState::Playing && r.frame < 6000) {
+            juraic::ai::observe(r, 1, seen);
+            source.watch(seen, setup);
+            const juraic::Player& q = seen.player[0];
+            if (q.phase == juraic::Phase::Control) {
+                if (last != juraic::Phase::Control) board = q.field, now.reset();
+                net::Root root;
+                std::vector<juraic::Pair> known;
+                root.seat = 1;
+                if (source.world(seen, setup, known, root.world)) {
+                    source.rival(root), now = root.rivalNow;
+                    if (now) for (const int64_t check : now->check) left += check > 0;
+                    looks += now.has_value();
+                }
+            } else if (last == juraic::Phase::Control && now && (q.phase == juraic::Phase::Split || q.phase == juraic::Phase::Land)) {
+                const int64_t check = juraic::ai::Duel(seen).player[0].at;
+                bool found = false, same = false;
+                const uint32_t ids = net::env::putsTo(board, q.colors, q.field);
+                for (uint32_t k = ids; k; k &= k - 1) found |= now->check[size_t(std::countr_zero(k))] > 0 && now->check[size_t(std::countr_zero(k))] <= check, same |= now->check[size_t(std::countr_zero(k))] == check;
+                if (ids) ++pairs, wrong += !found, exact += same;
+            }
+            last = q.phase;
+            uint8_t buttons[2];
+            for (int i = 0; i < 2; ++i) juraic::ai::observe(r, i, seen), buttons[i] = hands[i]->frame(seen);
+            juraic::PlayerEvents events[2];
+            r.step(buttons, events);
+        }
+    }
+    report << "相手の操作を見た局 組 " << pairs << " 外れ " << wrong << " 固定の直前の姿で時刻が同じ " << exact << " 残りの置き場所 " << (looks ? double(left) / double(looks) : 0) << '\n';
+    return pairs > 100 && !wrong;
 }
 
 // 決まった局：両方の席を Lv50 が打つ。時計を止め、1組ごとに決まった量だけ読む。手はどの PC・どの OS でも同じ。
@@ -687,6 +792,7 @@ int checkMatch(const fs::path& directory, const fs::path& file, int seconds, int
         }
         good = sameByOthers(*prepared(level), directory / "lv50" / weightName(level), played.str(), report) && good, report.flush();
         good = brokenRound(*prepared(level), report) && good;
+        good = watchedRounds(report) && good, report.flush();
         good = returnRounds(*prepared(level), played.str(), report) && good;
         if (seconds > 0) good = liveRound(level, seconds * 60, report) && good;
     } catch (const std::exception& e) {

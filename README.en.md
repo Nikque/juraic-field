@@ -151,7 +151,7 @@ During a match, the number won is shown between the two fields: up to five as a 
 - There are two kinds, with different play styles:
   - **Juraic 催促（小）**: once its field fills up, it attacks with small chains while keeping its main chain (the default).
   - **Juraic 催促（極小）**: it hardly attacks on its own, and grows its main chain before firing it.
-- Juraic 催促（小） has 39 levels and defaults to Lv 39 on a new installation. Lv 37 reads the opponent's possible replies before making a midgame poke. Juraic 催促（極小） is fixed at Lv 36.
+- Juraic 催促（小） has 39 levels. A new installation begins with the strongest, Lv51 (AI向け), and the rules with cancels; a level and rules already saved are kept. Lv 37 reads the opponent's possible replies before making a midgame poke. Juraic 催促（極小） is fixed at Lv 36.
   - Lv 1 to 9: for complete beginners
   - Lv 10 to 20: for beginners
   - Lv 21 to 25: beginner to intermediate
@@ -176,6 +176,7 @@ During a match, the number won is shown between the two fields: up to five as a 
 - An AI that plays with a neural network and a tree search. The weights of the network were learned from matches against itself and from records of other matches.
 - In the matches of this program it uses only what the screen shows: both fields and the visible pairs.
 - It plays matches with cancels on, four colours, groups of four and the normal game speed. With another number of colours, group size or game speed Lv39Ex plays instead, and the screen says so. Lv39Ex also plays the rest of a round when the thinking of Lv50 stops, or gives no answer for three pairs in a row. With キャンセル (cancels) off the level becomes Lv39.
+- When two AIs are watched, the AI part of the settings has what each of the two is shown beyond the screen, all off at first and never used against a person or over a network: every pair to come (先の組を全部見せる, 128 pairs), the columns the next garbage falls in (次のおじゃまの列を見せる), and the pair in the other player's hands as it moves (相手の操作を見せる, Lv50 and Lv51 only).
 - During a match, the win chance is shown between the two fields.
   - The number is the win chance from the side of that AI when it last chose a placement. Below it is the number of searches made for that move.
   - The graph is the win chance through the round. Above the middle line that AI is ahead; below it the opponent is ahead.
@@ -190,7 +191,7 @@ During a match, the number won is shown between the two fields: up to five as a 
   - After the reading is stopped, 読み取り開始 looks for the window again.
 - With keys as the input, the real game's window is brought to the front when Juraic sends the keys for its pair.
 - During a round, the window of Juraic Field takes no key but Esc. Pressing Esc twice within two seconds stops the mode.
-- 盤面の取得方法 defaults to メモリ読み取り（キャンセルなし）. Choosing Ex in the default memory mode switches to メモリ読み取り（キャンセルあり）. Screen capture also supports Ex. Screen capture holds each tap for two frames and accepts a faster route only if a one-frame input delay still lands the pair at the same position and orientation.
+- 盤面の取得方法 defaults to reading the memory; with Lv51, chosen at first, it is メモリ読み取り（キャンセルあり）. Choosing Ex in the default memory mode switches to メモリ読み取り（キャンセルあり）. Screen capture also supports Ex. Screen capture holds each tap for two frames and accepts a faster route only if a one-frame input delay still lands the pair at the same position and orientation.
 - On the real game's screen of the characters, the character of 2P is picked and confirmed automatically, always the same one; when the cursor cannot be read, it stays with the character of that moment.
 - 入力方式 defaults to キー（スキャンコード）. Assign a keyboard to the 2P side in the real game.
 - The kind and the level of the AI can be changed on that screen. Each time it opens, they start from those of the 2P side in the settings.

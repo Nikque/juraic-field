@@ -139,6 +139,62 @@ static void testSettingsFile() {
     read = Settings{};
     loadSettings(file, read);
     check(read.volume == Settings{}.volume && read.aiLead == 1, "malformed number in old INI");
+    // A new installation begins with Lv51 and the cancels; a file of an older version keeps its level and its rules.
+    Settings fresh;
+    loadSettings(folder / "no-such-file.ini", fresh);
+    check(fresh.rules.cancel && fresh.aiLevel == juraic::ai::LAST_LEVEL && netLevel(fresh.aiLevel, fresh.aiStyle, fresh.aiEx, fresh.rules.cancel) == 51 &&
+          netLevel(fresh.aiLevel1, fresh.aiStyle1, fresh.aiEx1, fresh.rules.cancel) == 51, "a new installation does not begin with Lv51");
+    std::ofstream(file, std::ios::binary) << "aiLevel=36\naiLevel1=12\n";
+    read = Settings{};
+    loadSettings(file, read);
+    check(!read.rules.cancel && read.aiLevel == 36 && read.aiLevel1 == 12 && !read.aiEx && !read.aiEx1, "an old INI does not keep its level and rules");
+    std::ofstream(file, std::ios::binary) << "cancel=1\naiLevel=39\naiEx=2\naiLevel1=39\naiEx1=0\n";
+    read = Settings{};
+    loadSettings(file, read);
+    check(read.rules.cancel && netLevel(read.aiLevel, read.aiStyle, read.aiEx, read.rules.cancel) == 50 && !read.aiEx1, "an INI does not keep Lv50");
+}
+
+// What a watched AI may be told (Settings::aiPairs, aiColumns): the columns told before a drop are those it falls in, and the
+// pairs told are those that come.
+static void testTold() {
+    int drops = 0, wrong = 0, pairs = 0;
+    for (uint64_t seed = 1; seed <= 40; ++seed) {
+        Round r;
+        Rules rules;
+        rules.cancel = true;
+        r.start(rules, seed, 2);
+        juraic::Rng amounts(seed);
+        for (int i = 0; i < 2; ++i) for (int k = 0; k < 6; ++k) {
+            const auto told = Versus::comingColumns(r.garbageRng[i]);
+            GameField field;
+            Incoming incoming;
+            const int n = 1 + int(amounts.below(30));
+            incoming.confirmed = n;
+            int placed[W], fell[W];
+            dropGarbage(field, incoming, rules, r.garbageRng[i], placed, nullptr, fell);
+            for (int x = 0; x < n % W; ++x) wrong += fell[told[size_t(x)]] != n / W + 1;
+            ++drops;
+        }
+    }
+    check(drops == 480 && !wrong, "the columns told are not those the garbage falls in");
+    Settings s;
+    check(!s.aiPairs && !s.aiPairs1 && !s.aiColumns && !s.aiColumns1 && !s.aiRival && !s.aiRival1, "a watched AI is told more than the screen by default");
+    s.aiPairs = s.aiColumns = s.aiPairs1 = s.aiColumns1 = 1;
+    for (const bool watching : {false, true}) {
+        Versus v;
+        v.watching = watching;
+        v.seat(0, "random", s), v.seat(1, "random", s);
+        v.startMatch(s, 77);
+        for (int i = 0; i < 2; ++i) {
+            v.agentButtons(i);
+            const int next = v.game.round.player[i].nextPair;
+            bool same = true;
+            for (int k = 0; k < int(v.seen.tsumo.pairs.size()); ++k) same = same && v.seen.tsumo.pairs[size_t(k)].axis == v.game.round.tsumo.pair(k).axis && v.seen.tsumo.pairs[size_t(k)].child == v.game.round.tsumo.pair(k).child;
+            check(same && (int(v.seen.tsumo.pairs.size()) >= next + TSUMO_PAIRS) == watching && v.seen.nextGarbageOrder[0].has_value() == watching && v.seen.nextGarbageOrder[1].has_value() == watching,
+                  watching ? "a watched AI is not told the pairs and the columns" : "an AI that plays a person is told more than the screen");
+            pairs += int(v.seen.tsumo.pairs.size());
+        }
+    }
 }
 
 // A replay that cannot be written is told so, and what stands at its place stays.
@@ -256,6 +312,7 @@ int main() {
         testSeatBudget();
         testSeatPokeNet();
         testSeatGivenSettings();
+        testTold();
         testSeat39();
         testSettingsFile();
         testReplayNotWritten();

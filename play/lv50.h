@@ -72,7 +72,8 @@ void settle(int level);
 bool fits(int level, const juraic::Rules& rules);
 // アプリの中の対戦の席。seats：Lv50 の席の数（考えるスレッドを分ける）。Lv50 が打てなくなった時（考えるスレッドが止まった、答えが来ない組が続いた）だけ、その局の残りを Lv39Ex が打つ。
 // spare：その控え（普段の設定の Lv39Ex）。Lv50 の席を渡した時は、その席の控えを受け取る。作れた時だけ中身を取る。
-std::unique_ptr<juraic::ai::Agent> makeMatchAgent(int level, std::shared_ptr<Chance> chance, int seats, std::string& reason, std::unique_ptr<juraic::ai::Agent>& spare);
+// rival：相手の組の、いまの位置と操作も読む（観戦の設定。画面に見えている姿から、まだ間に合う置き場所を絞る）
+std::unique_ptr<juraic::ai::Agent> makeMatchAgent(int level, std::shared_ptr<Chance> chance, int seats, std::string& reason, std::unique_ptr<juraic::ai::Agent>& spare, bool rival = false);
 // このラウンドの残りを、控えの Lv39Ex が打っているか（Lv50 の席でなければ偽）。
 bool replaced(const juraic::ai::Agent* agent);
 // 終わったラウンドで、Lv50 の答えが間に合わない事が多かったか（ラウンドの後に1回呼ぶ。Lv50 の席でなければ偽）。

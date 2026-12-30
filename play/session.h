@@ -207,6 +207,25 @@ struct Versus {
     // A seat is played by a person (null) or by an AI.
     std::unique_ptr<ai::Agent> agent[2];
     std::wstring agentName[2];
+    bool watching = false; // two AIs are watched: a seat may be told more than the screen shows (Settings::aiPairs and those after it)
+    struct Told {
+        bool pairs = false, columns = false, rival = false;
+    } told[2];
+    static Told toldOf(const Settings& s, int seat) {
+        return seat ? Told{s.aiPairs != 0, s.aiColumns != 0, s.aiRival != 0} : Told{s.aiPairs1 != 0, s.aiColumns1 != 0, s.aiRival1 != 0};
+    }
+    static std::wstring toldText(const Told& t) {
+        std::wstring text;
+        for (const auto& [on, name] : {std::pair{t.pairs, L"先の組"}, std::pair{t.columns, L"おじゃま"}, std::pair{t.rival, L"相手"}})
+            if (on) text += (text.empty() ? L"" : L"・") + std::wstring(name);
+        return text.empty() ? text : L"＋" + text;
+    }
+    // The columns the next garbage of a seat falls in, in the order the game draws them (dropGarbage).
+    static std::array<uint8_t, juraic::W> comingColumns(juraic::Rng rng) {
+        std::array<uint8_t, juraic::W> column{0, 1, 2, 3, 4, 5};
+        rng.partialShuffle(column.data(), column.size(), column.size() - 1);
+        return column;
+    }
     Rng agentSeeds{1};
     ai::Observation seen;
     AiLog seatLog[2];       // the AI of each seat as the replay names it, with the seed of its round
@@ -297,6 +316,8 @@ struct Versus {
         const bool juraic = name == "x3" || name == "x3q" || namedLevel;
         agentName[i] = juraic ? aiLevelName(level, quiet, ex)
                               : L"AI（" + std::wstring(name.begin(), name.end()) + L"）";
+        told[i] = watching && live && !name.empty() ? toldOf(s, i) : Told{};
+        if (auto* placing = dynamic_cast<ai::PlacementAgent*>(agent[i].get()); placing && told[i].pairs) placing->againFresh = true;
         chance[i].reset(), lv50Missing[i].clear();
         // (Lv50: the match on the screen only - the Ex of the last level, made above, plays where Lv50 cannot)
         if (live && !realGameEx && !name.empty() && seatNetLevel(s, i)) {
@@ -305,6 +326,8 @@ struct Versus {
             if (both && chance[i] && lv50Seats[1 - i] != 2) seatLv50(1 - i, s, 2); // (two of them: the threads are shared out)
         }
         if (live && !chance[i] && chance[1 - i] && lv50Seats[1 - i] == 2) seatLv50(1 - i, s, 1); // (one left: all of them again)
+        for (int k = 0; k < 2; ++k)
+            if (const auto mark = toldText(told[k]); !mark.empty() && agent[k] && agentName[k].find(mark) == std::wstring::npos) agentName[k] += mark;
     }
     void seatLv50([[maybe_unused]] int i, [[maybe_unused]] const Settings& s, [[maybe_unused]] int seats) {
 #if JURAIC_NET_SEAT
@@ -313,7 +336,7 @@ struct Versus {
         else if (!lv50::fits(net, s.rules)) lv50Missing[i] = "4色・4個で消えるルール・通常の速さの時だけ打ちます";
         else {
             auto shown = std::make_shared<lv50::Chance>();
-            if (auto made = lv50::makeMatchAgent(net, shown, seats, lv50Missing[i], agent[i])) { // （いまの席の Lv39Ex は、Lv50 が打てなくなった時の控えになる）
+            if (auto made = lv50::makeMatchAgent(net, shown, seats, lv50Missing[i], agent[i], told[i].rival)) { // （いまの席の Lv39Ex は、Lv50 が打てなくなった時の控えになる）
                 agent[i] = std::move(made), chance[i] = std::move(shown), lv50Seats[i] = seats;
                 agentName[i] = L"Lv" + std::to_wstring(net);
                 seatLog[i] = AiLog{};
@@ -394,6 +417,18 @@ struct Versus {
     // The buttons of an AI seat for the frame that is played next.
     uint8_t agentButtons(int i) {
         ai::observe(game.round, i, seen);
+        if (told[i].pairs) { // (every pair of the round: the 128 of the table, from the one that appears next on)
+            const int n = std::max(game.round.player[0].nextPair, game.round.player[1].nextPair) + TSUMO_PAIRS;
+            const auto more = [n](const Tsumo& from, auto& to) {
+                const int had = int(to.pairs.size());
+                to.pairs.resize(size_t(std::max(n, had)));
+                for (int k = had; k < n; ++k) to.pairs[size_t(k)] = from.pair(k);
+            };
+            more(game.round.tsumo, seen.tsumo);
+            if (seen.ownTsumo) more(game.round.tsumo1, seen.tsumo1);
+        }
+        if (told[i].columns)
+            for (int k = 0; k < game.round.players; ++k) seen.nextGarbageOrder[size_t(k)] = comingColumns(game.round.garbageRng[k]);
         return agent[i]->frame(seen);
     }
 };

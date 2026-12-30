@@ -41,7 +41,13 @@ inline const char* const PICTURE_KEYS[PICTURE_PLACES] = {"background1P", "backgr
 inline const wchar_t* const PICTURE_FOLDERS[PICTURE_PLACES] = {L"1p", L"2p", L"other"};
 
 struct Settings {
-    juraic::Rules rules;
+    // (a new installation plays Lv51, which needs the cancels: aiLevel, aiEx)
+    static juraic::Rules firstRules() {
+        juraic::Rules r;
+        r.cancel = true;
+        return r;
+    }
+    juraic::Rules rules = firstRules();
     int volume = 60;       // percent
     bool prediction = true; // show what the current placement and the best placement would do
     bool ghost = true;      // show where the pair will land
@@ -70,14 +76,18 @@ struct Settings {
     // opponent of a person, and one of two AIs that are watched; aiStyle1: the 1P side when two AIs are watched.
     int aiStyle = 0, aiStyle1 = 0;
     // The stored normal level for each seat. Quiet AI is always Lv36.
-    int aiLevel = juraic::ai::DEFAULT_LEVEL, aiLevel1 = juraic::ai::DEFAULT_LEVEL;
+    int aiLevel = juraic::ai::LAST_LEVEL, aiLevel1 = juraic::ai::LAST_LEVEL;
     // With Rules::cancel the levels from LEVEL_EX_FROM up come twice (play/level_ex.h): 1 = the seat plays the "Ex" of
     // its level - the way to a placement that is over soonest among the buttons of every frame (ai/agent.h,
     // PlacementAgent::fastestWays: a pair moved on the ground before it locks, turns that push the pair aside) -,
     // 0 = the level as it is, the straight way. No part without the cancel or below that level. aiEx: the 2P side,
     // aiEx1: the 1P side when two AIs are watched. The screens change it together with the level (Lv 36 → Lv 36Ex).
     // 2 and 3 with the last level: Lv50 and Lv51; where it cannot play, the seat plays the Ex of the last level.
-    int aiEx = 0, aiEx1 = 0;
+    int aiEx = LAST_AI_MARK, aiEx1 = LAST_AI_MARK;
+    // Two AIs that are watched (never against a person, nor over a network): what each seat is told beyond the screen, as the
+    // additional reads of the mode of the real game tell it. The pairs to come, the columns the next garbage falls in, and
+    // the pair in the other player's hands as it moves (Lv50 and Lv51). ...1: the 1P side.
+    int aiPairs = 0, aiPairs1 = 0, aiColumns = 0, aiColumns1 = 0, aiRival = 0, aiRival1 = 0;
     // How the buttons of a person reach the game (play/input.h). Not rules: a replay holds the
     // buttons as these have made them.
     // A match over a network, the host's side: the frames by which garbage is late (game/link.h); 0 = set by the
@@ -269,6 +279,12 @@ struct SettingsTable {
             {L"AI のレベル（観戦の 1P 側）", "aiLevel1", 1, juraic::ai::LAST_LEVEL, 1, [](Settings& x) -> int& { return x.aiLevel1; },
              [this, &s](int v) { const int net = netLevel(v, s.aiStyle1, s.aiEx1, cancel != 0); return lv50::BUILT && net ? std::wstring(netLevelText(net)) : levelText(styleLevel(v, s.aiStyle1), !s.aiStyle1 && levelEx(v, s.aiEx1 != 0, cancel != 0), s.aiStyle1 != 0); }},
             {L"AI の Ex（観戦の 1P 側）", "aiEx1", 0, LAST_AI_MARK, 1, [](Settings& x) -> int& { return x.aiEx1; }, onOff},
+            {L"観戦：1P 側に先の組を全部見せる", "aiPairs1", 0, 1, 1, [](Settings& x) -> int& { return x.aiPairs1; }, onOff},
+            {L"観戦：1P 側に次のおじゃまの列を見せる", "aiColumns1", 0, 1, 1, [](Settings& x) -> int& { return x.aiColumns1; }, onOff},
+            {L"観戦：1P 側に相手の操作を見せる", "aiRival1", 0, 1, 1, [](Settings& x) -> int& { return x.aiRival1; }, onOff},
+            {L"観戦：2P 側に先の組を全部見せる", "aiPairs", 0, 1, 1, [](Settings& x) -> int& { return x.aiPairs; }, onOff},
+            {L"観戦：2P 側に次のおじゃまの列を見せる", "aiColumns", 0, 1, 1, [](Settings& x) -> int& { return x.aiColumns; }, onOff},
+            {L"観戦：2P 側に相手の操作を見せる", "aiRival", 0, 1, 1, [](Settings& x) -> int& { return x.aiRival; }, onOff},
             // (the pictures: one for each field and one for the rest of the screen; toko's field is the first player's)
             {L"背景（1P 側のフィールド）", PICTURE_KEYS[PICTURE_FIELD1], 0, int(s.backgroundFiles[PICTURE_FIELD1].size()), 1, [](Settings& x) -> int& { return x.background[PICTURE_FIELD1]; }, picture(PICTURE_FIELD1)},
             {L"背景（2P 側のフィールド）", PICTURE_KEYS[PICTURE_FIELD2], 0, int(s.backgroundFiles[PICTURE_FIELD2].size()), 1, [](Settings& x) -> int& { return x.background[PICTURE_FIELD2]; }, picture(PICTURE_FIELD2)},
@@ -287,7 +303,8 @@ struct SettingsTable {
                     if (item.key == key) item.section = section;
         };
         in(SEC_CONTROLS, {"preInput", "cancel", "diagonal", "quickDrop"});
-        in(SEC_AI, {"aiAuto", "aiLead", "aiBudget", "aiThreads", "aiWidth", "aiDepth", "aiQueues", "aiBuildHold", "aiRouteTables", "aiReadCaches", "aiLevel", "aiLevel1"});
+        in(SEC_AI, {"aiAuto", "aiLead", "aiBudget", "aiThreads", "aiWidth", "aiDepth", "aiQueues", "aiBuildHold", "aiRouteTables", "aiReadCaches", "aiLevel", "aiLevel1",
+                    "aiPairs1", "aiColumns1", "aiRival1", "aiPairs", "aiColumns", "aiRival"});
         in(SETTING_SECTIONS, {"aiStyle", "aiStyle1", "aiEx", "aiEx1"}); // (on no part of the screen: kept in the settings file, changed by the rows of the levels)
         for (SettingItem& item : items) {
             if (item.key == "aiLevel" || item.key == "aiLevel1")
@@ -439,9 +456,11 @@ inline int removeCutShortSaves(const std::filesystem::path& path,
 
 inline void loadSettings(const std::filesystem::path& path, Settings& s,
                          const std::function<void(const std::string&, size_t)>& readExtra = {}) {
-    SettingsTable table(s);
     std::ifstream in(path);
     std::string line;
+    // What a file written before does not name is as it was then: no cancels, and the level as it is.
+    if (in && in.peek() != std::ifstream::traits_type::eof()) s.rules.cancel = false, s.aiEx = s.aiEx1 = 0;
+    SettingsTable table(s);
     bool pictureNamed[PICTURE_PLACES]{}, musicNamed[MUSIC_SCENES]{};
     std::wstring picture[PICTURE_PLACES], music[MUSIC_SCENES];
     while (std::getline(in, line)) {
