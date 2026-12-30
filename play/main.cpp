@@ -928,6 +928,9 @@ struct App {
     bool checkLocalLevels(const std::filesystem::path& folder) {
         if (!std::filesystem::create_directory(folder)) return false;
         std::ofstream report(folder / "results.txt");
+        for (int level : {50, 51}) readNet(level); // (from the folder of the program, before that of the files is another)
+        for (const auto& task : reading)
+            if (task.valid()) task.wait();
         const auto press = [&](Nav key) {
             const auto frame = [&](unsigned bits) {
                 selfNav = bits;
@@ -1006,6 +1009,50 @@ struct App {
             if (!bot || bot->fastestWays != fastest || bot->exFlip != flip) return false;
             report << (rematch ? "local rematch" : "settings") << " seat " << seat + 1 << " Lv" << level << (quiet ? " quiet" : ex ? "Ex" : "") << " saved, reloaded, active\n";
         }
+        // Lv50 and Lv51 as well: each chosen from the other, in the settings and anew after a match, is the AI that sits down.
+        if (lv50::BUILT) for (int rematch : {0, 1}) for (int seat : {0, 1}) for (int level : {50, 51}) {
+            userDirectory = folder / ("net-" + std::to_string(rematch) + "-" + std::to_string(seat) + "-" + std::to_string(level));
+            if (!std::filesystem::create_directory(userDirectory)) return false;
+            settings = Settings{};
+            (seat ? settings.aiEx : settings.aiEx1) = level == 50 ? 3 : 2;
+            const auto seated = [&](int wanted) {
+                return versus.agent[seat] && versus.lv50Missing[seat].empty() && versus.seatLog[seat].name == "lv" + std::to_string(wanted);
+            };
+            const int direction = level == 50 ? -1 : 1;
+            if (rematch) {
+                enter(seat ? MENU_VS_AI : MENU_WATCH);
+                if (!seated(level == 50 ? 51 : 50)) return false;
+                versus.state = Versus::MatchEnd;
+                const RectF box = pickBox(seat, direction > 0 ? 2 : 0);
+                clickX = mouseX = (box.left + box.right) / 2, clickY = mouseY = (box.top + box.bottom) / 2;
+                mouseDown = clicked = true;
+                updateVersus();
+                mouseDown = clicked = false;
+                updateVersus();
+                if (seatNetLevel(settings, seat) != level || seatLevelText(settings, seat) != netLevelText(level)) return false;
+                press(NAV_OK);
+                if (versus.state == Versus::MatchEnd || !seated(level)) return false;
+            } else {
+                settingInside = false, settingSection = SEC_RULES;
+                enter(MENU_SETTINGS);
+                for (int i = 0; settingSection != SEC_AI && i < SETTING_SECTIONS; ++i) press(NAV_DOWN);
+                press(NAV_OK);
+                SettingsTable table(settings);
+                const std::string key = seat ? "aiLevel" : "aiLevel1";
+                for (size_t i = 0; i < table.items.size() && table.items.at(settingIndex).key != key; ++i) press(NAV_DOWN);
+                press(direction > 0 ? NAV_RIGHT : NAV_LEFT);
+                SettingsTable now(settings);
+                if (seatNetLevel(settings, seat) != level || now.items.at(settingIndex).show(ai::LAST_LEVEL) != netLevelText(level)) return false;
+                press(NAV_OK), press(NAV_BACK);
+            }
+            settings = Settings{};
+            loadAll();
+            if (seatNetLevel(settings, seat) != level || seatNetLevel(settings, 1 - seat) != 51) return false;
+            enter(seat ? MENU_VS_AI : MENU_WATCH);
+            if (!seated(level)) return false;
+            report << (rematch ? "local rematch" : "settings") << " seat " << seat + 1 << " Lv" << level << " saved, reloaded, active\n";
+        }
+        versus.leave();
         return bool(report.flush());
     }
 
@@ -1148,9 +1195,13 @@ struct App {
 #endif
     // The real game's window found by itself (RealGameMode::autoRead): the window of the real game's build, at once;
     // otherwise it is looked for until it is there (chooseRealGame). A window read is confirmed or let go.
+    long long lookedForGameAt = -1; // the frame a window was last looked for in
     void findRealGame() {
         RealGameMode& m = realGame;
         if (m.reading == RealGameMode::Reading::Off) {
+            // (one that could not be read is not tried again in every frame)
+            if (lookedForGameAt >= 0 && uiFrame - lookedForGameAt < 60 && uiFrame >= lookedForGameAt) return;
+            lookedForGameAt = uiFrame;
             const HWND w = findVerifiedGameWindow();
             if (w && w != m.notTheGame) {
                 beginReading(w,false);
@@ -3346,7 +3397,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     int caseArgc = 0;
     wchar_t** caseArgs = CommandLineToArgvW(GetCommandLineW(), &caseArgc);
     if (caseArgs && caseArgc == 3 && std::wstring_view(caseArgs[1]) == L"--check-local-levels") {
-        const bool good = std::make_unique<App>()->checkLocalLevels(caseArgs[2]);
+        wchar_t self[MAX_PATH];
+        GetModuleFileNameW(nullptr, self, MAX_PATH);
+        auto app = std::make_unique<App>();
+        app->dataDirectory = std::filesystem::path(self).parent_path();
+        const bool good = app->checkLocalLevels(caseArgs[2]);
+        app.reset();
         LocalFree(caseArgs);
         return good ? 0 : 1;
     }

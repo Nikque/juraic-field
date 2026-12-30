@@ -152,6 +152,27 @@ static void testSettingsFile() {
     read = Settings{};
     loadSettings(file, read);
     check(read.rules.cancel && netLevel(read.aiLevel, read.aiStyle, read.aiEx, read.rules.cancel) == 50 && !read.aiEx1, "an INI does not keep Lv50");
+    // The defaults of a version before 1.1, written by it and never changed, go over to those of a new installation, once.
+    const std::string before = "cancel=0\naiStyle=0\naiLevel=39\naiEx=0\naiStyle1=0\naiLevel1=39\naiEx1=0\n";
+    const auto after = [&](const std::string& text) {
+        std::ofstream(file, std::ios::binary) << text;
+        Settings s;
+        loadSettings(file, s);
+        return s;
+    };
+    const auto lv51 = [](const Settings& s) {
+        return s.rules.cancel && netLevel(s.aiLevel, s.aiStyle, s.aiEx, s.rules.cancel) == 51 && netLevel(s.aiLevel1, s.aiStyle1, s.aiEx1, s.rules.cancel) == 51;
+    };
+    Settings moved = after("volume=35\n" + before);
+    check(lv51(moved) && moved.volume == 35, "an INI with the defaults of 1.01 does not go over to Lv51");
+    for (const char* chosen : {"aiLevel=38\n", "aiLevel1=12\n", "aiEx=1\n", "aiStyle=1\naiLevel=36\n", "cancel=1\n"})
+        check(!lv51(after(before + chosen)), std::string("an INI of 1.01 with a choice of its own is changed: ") + chosen);
+    // ... and Lv39 without the cancels, chosen in this version, stays so.
+    moved.rules.cancel = false, moved.aiEx = moved.aiEx1 = 0;
+    check(saveSettings(file, moved), "the settings could not be saved");
+    Settings again;
+    loadSettings(file, again);
+    check(!again.rules.cancel && again.aiLevel == 39 && again.aiLevel1 == 39 && !again.aiEx && !again.aiEx1, "Lv39 chosen in this version does not stay");
 }
 
 // What a watched AI may be told (Settings::aiPairs, aiColumns): the columns told before a drop are those it falls in, and the

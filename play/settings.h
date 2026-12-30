@@ -454,6 +454,9 @@ inline int removeCutShortSaves(const std::filesystem::path& path,
     return removed;
 }
 
+// The first line of a settings file, since 1.1: which version's defaults it began with.
+inline constexpr std::string_view SETTINGS_BEGAN = "defaultsOf";
+
 inline void loadSettings(const std::filesystem::path& path, Settings& s,
                          const std::function<void(const std::string&, size_t)>& readExtra = {}) {
     std::ifstream in(path);
@@ -461,6 +464,7 @@ inline void loadSettings(const std::filesystem::path& path, Settings& s,
     // What a file written before does not name is as it was then: no cancels, and the level as it is.
     if (in && in.peek() != std::ifstream::traits_type::eof()) s.rules.cancel = false, s.aiEx = s.aiEx1 = 0;
     SettingsTable table(s);
+    bool began = false, levelNamed[2]{}, cancelNamed = false;
     bool pictureNamed[PICTURE_PLACES]{}, musicNamed[MUSIC_SCENES]{};
     std::wstring picture[PICTURE_PLACES], music[MUSIC_SCENES];
     while (std::getline(in, line)) {
@@ -471,6 +475,9 @@ inline void loadSettings(const std::filesystem::path& path, Settings& s,
             if (line.substr(0, eq) == std::string(PICTURE_KEYS[k]) + "File") pictureNamed[k] = true, picture[k] = fromUtf8(line.substr(eq + 1));
         for (int k = 0; k < MUSIC_SCENES; ++k)
             if (line.substr(0, eq) == std::string(MUSIC_KEYS[k]) + "File") musicNamed[k] = true, music[k] = fromUtf8(line.substr(eq + 1));
+        const std::string_view key = std::string_view(line).substr(0, eq);
+        began |= key == SETTINGS_BEGAN;
+        levelNamed[0] |= key == "aiLevel1", levelNamed[1] |= key == "aiLevel", cancelNamed |= key == "cancel";
         setByText(table, s, line);
         if (readExtra) readExtra(line, eq);
     }
@@ -480,6 +487,14 @@ inline void loadSettings(const std::filesystem::path& path, Settings& s,
     for (int k = 0; k < MUSIC_SCENES; ++k)
         if (musicNamed[k]) s.bgm[k] = placeOf(s.bgmFiles[k], music[k]);
     table.apply(s);
+    // A version before 1.1 wrote its defaults into the file as well (Lv39 for both seats, without the cancels): a file in which
+    // none of them was ever changed goes over to those of a new installation, once. Anything chosen otherwise stays.
+    if (!began && levelNamed[0] && levelNamed[1] && cancelNamed && !s.rules.cancel && s.aiLevel == 39 && s.aiLevel1 == 39 &&
+        !s.aiStyle && !s.aiStyle1 && !s.aiEx && !s.aiEx1) {
+        const Settings first;
+        s.rules.cancel = first.rules.cancel;
+        s.aiLevel = first.aiLevel, s.aiLevel1 = first.aiLevel1, s.aiEx = first.aiEx, s.aiEx1 = first.aiEx1;
+    }
 }
 
 inline bool saveSettings(const std::filesystem::path& path, Settings& s,
@@ -504,6 +519,7 @@ inline bool saveSettings(const std::filesystem::path& path, Settings& s,
     const auto temporary = staging / "settings";
     SettingsTable table(s);
     std::ofstream out(temporary);
+    out << SETTINGS_BEGAN << "=1.1\n";
     for (auto& item : table.items) out << item.key << '=' << item.value(s) << '\n';
     for (int k = 0; k < PICTURE_PLACES; ++k) out << PICTURE_KEYS[k] << "File=" << toUtf8(s.backgroundName[k]) << '\n';
     for (int k = 0; k < MUSIC_SCENES; ++k) out << MUSIC_KEYS[k] << "File=" << toUtf8(s.bgmName[k]) << '\n';
