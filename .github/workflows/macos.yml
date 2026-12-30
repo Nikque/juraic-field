@@ -71,7 +71,7 @@ jobs:
         run: |
           set -e
           # Current settings and the four corresponding Windows reference checksums.
-          common="--pairs 20 --threads 8 --seed 71 --param beamWidth=40 --param beamDepth=10 --param beamQueues=3"
+          common="--pairs 20 --threads 8 --seed 71 --set cancel=0 --param beamWidth=40 --param beamDepth=10 --param beamQueues=3"
           old=""
           for p in evFireHeight=300 x3PokeGain=75 xWildChance=0 xWildEvery=2 x3PokeNet=0 x3PokeFrom=0 x3KeepMain=85 x3Crowd=1000; do old="$old --param-b $p"; done
           check() {
