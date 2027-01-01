@@ -148,6 +148,9 @@ enum class Priority { Idle, Lowest, BelowNormal, Normal, AboveNormal };
 
 struct Config {
     std::shared_ptr<Evaluator> evaluator;
+    std::shared_ptr<Evaluator> farEvaluator;
+    std::function<std::shared_ptr<Evaluator>()> loadFar;
+    const std::atomic<bool>* farReady = nullptr;
     int threads = 8;           // 葉の計算の本数（考えるスレッドも数に入る。0：evaluator をそのまま使い、置き場・優先度は考えるスレッドだけ）
     SearchParams params;       // simulations は使わない（batch が束の大きさ）。params.threads が2以上なら、葉でなく木を分けて読む（上の threads は使わない）
     tree::Extra extra;         // deadline は使わない（下の deadlineMillis）
@@ -268,12 +271,64 @@ private:
 };
 
 // ---- 部屋 -----------------------------------------------------------------------------------------------------------
+class PairEvaluator final : public Evaluator, public crew::Sharing {
+    std::shared_ptr<Evaluator> normal_;
+    std::shared_ptr<Evaluator> far_;
+    Evaluator* current_;
+    std::function<std::shared_ptr<Evaluator>()> loadFar_;
+    int threads_ = 0;
+public:
+    explicit PairEvaluator(const Config& config)
+        : normal_(config.evaluator), far_(config.farEvaluator), current_(normal_.get()), loadFar_(config.loadFar) {}
+    enum class Choice { Same, Changed, Missing }; // Missing：専用の重みを渡せない（使う重みは前のまま）
+    Choice select(bool shown) {
+        if (shown && !far_ && loadFar_) {
+            try {
+                far_ = loadFar_();
+            } catch (const std::exception&) { // （メモリーが足りない時など。無い時と同じに扱い、次に要る時にもう一度試す）
+            }
+        }
+        if (shown && !far_) return Choice::Missing;
+        Evaluator* next = shown ? far_.get() : normal_.get();
+        if (next == current_) return Choice::Same;
+        if (threads_) lend(next);
+        current_ = next;
+        return Choice::Changed;
+    }
+    void eval(const Feat* in, int n, Eval* out) override { current_->eval(in, n, out); }
+    const char* name() const override { return current_->name(); }
+    void share(int threads) override {
+        threads_ = threads;
+        lend(current_); // （もう片方の分は、替える時に用意させる）
+    }
+
+private:
+    // 全員で共有する覚えを用意させる。速さのためだけの物なので、メモリーが足りなければ無いまま続ける。
+    void lend(Evaluator* model) {
+        try {
+            if (auto* shared = dynamic_cast<crew::Sharing*>(model)) shared->share(threads_);
+        } catch (const std::bad_alloc&) {
+        }
+    }
+};
+
 class ThinkRoom {
 public:
     explicit ThinkRoom(Config config) : config_(std::move(config)), placer_(std::make_shared<Placer>()) {
         static std::atomic<uint64_t> rooms{0};
+#if defined(_WIN32)
+        if (config_.params.threads == 1 && config_.threads == 1 && config_.priority == Priority::BelowNormal) {
+            DWORD_PTR allowed = 0, system = 0;
+            if (GetProcessAffinityMask(GetCurrentProcess(), &allowed, &system) && allowed && !(allowed & (allowed - 1)))
+                config_.priority = Priority::Normal;
+        }
+#endif
         placer_->owner = ++rooms, placer_->priority = config_.priority, placer_->cpus = config_.cpus;
         config_.extra.deadline = 0;
+        if (config_.farEvaluator || config_.loadFar) {
+            models_ = std::make_shared<PairEvaluator>(config_);
+            config_.evaluator = models_;
+        }
         if (config_.params.threads > 1)
             placer_->yielding = true, evaluator_ = std::make_shared<PlacedEvaluator>(config_.evaluator, placer_);
         else if (config_.threads > 0)
@@ -347,6 +402,9 @@ public:
     bool idle() const { return failed_.load() || (idle_.load() && seen_.load() == signal_.load()); }
     // 考えるスレッドが始められなかった、または続けられなくなった（ゲーム操作の側は落とさない）。
     bool failed() const { return failed_.load(); }
+    // 先の組を見る重みを渡せなかったので、その根は読んでいない（呼ぶ側は、先の組を見せない根を渡し直す）。askFar で消える。
+    bool farMissing() const { return farMissing_.load(std::memory_order_relaxed); }
+    void askFar() { farMissing_.store(false, std::memory_order_relaxed); }
     bool waitIdle(int millis) const {
         for (const auto until = Clock::now() + std::chrono::milliseconds(millis); !idle();) {
             if (Clock::now() >= until) return false;
@@ -380,7 +438,7 @@ private:
             x.order[1] != y.order[1] || x.held != y.held || x.loose != y.loose || y.d.frame < x.d.frame || y.d.state != x.d.state || x.d.nextGarbageOrder != y.d.nextGarbageOrder || x.d.columns != y.d.columns)
             return false;
         const int other = 1 - a.root.seat;
-        if (env::unseen(x, other) || env::unseen(y, other)) return false;
+        if (x.farShown != y.farShown || env::unseen(x, other) || env::unseen(y, other)) return false;
         const auto pairs = [](const Pair& p, const Pair& q) { return p.axis == q.axis && p.child == q.child; };
         if (!std::equal(a.pairs.begin(), a.pairs.end(), b.pairs.begin(), b.pairs.end(), pairs)) return false;
         const auto points = [](const Scoring& p, const Scoring& q) { return p.score == q.score && p.pool == q.pool && p.allClear == q.allClear; };
@@ -461,6 +519,15 @@ private:
             return true;
         }
         return false;
+    }
+
+    // この根を読む重みに替える（違う重みで育てた木は消す）。偽：その重みが無い。
+    bool modelFor(Search& search, const Job& job) {
+        using Choice = PairEvaluator::Choice;
+        const Choice got = models_ ? models_->select(job.root.world.farShown) : Choice::Same;
+        if (got == Choice::Changed) search.clear();
+        if (got == Choice::Missing) farMissing_.store(true, std::memory_order_relaxed);
+        return got != Choice::Missing;
     }
 
     // いまの根の控えを作って書く。
@@ -611,7 +678,11 @@ public:
             }
             try {
                 const bool late = config_.deadlineMillis > 0 && Clock::now() >= job->posted + std::chrono::microseconds(int64_t(config_.deadlineMillis * 1000));
-                if (!prepared) { // 根を受ける（Search::decide の始めと同じ）
+                if (!prepared && !modelFor(search, *job)) {
+                    finished = true;
+                    publish(m, *job, answer, FINISHED | ERRORED);
+                    calm();
+                } else if (!prepared) { // 根を受ける（Search::decide の始めと同じ）
                     m.count = Decision{};
                     const bool playing = m.prepare(job->root, search.params);
                     prepared = true;
@@ -692,6 +763,7 @@ public:
 private:
     Config config_;
     std::shared_ptr<Placer> placer_;
+    std::shared_ptr<PairEvaluator> models_;
     std::shared_ptr<Evaluator> evaluator_;
 
     // 操作スレッドだけが触る
@@ -706,6 +778,7 @@ private:
     std::function<void()> giveUp_; // ぶつかって待っている試行をやめる（持ち主だけが入れて、呼ぶ）
     crew::Alarm alarm_{[this] { return called() && (giveUp_(), true); }}; // 持ち主が手伝いを待って眠っている間も、次の根などで起こす
     std::atomic<bool> raised_{false}; // 受け取る1本の優先度を上げてある（urgent・calm）
+    std::atomic<bool> farMissing_{false};
     std::atomic<uint32_t> front_{0};
     Slot slot_[2];
     std::atomic<uint64_t> posts_{0}, taken_{0}, batches_{0}, trials_{0}, errors_{0}, clears_{0}, rests_{0}, kept_{0};

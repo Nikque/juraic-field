@@ -355,7 +355,7 @@ struct Engine {
     virtual void eval(const Feat* in, int n, Eval* out, Sight* sight) = 0; // sight：空でなければ、火力の口も計算する（口のある重みだけ）
     virtual Counts counts() = 0;
 #ifdef LV50_LEND_PROBE
-    virtual bool hasIdle() const = 0;
+    virtual int workspaces() const = 0; // スレッドごとの置き場の数（計算していない時に呼ぶ）
 #endif
     virtual int colours() const = 0; // 4色で同じ重みの幹の、色1つの面の数（0：普通の幹）
     virtual void share(int threads) = 0;                // 盤の覚えを、全部のスレッドで共有する物も持つ（2回目からは何もしない）
@@ -861,7 +861,7 @@ public:
     lnet::Isa isa() const { return isa_; }
     lnet::Counts counts() const { return engine_->counts(); }
 #ifdef LV50_LEND_PROBE
-    bool hasIdle() const { return engine_->hasIdle(); }
+    int workspaces() const { return engine_->workspaces(); }
 #endif
     int colours() const { return engine_->colours(); }
 

@@ -81,9 +81,10 @@ void walks(const Setup& setup) {
         const PlaceResult r = juraic::place(settled, placement(id), Pair{GARBAGE, GARBAGE});
         const int64_t over = S + played - 1 + (r.split ? route.lockToCheck(r.split, r.lockY) : route.landAfterLock(restedFrames(p, route)) + route.checkFrames);
         for (const env::InHand& hand : hands) {
-            const int64_t check = reach.check(hand, id);
+            bool miss = false;
+            const int64_t check = reach.check(hand, id, &miss);
             ++seen, exact += check == over, floating += env::floatingColumns(field) != 0;
-            CHECK(check > 0 && check <= over);
+            CHECK(check > 0 && check <= over && !miss);
             if (hand.moved && hand.input.value_or(0)) {
                 auto unknown = hand;
                 unknown.input.reset();
@@ -147,6 +148,21 @@ struct Trees {
     }
     template <class Impl> void go(Impl& m) {
         order(m);
+        const Setup& rules = setup;
+        Pair future[10];
+        for (auto& p : future) p = {Cell(1), Cell(2)};
+        World w = startWorld(rules, future, 10, 1);
+        CHECK(advance(w) & 1);
+        w.beyond = true;
+        const View normal = view(w, 0);
+        w.farShown = true;
+        const View shown = view(w, 0);
+        CHECK(shown.bandCount == normal.bandCount && shown.band[7].axis != EMPTY && normal.band[7].axis == EMPTY);
+        CHECK(m.keyOf(shown) != m.keyOf(normal));
+        future[7] = {Cell(3), Cell(4)};
+        CHECK(m.keyOf(shown) != m.keyOf(view(w, 0)));
+        w.farShown = false;
+        CHECK(m.keyOf(normal) == m.keyOf(view(w, 0)));
         Rng rng(3, 0x6E6F78);
         SearchParams params;
         params.tableBits = 8;
@@ -174,6 +190,10 @@ struct Trees {
             for (int k = 0; k < 3; ++k) lates.add(0);
             CHECK(env::readRival(reach, d.player[1].field, setup, hand, NOW - gone, 0, NOW, pairs[0].axis == pairs[0].child, lates, now));
             root.rivalNow = now;
+            const int slack = std::exchange(m.extra.slack, 0);
+            CHECK(m.prepare(root, params) && m.rivalNow.has_value());
+            m.leave();
+            m.extra.slack = slack;
             CHECK(m.prepare(root, params));
             double sum = 0;
             const auto& node = m.table[m.rival];
@@ -213,6 +233,53 @@ struct Trees {
         m.leave();
         std::printf("first moves %ld, later than from the appearance on %ld\n", moves, later);
         CHECK(moves > 500 && later > 100 && later < moves);
+
+        // Unreachable placements are flagged in RivalNow::gone (for twins, only when BOTH orientations are unreachable),
+        // excluded from rivalMask when at least one open move remains, and kept if every open move is flagged.
+        {
+            GameField wall;
+            // Column 3 filled to height 11 (a pair that has just appeared still passes over it) so a pair fallen down on the left (x=0, y=2) cannot cross to cols 4..5.
+            for (int y = 0; y < 11; ++y) detail::putCell(wall, 3, y, GARBAGE);
+            env::RivalReach reach;
+            env::Lates lates;
+            env::InHand hand;
+            hand.pose = spawnPair(setup.timing);
+            hand.pose.x = 0, hand.pose.y = 2, hand.pose.upper = false, hand.pose.dir = UP;
+            hand.at = 2020;
+            RivalNow nonTwin{}, twin{};
+            CHECK(env::readRival(reach, wall, setup, hand, 2000, 0, 2020, false, lates, nonTwin));
+            CHECK(env::readRival(reach, wall, setup, hand, 2000, 0, 2020, true, lates, twin));
+            const int farRight = placementId({5, UP});
+            const int nearLeft = placementId({0, UP});
+            CHECK((nonTwin.gone >> farRight & 1) != 0);
+            CHECK((nonTwin.gone >> nearLeft & 1) == 0);
+            CHECK((twin.gone >> farRight & 1) != 0 && (twin.gone >> (farRight + 11) & 1) != 0);
+            CHECK((twin.gone >> nearLeft & 1) == 0);
+            // Prepare with partial gone: farRight must be excluded from rivalMask, nearLeft stays.
+            ai::Duel d;
+            d.rules = &setup.rules, d.timing = &setup.timing, d.frame = 2021;
+            Pair pairs[4] = {{Cell(1), Cell(2)}, {Cell(1), Cell(2)}, {Cell(3), Cell(4)}, {Cell(3), Cell(4)}};
+            d.player[0].phase = d.player[1].phase = ai::DuelPhase::Control;
+            d.player[0].spawnFrame = 2020, d.player[1].spawnFrame = 2000;
+            d.player[0].nextPair = d.player[1].nextPair = 1;
+            d.player[1].field = wall;
+            const InAir air[2] = {{2020, 0}, {2000, 0}};
+            Root root;
+            root.world = worldFromDuel(setup, d, pairs, 4, 1, air), root.seat = 0, root.rivalInAir = true;
+            root.rivalNow = nonTwin;
+            CHECK(m.prepare(root, params));
+            CHECK((m.rivalMask >> farRight & 1) == 0 && (m.rivalMask >> nearLeft & 1) != 0);
+            m.leave();
+            // If every move is flagged gone, rivalMask must NOT become empty.
+            RivalNow allGone = nonTwin;
+            allGone.gone = (1u << PLACEMENTS) - 1;
+            root.rivalNow = allGone;
+            CHECK(m.prepare(root, params));
+            const auto& rnode = m.table[m.rival];
+            const uint32_t open = rnode.open ? rnode.open : rnode.legal;
+            CHECK((open & m.rivalMask) != 0);
+            m.leave();
+        }
     }
 };
 template <auto M> struct Open {

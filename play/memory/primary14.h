@@ -696,9 +696,12 @@ inline std::optional<PrimarySeat14> readPrimarySeat14(const PrimaryBinding14& bi
             out.trayKnown = true, out.trayChain = account[0] == 1, out.trayFlying = int(account[1]), out.trayPending = int(account[2]), out.trayConfirmed = int(account[3]);
     }
     std::array<juraic::Pair, LISTED14> listed{};
-    const bool listedRead = pairs && before->operating && primaryListedPairs14.load(std::memory_order_relaxed) &&
-                            int((*pairs)[0].axis) == before->currentColors[0] && int((*pairs)[0].child) == before->currentColors[1] &&
-                            readListedPairs14(binding.context, b.player, read, int(before->lockedPairs), *pairs, int(before->lockedPairs) + 3, listed);
+    const bool listedOperating = pairs && before->operating &&
+                                 int((*pairs)[0].axis) == before->currentColors[0] && int((*pairs)[0].child) == before->currentColors[1];
+    const bool listedOpening = pairs && !before->operating && !before->lockedPairs;
+    const bool listedRead = primaryListedPairs14.load(std::memory_order_relaxed) && (listedOperating || listedOpening) &&
+                            readListedPairs14(binding.context, b.player, read, listedOpening ? 0 : int(before->lockedPairs), *pairs,
+                                              (listedOpening ? 0 : int(before->lockedPairs)) + 3, listed);
     out.score = readPrimaryScore14(binding.context, b.player, before->owner.operate, read);
     const auto cursorAfter = readCursor();
     if (inputBefore && primaryInputSeat14.load(std::memory_order_relaxed) == seat && readPrimaryInput14(binding.context, b.player, seat, read) == inputBefore)
@@ -720,7 +723,8 @@ inline std::optional<PrimarySeat14> readPrimarySeat14(const PrimaryBinding14& bi
     // (the first record is the pair in play: a window that shows another is on its way or belongs to another pair)
     if (pairs && !after->operating) out.window = *pairs, out.windowKnown = true;
     else if (pairs && int((*pairs)[0].axis) == after->currentColors[0] && int((*pairs)[0].child) == after->currentColors[1]) out.pairs = *pairs, out.pairsKnown = true;
-    if (out.pairsKnown && listedRead) out.listedKnown = true, out.listed = listed;
+    if ((out.pairsKnown || (out.windowKnown && !after->operating && !after->lockedPairs)) && listedRead)
+        out.listedKnown = true, out.listed = listed;
     return out;
 }
 

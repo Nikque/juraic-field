@@ -61,6 +61,7 @@ struct World {
     // 追加の読み取りが入の時だけ（切の時は、どれも空のまま）。
     bool knownOrder = false; // 網でも分かっている列を使う
     bool beyond = false;              // known が窓より先まである。木の中では本物の組で進め、網と鍵には窓までしか見せない
+    bool farShown = false; // beyond の時、窓の先の組（帯の8組まで）を網と鍵にも見せる。先の組を見て学んだ重みだけに使う
     std::optional<std::array<uint8_t, W>> order[2]; // その席に次に降る端数のおじゃまの列の順。redraw でも消さない
     int8_t held = -1; // この席の空中の組は、確かめの少し前まで手元に見えている（env::heldWay）。-1：両席とも、道の表の固定のとおり
     int16_t loose = 0; // 席 held がまだ次の組を持っていない時：その組が出たのは、World が出すフレームより何フレーム早い事があり得るか（標本で見る相手の時刻の幅）
@@ -122,7 +123,8 @@ struct View {
     int behind = 0;   // 相手の組が最後に手元に見えていたのは、S の何フレーム前か（net/search.h の Root::rivalBehind。根だけ）
 };
 // 前提：seat は操作中で、その組はちょうど今（w.d.frame − 1）出た。両席が同時に出た時、相手は「操作中・置く前」に見える。
-View view(const World& w, int seat);
+// ahead：窓の先の組（View::ahead）も写す。木の途中の節は使わないので、偽でよい。
+View view(const World& w, int seat, bool ahead = true);
 
 // 木の鍵：View の中の意味のある値だけの128ビットの要約。S そのものは入れず、時刻は S からの差で入れる
 // （レートが変わるまでのフレームは入る）。見えない物が違うだけの World からは必ず同じ鍵になる。

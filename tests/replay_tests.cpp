@@ -6,6 +6,7 @@
 //   - a file that ends in the middle of a line or of a round is refused
 // The files are written into the folder "replay-tests" of the directory the test runs in; nothing is deleted.
 #include "../play/replay.h"
+#include <cmath>
 #include <fstream>
 #include <iostream>
 #include <stdexcept>
@@ -98,6 +99,27 @@ int main() {
             check(!reads("bad-buttons.jfreplay", practice + "\n" + invalid + "\nEND\n"),
                   std::string("malformed buttons were read: ") + invalid);
 
+        // The rounds and sets to win: up to 200; a file that says more is read as 200. A replay and a settings file of a
+        // version that stopped at 99 are read as before.
+        for (const auto& [said, want] : {std::pair{1, 1}, std::pair{99, 99}, std::pair{100, 100}, std::pair{200, 200}, std::pair{201, 200}}) {
+            const std::string text = "winsNeeded=" + std::to_string(said) + "\nsetsNeeded=" + std::to_string(said) + "\n";
+            check(reads("wins.jfreplay", one + "players 2\n" + text + round, &r) && r.settings.rules.winsNeeded == want && r.settings.rules.setsNeeded == want,
+                  "a replay that says " + std::to_string(said) + " rounds and sets to win was read as " + std::to_string(r.settings.rules.winsNeeded) + " and " + std::to_string(r.settings.rules.setsNeeded));
+            Settings s;
+            loadSettings(written("wins.settings", text), s);
+            check(s.rules.winsNeeded == want && s.rules.setsNeeded == want, "a settings file that says " + std::to_string(said) + " rounds and sets to win was not read so");
+        }
+        {
+            Replay made, back;
+            made.players = 2, made.settings.rules.winsNeeded = made.settings.rules.setsNeeded = MOST_WINS;
+            RoundLog log;
+            log.frames = {0, 0, 0};
+            made.rounds.push_back(log);
+            const std::filesystem::path path = written("saved-most.jfreplay", "");
+            check(saveReplay(path, made) && loadReplay(path, back) && back.settings.rules.winsNeeded == 200 && back.settings.rules.setsNeeded == 200,
+                  "a match to 200 rounds and 200 sets was not read back");
+        }
+
         // What the game writes is what it reads: both kinds.
         for (const int delay : {0, 7}) {
             Replay made;
@@ -112,6 +134,48 @@ int main() {
             check(back.players == 2 && back.linkDelay == delay && back.rounds.size() == 2 && back.rounds[1].seed == 4242 && back.rounds[1].frames == log.frames,
                   "a replay read back is not the one that was written (delay " + std::to_string(delay) + ")");
         }
+        // The win chances of a seat: read back as they were written. What they are written with holds nothing a version
+        // that does not know them takes for anything of its own: such a version plays the replay without them.
+        {
+            Replay made, back;
+            made.players = 2;
+            for (int k = 0; k < 2; ++k) {
+                RoundLog log;
+                log.seed = 7 + uint64_t(k), log.frames.assign(5000, uint16_t(k));
+                log.ai[0].name = "lv51ex", log.ai[1].name = "lv51";
+                if (k == 0)
+                    for (int i = 0; i < 100; ++i) log.chance[i % 3 == 0].push_back({i * 40, float(i) / 99, 12345 + i});
+                made.rounds.push_back(log);
+            }
+            const std::filesystem::path path = written("chance.jfreplay", "");
+            check(saveReplay(path, made) && loadReplay(path, back) && back.rounds.size() == 2, "a replay with win chances was not read back");
+            for (int seat = 0; seat < 2; ++seat) {
+                const auto &was = made.rounds[0].chance[seat], &is = back.rounds[0].chance[seat];
+                check(was.size() == is.size() && back.rounds[1].chance[seat].empty() && back.rounds[0].ai[seat].name == made.rounds[0].ai[seat].name,
+                      "the win chances read back are not those of their seat and round");
+                for (size_t i = 0; i < is.size(); ++i)
+                    check(was[i].frame == is[i].frame && was[i].reads == is[i].reads && std::abs(was[i].value - is[i].value) < 0.0001f, "a win chance was read back otherwise");
+            }
+            std::ifstream in(path, std::ios::binary);
+            size_t words = 0;
+            bool inside = false;
+            for (std::string word; in >> word;) {
+                if (word == "CHANCE") inside = true;
+                if (!inside) continue;
+                ++words;
+                check(word.find('=') == std::string::npos && word != "players" && word != "link" && word != "ROUND" && word != "AI",
+                      "a version before the win chances would take a word of them for its own: " + word);
+                if (word == "CHANCEEND") inside = false;
+            }
+            check(words == 100 + 2 * 4 && !inside, "the win chances are not written as they are described: " + std::to_string(words) + " words");
+        }
+        check(reads("chance-0.jfreplay", one + "players 2\n" + round + "CHANCE 1 2\n5:5000:10 9:10000:0\nCHANCEEND\n", &r) && r.rounds[0].chance[1].size() == 2 &&
+              r.rounds[0].chance[1][0].value == 0.5f && r.rounds[0].chance[1][1].value == 1.0f && r.rounds[0].chance[0].empty(), "win chances were not read");
+        for (const char* bad : {"CHANCE 2 1\n5:5000:10\nCHANCEEND\n", "CHANCE 0 2\n5:5000:10\nCHANCEEND\n", "CHANCE 0 1\n5:5000:10\n", "CHANCE 0 1\n5:10001:10\nCHANCEEND\n",
+                                "CHANCE 0 1\n5:x:10\nCHANCEEND\n", "CHANCE 0 2\n5:1:10 4:1:10\nCHANCEEND\n", "CHANCE 0"})
+            check(!reads("chance-bad.jfreplay", one + "players 2\n" + round + bad), std::string("malformed win chances were read: ") + bad);
+        check(!reads("chance-first.jfreplay", one + "players 2\nCHANCE 0 1\n5:5000:10\nCHANCEEND\n" + round), "win chances before any round were read");
+
         std::cout << "replay tests passed: both kinds are read back; a replay of two machines without a delay a round can take, and a file that is not whole, are refused\n";
         return 0;
     } catch (const std::exception& e) {

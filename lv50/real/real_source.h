@@ -55,11 +55,18 @@ public:
     void startRound(int seat, uint64_t) override {
         wrongSeat_ = seat != real_.me();
         shownAt_ = -1, air_.pair = -1;
+        gonePair_ = -1, goneAt_ = -1, prevGone_ = confirmedGone_ = 0;
     }
     Setup setup(const ai::Observation& o) override {
         Timing t = o.timing;
         t.nextFrames = next_, t.lockWait = 1;
         return Setup::of(o.rules, t);
+    }
+    bool farReady() const override { return real_.farReady(); }
+    bool farWanted() const override { return real_.listedOn(); }
+    bool showFar(const ai::Observation& o) const override {
+        const int first = o.self().nextPair - int(o.self().phase == Phase::Control);
+        return farReady() && first >= 0 && real_.knownPairs() >= first + BAND;
     }
     void watch(const ai::Observation& o, const Setup&) override { shownAt_ = o.frame; }
     bool world(const ai::Observation& o, const Setup& setup, std::vector<Pair>& pairs, World& out) override {
@@ -104,6 +111,7 @@ public:
         if (root.rivalKnown) {
             View& v = root.rivalView = s.rival;
             v.setup = w.setup, v.pub.rules = w.d.rules, v.pub.timing = w.d.timing;
+            if (windowOnly) v.order.reset(), v.opOrder.reset(), v.columns = {};
             ++stats.rivalsKnown;
         }
         root.rivalDelay = s.delay(), root.rivalPairs = s.lateCount;
@@ -114,11 +122,22 @@ public:
     // 「相手の入力の読み取り」が入の時：相手の空中の組の、いま見えている姿から分かる事。
     bool rivalNow(RivalNow& now) override {
         const int him = 1 - real_.me();
-        if (air_.pair < 0 || play::realgame::primaryInputSeat14.load(std::memory_order_relaxed) != him) return false;
+        if (air_.pair < 0 || play::realgame::primaryInputSeat14.load(std::memory_order_relaxed) != him)
+            return gonePair_ = -1, goneAt_ = -1, prevGone_ = confirmedGone_ = 0, false;
         env::InHand hand;
         const GameField* field = real_.rivalHand(air_.pair, hand);
         const bool twins = air_.pair < real_.knownPairs() && real_.pairs()[air_.pair].axis == real_.pairs()[air_.pair].child;
-        return field && *field == air_.field && env::readRival(reach_, *field, air_.setup, hand, air_.spawn, air_.wide, air_.held, twins, air_.lates, now);
+        if (!field || !(*field == air_.field) || !env::readRival(reach_, *field, air_.setup, hand, air_.spawn, air_.wide, air_.held, twins, air_.lates, now))
+            return gonePair_ = -1, goneAt_ = -1, prevGone_ = confirmedGone_ = 0, false;
+        // 1標本の読み違いで本当の手を消さないため、続いた2標本で届かない置き先だけを外す。
+        if (gonePair_ != air_.pair) {
+            gonePair_ = air_.pair, goneAt_ = hand.at, prevGone_ = now.gone, confirmedGone_ = 0;
+        } else if (hand.at != goneAt_) {
+            confirmedGone_ = prevGone_ & now.gone;
+            prevGone_ = now.gone, goneAt_ = hand.at;
+        }
+        now.gone = confirmedGone_;
+        return true;
     }
     int behind() const override {
         const int other = 1 - real_.me();
@@ -126,6 +145,7 @@ public:
     }
     bool broken() const override { return broken_; }
     uint32_t forgot() const override { return real_.forgot(); }
+    uint32_t orderFound() const override { return real_.orderFound(); }
     Fed fed() const override { return {stats.feeds, real_.tick(real_.me())}; }
 
     SourceStats stats;
@@ -150,6 +170,9 @@ private:
         Setup setup;
     } air_;
     env::RivalReach reach_;
+    int gonePair_ = -1;
+    int64_t goneAt_ = -1;
+    uint32_t prevGone_ = 0, confirmedGone_ = 0;
 };
 
 } // namespace juraic::net::real

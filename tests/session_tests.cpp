@@ -9,6 +9,7 @@
 #endif
 #endif
 #include "../play/session.h"
+#include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -198,6 +199,38 @@ static void testTold() {
         }
     }
     check(drops == 480 && !wrong, "the columns told are not those the garbage falls in");
+    // (Lv50 and Lv51 are told the drops after the next as well: what a reading makes of them, drop after drop, is what the game draws)
+    int ahead = 0, least = 1000;
+    wrong = 0;
+    const Rules rules;
+    for (uint64_t seed = 1; seed <= 200; ++seed) {
+        Round r;
+        r.start(rules, seed, 2);
+        juraic::Rng amounts(seed, 5);
+        for (int i = 0; i < 2; ++i) {
+            for (int k = int(seed % 7); k > 0; --k) r.garbageRng[i].next(); // (in the middle of a round)
+            ai::Duel d(ai::observe(r, i));
+            d.columns[size_t(i)] = ai::GarbageColumns::of(r.garbageRng[i]);
+            d.nextGarbageOrder[size_t(i)] = d.columns[size_t(i)]->order();
+            int known = 0;
+            for (; known < 100 && d.nextGarbageOrder[size_t(i)]; ++known, ++ahead) {
+                wrong += *d.nextGarbageOrder[size_t(i)] != Versus::comingColumns(r.garbageRng[i]);
+                GameField field;
+                Incoming incoming;
+                constexpr int AMOUNTS[] = {1, 2, 3, 4, 5, 6, 7, 12, 29, 30, 31, 35, 36, 65};
+                incoming.confirmed = AMOUNTS[amounts.below(14)];
+                while (incoming.confirmed > 0 && d.nextGarbageOrder[size_t(i)]) { // (more than one drop holds falls in several)
+                    int placed[W], fell[W];
+                    const auto told = *d.nextGarbageOrder[size_t(i)];
+                    const int n = dropGarbage(field, incoming, rules, r.garbageRng[i], placed, nullptr, fell);
+                    for (int x = 0; x < W; ++x) wrong += fell[told[size_t(x)]] != n / W + int(x < n % W);
+                    d.usedOrder(i, n);
+                }
+            }
+            least = std::min(least, known);
+        }
+    }
+    check(!wrong && least >= 5, "the columns of the drops after the next are not those the garbage falls in: " + std::to_string(wrong) + " wrong, " + std::to_string(least) + " drops known at least");
     Settings s;
     check(!s.aiPairs && !s.aiPairs1 && !s.aiColumns && !s.aiColumns1 && !s.aiRival && !s.aiRival1, "a watched AI is told more than the screen by default");
     s.aiPairs = s.aiColumns = s.aiPairs1 = s.aiColumns1 = 1;
@@ -211,7 +244,8 @@ static void testTold() {
             const int next = v.game.round.player[i].nextPair;
             bool same = true;
             for (int k = 0; k < int(v.seen.tsumo.pairs.size()); ++k) same = same && v.seen.tsumo.pairs[size_t(k)].axis == v.game.round.tsumo.pair(k).axis && v.seen.tsumo.pairs[size_t(k)].child == v.game.round.tsumo.pair(k).child;
-            check(same && (int(v.seen.tsumo.pairs.size()) >= next + TSUMO_PAIRS) == watching && v.seen.nextGarbageOrder[0].has_value() == watching && v.seen.nextGarbageOrder[1].has_value() == watching,
+            check(same && (int(v.seen.tsumo.pairs.size()) >= next + TSUMO_PAIRS) == watching && v.seen.nextGarbageOrder[0].has_value() == watching && v.seen.nextGarbageOrder[1].has_value() == watching &&
+                      v.seen.garbageColumns[0].has_value() == watching && v.seen.garbageColumns[1].has_value() == watching,
                   watching ? "a watched AI is not told the pairs and the columns" : "an AI that plays a person is told more than the screen");
             pairs += int(v.seen.tsumo.pairs.size());
         }
@@ -306,6 +340,63 @@ static void testRouteTablesByDefault() {
     std::filesystem::remove(file);
 }
 
+// A replay on the screen (Viewer): the seats are named as in the match they come from, the win chances are those read by
+// the frame shown, and a round that is over stays for its time before the next begins.
+static void testViewer() {
+    check(aiSeatName("lv51ex", true) == L"Lv51Ex" && aiSeatName("lv51", true) == L"Lv51" && aiSeatName("lv50", false) == L"Lv50" && aiSeatName("lv39ex", true) == L"Lv39Ex" &&
+          aiSeatName("lv12", false) == L"Lv12" && aiSeatName("x3", false) == L"Lv36催促小" && aiSeatName("x3q", true) == L"Lv36催促極小" && aiSeatName("random", false) == L"AI（random）",
+          "an AI is named otherwise on the screen");
+    struct Idle final : juraic::ai::Agent {
+        void startRound(int, uint64_t) override {}
+        uint8_t frame(const juraic::ai::Observation&) override { return 0; }
+    };
+    Settings s;
+    s.rules.winsNeeded = 200;
+    s.aiPairs1 = s.aiColumns1 = s.aiRival1 = 1;
+    Versus v;
+    for (int i = 0; i < 2; ++i) {
+        v.agent[i] = std::make_unique<Idle>(), v.chance[i] = std::make_shared<lv50::Chance>();
+        v.seatLog[i].name = i ? "lv51" : "lv51ex";
+    }
+    v.startMatch(s, 5);
+    for (int k = 0; k < 2; ++k) {
+        for (int i = 0; i < 2; ++i) {
+            v.chance[i]->begin();
+            for (int n = 0; n < 5; ++n) v.chance[i]->add(100 * n + 50, 0.25f * float(i ? 4 - n : n), 1000 * (n + 1));
+        }
+        const uint8_t down[2] = {juraic::BTN_DOWN, 0};
+        PlayerEvents e[2];
+        while (v.game.round.state == RoundState::Playing) v.game.step(down, e);
+        v.roundOver();
+        if (k == 0) v.startRound(s);
+    }
+    const std::filesystem::path file = std::filesystem::path("session-tests") / "viewer.jfreplay";
+    Viewer w;
+    check(saveReplay(file, v.replay) && loadReplay(file, w.replay) && w.replay.rounds.size() == 2 && w.replay.settings.rules.winsNeeded == 200, "the match was not read back");
+    w.startRound();
+    check(w.seatName(0) == L"Lv51Ex＋先の組・おじゃま・相手" && w.seatName(1) == L"Lv51", "the seats of a replay are not named as in the match");
+    check(w.chance(0).empty() && w.chance(1).empty(), "a win chance is shown before it was read");
+    PlayerEvents e[2];
+    for (int shown = 0; !w.played();) {
+        const uint16_t f = w.replay.rounds[w.round].frames[w.frame++];
+        const uint8_t buttons[2] = {uint8_t(f & 255), uint8_t(f >> 8)};
+        w.game.step(buttons, e);
+        shown = int(std::clamp<int64_t>((w.game.round.frame + 50) / 100, 0, 5));
+        check(int(w.chance(0).size()) == shown && int(w.chance(1).size()) == shown, "the win chances shown are not those read by the frame");
+        check(!shown || (w.chance(0).back().reads == 1000 * shown && std::abs(w.chance(1).back().value - 0.25f * float(5 - shown)) < 0.001f), "another win chance is shown than the last read");
+    }
+    w.countRound();
+    check(w.wins[0] + w.wins[1] == 1 && v.wins[0] + v.wins[1] == 2, "the winner of the round was not counted");
+    int stayed = 0;
+    while (!w.rested()) ++stayed;
+    check(stayed == Viewer::ROUND_REST, "a round that is over stays for " + std::to_string(stayed) + " frames");
+    w.nextRound();
+    check(w.round == 1 && !w.played() && w.rest == 0 && w.chance(0).empty(), "the next round does not begin anew");
+    // (a seat of a person, and a replay without the lines of an AI: no name; against a person an AI is told nothing)
+    w.replay.rounds[1].ai[1].name.clear();
+    check(w.seatName(0) == L"Lv51Ex" && w.seatName(1).empty(), "a person is named as an AI, or the AI against him as told more");
+}
+
 // A match is left (Versus::leave): the seat of Lv50 is let go of, with the memory it thinks in; another AI stays.
 static void testLeaveLetsLv50Go() {
     struct Seat final : juraic::ai::Agent {
@@ -338,6 +429,7 @@ int main() {
         testSettingsFile();
         testReplayNotWritten();
         testResultWritten();
+        testViewer();
         std::cout << "session tests passed\n";
         return 0;
     } catch (const std::exception& e) {

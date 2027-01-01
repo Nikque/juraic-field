@@ -28,26 +28,34 @@ next to the executable (`background`, `bgm`).
 
 ### The AI's route tables (`route-tables`)
 
-At start the game reads the AI's route tables from the folder `route-tables` next to the executable (the setting
-`aiRouteTables=1`, the default). The tables are not in git, so a build alone does not place them. Without them the AI
-finds the same moves by its search (and takes longer to decide).
+At start the game reads the AI's route tables from `route-tables/routes.bin` (about 3.5 MB; the setting
+`aiRouteTables=1`, the default). The file is in git, and a build copies it into the folder `route-tables` next to the
+game (macOS: inside the application; Android: inside the APK). Without it the AI finds the same moves by its search
+(and takes longer to decide).
 
-| File | What it holds | Size |
-| --- | --- | --- |
-| `straight-default.jrt` | dropping a pair straight down, without cancels | about 200 MB |
-| `straight-recorded.jrt` | dropping a pair straight down, with cancels | about 400 MB |
-| `fastest-recorded.jrt` | the soonest way to place a pair, with cancels (`fastestEnd`) | about 400 MB |
-| `picture-recorded.jrt` | whether the Ex of the real game's screen capture can skip its search for a shorter way (`shortenPictureWay`) | about 50 MB |
+`routes.bin` holds these four tables:
 
-- The tables are keyed by the heights of the columns (up to the 13th row and the 14th) and the placement, and are made
-  with `tools/route_table_gen` (its use is at the top of `tools/route_table_gen.cpp`). Making them takes much CPU time.
-- When a table is read, 16 of its entries are searched again. If a table does not agree, is cut short, or was made for
-  another version or other settings, no table is used.
-- `route_table_tests` (the CTest `ai_route_tables`) checks the keys, the lookups and the refusal of tables that do not agree.
-- The PGO training (`tools/native_training.py`) trains the lookups too when the tables are placed next to the
-  executable. The check after the training (`--recheck`) writes how often they were looked up as
-  `route tables in all rounds: … hits, … misses`. On Windows it also plays the way of the real game's screen capture
-  (`--check-picture-rounds`).
+| Table | What it holds |
+| --- | --- |
+| `straight-default` | dropping a pair straight down, without cancels |
+| `straight-recorded` | dropping a pair straight down, with cancels |
+| `fastest-recorded` | the soonest way to place a pair, with cancels (`fastestEnd`) |
+| `picture-recorded` | whether the Ex of the real game's screen capture can skip its search for a shorter way (`shortenPictureWay`) |
+
+- The tables are keyed by the heights of the columns (up to the 13th row and the 14th) and the placement. For one
+  placement many combinations of heights have the same run of answers, so the left three columns and the right three are
+  each folded: runs that are the same are stored once. Before the folding the tables are about 1 GB.
+- They are made with `tools/route_table_gen` (its use is at the top of `tools/route_table_gen.cpp`): first a `.jrt` file
+  for each table, not folded, then `fold` makes `routes.bin` of them, reads it again and compares the answer for every
+  field and placement with them. The `.jrt` files are not in git. Making them takes much CPU time.
+- When the file is read, its checksum is checked and 16 entries of each table are searched again. A file that is broken or
+  of another length, and tables made for another version or other settings, are not used. The `.jrt` files of the versions
+  up to v1.1 are not read.
+- `route_table_tests` (the CTest `ai_route_tables`) checks the keys, the lookups, the folding and the refusal of broken files
+  and of tables that do not agree. It also searches fields and placements of the `routes.bin` in git, drawn at random, again.
+- The PGO training (`tools/native_training.py`) trains the lookups in the tables next to the game too. The check after the
+  training (`--recheck`) writes how often they were looked up as `route tables in all rounds: … hits, … misses`. On Windows
+  it also plays the way of the real game's screen capture (`--check-picture-rounds`).
 
 ### The weights and the input table of Lv50 (`lv50/`)
 

@@ -40,7 +40,7 @@ struct GfxBase {
     void clip(RectF r) { rt->PushAxisAlignedClip(r, D2D1_ANTIALIAS_MODE_ALIASED); }
     void unclip() { rt->PopAxisAlignedClip(); }
     // align: -1 left, 0 centre, 1 right
-    void text(const std::wstring& s, float x, float y, float w, float h, int size, ColorF c, int align = -1) {
+    void text(const std::wstring& s, float x, float y, float w, float h, int size, ColorF c, int align = -1, const TextTint* level = nullptr) {
         IDWriteTextFormat* f = font[size];
         f->SetTextAlignment(align < 0 ? DWRITE_TEXT_ALIGNMENT_LEADING : align == 0 ? DWRITE_TEXT_ALIGNMENT_CENTER : DWRITE_TEXT_ALIGNMENT_TRAILING);
         if (shadow) {
@@ -52,9 +52,25 @@ struct GfxBase {
             }
         }
         brush->SetColor(c);
+        if (level) {
+            IDWriteTextLayout* layout = nullptr;
+            if (SUCCEEDED(textFactory->CreateTextLayout(s.c_str(), UINT32(s.size()), f, w, h, &layout))) {
+                tintText(layout, *level);
+                rt->DrawTextLayout(D2D1::Point2F(x, y), layout, brush);
+                layout->Release();
+                return;
+            }
+        }
         rt->DrawText(s.c_str(), UINT32(s.size()), f, D2D1::RectF(x, y, x + w, y + h), brush);
     }
-    void fitText(const std::wstring& s, float x, float y, float w, float h, int size, ColorF c, int align = -1) {
+    void tintText(IDWriteTextLayout* layout, const TextTint& part) {
+        ID2D1SolidColorBrush* tint = nullptr;
+        if (SUCCEEDED(rt->CreateSolidColorBrush(part.color, &tint))) {
+            layout->SetDrawingEffect(tint, DWRITE_TEXT_RANGE{UINT32(part.start), UINT32(part.length)});
+            tint->Release();
+        }
+    }
+    void fitText(const std::wstring& s, float x, float y, float w, float h, int size, ColorF c, int align = -1, const TextTint* level = nullptr) {
         if (s.empty() || w <= 4 || h <= 0) return;
         IDWriteTextLayout* layout = nullptr;
         const float width = w - 4;
@@ -75,6 +91,7 @@ struct GfxBase {
             }
         }
         brush->SetColor(c);
+        if (level) tintText(layout, *level);
         rt->DrawTextLayout(D2D1::Point2F(x + 2, y), layout, brush);
         unclip();
         layout->Release();

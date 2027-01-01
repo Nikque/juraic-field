@@ -70,8 +70,12 @@ struct NetPlay {
     void host(std::unique_ptr<Line> line, const Settings& s, const std::string& name, uint64_t seed, int fixedDelay) {
         *this = NetPlay{};
         settings = ownSettings = s;
+        // (no more than NET_MOST_WINS, at both ends alike: a guest of a version before 1.2 takes a larger number for 99,
+        //  and would end the set or the match while the host played on)
+        for (int juraic::Rules::*needed : {&juraic::Rules::winsNeeded, &juraic::Rules::setsNeeded})
+            settings.rules.*needed = std::min(settings.rules.*needed, NET_MOST_WINS);
         NetMatch m;
-        m.id = uint32_t(seed ^ seed >> 32) | 1, m.seed = seed, m.rules = rulesText(s);
+        m.id = uint32_t(seed ^ seed >> 32) | 1, m.seed = seed, m.rules = rulesText(settings);
         peer.wait(std::move(line), m, name, TIMING_VERSION, fixedDelay);
         stage = Connecting;
     }

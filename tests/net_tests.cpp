@@ -404,8 +404,36 @@ static void testRoundLeftTogether() {
               << " (tick " << tick << ")\n";
 }
 
+// The rounds and sets to win of a host: a guest of a version before 1.2 knows no more than 99 of them and takes a
+// larger number for 99, so a host plays for 99 at most, itself as well. Below that the number of the settings holds.
+static void testMostWins() {
+    for (const auto& [set, want] : {std::pair{2, 2}, std::pair{99, 99}, std::pair{100, 99}, std::pair{MOST_WINS, 99}}) {
+        auto wire = std::make_shared<FakeWire>();
+        Settings s, own;
+        s.rules.winsNeeded = s.rules.setsNeeded = set;
+        own.rules.winsNeeded = 7;
+        NetPlay end[2];
+        end[0].host(std::make_unique<FakeLine>(wire, 0), s, "h", 77, 2);
+        end[1].join(std::make_unique<FakeLine>(wire, 1), own, "g");
+        const auto none = [](int, const PlayerEvents&) {};
+        for (int tick = 0; tick < 2000 && (end[0].stage != NetPlay::Play || end[1].stage != NetPlay::Play); ++tick)
+            for (NetPlay& e : end) e.tick(0, none);
+        for (int m = 0; m < 2; ++m)
+            check(end[m].stage == NetPlay::Play && end[m].settings.rules.winsNeeded == want && end[m].settings.rules.setsNeeded == want,
+                  "end " + std::to_string(m) + " plays for " + std::to_string(end[m].settings.rules.winsNeeded) + " rounds and " + std::to_string(end[m].settings.rules.setsNeeded) +
+                      " sets where the host's settings say " + std::to_string(set));
+        // (what an end that stops at 99 reads from the host's words)
+        int lines = 0;
+        for (const char* key : {"winsNeeded=", "setsNeeded="})
+            lines += end[1].peer.match.rules.find(key + std::to_string(want) + "\n") != std::string::npos;
+        check(lines == 2, "the rules sent name other numbers than the host plays for: " + end[1].peer.match.rules);
+    }
+    std::cout << "rounds and sets to win: 99 at most over a network, the same at both ends\n";
+}
+
 int main() {
     try {
+        testMostWins();
         testRoundLeftTogether();
         testDelayFor();
         testEnds();

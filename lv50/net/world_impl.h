@@ -329,7 +329,7 @@ struct Drawn {
 // 探索の外から来た Duel の、借り物の指針と「速い読み」の設定を外す（置く時刻は必ず wayOf から渡す）。
 inline void plain(ai::Duel& d) {
     d.exchangeTrace = nullptr, d.firstDrops = nullptr, d.spawnInputs = nullptr;
-    d.fullGarbageOrder = false, d.tallPaths = 0;
+    d.fullGarbageOrder = false, d.keepRowOrder = true, d.tallPaths = 0;
     for (int i = 0; i < 2; ++i) {
         d.nextGarbageOrder[size_t(i)].reset(), d.columns[size_t(i)].reset();
         d.wait[i] = 0, d.fastestSeat[i] = 0, d.firstMoves[i] = 0, d.fastestStates[i] = 0, d.inHand[i] = {};
@@ -453,6 +453,7 @@ inline void showWindow(World& w) { w.known = std::max(w.known, windowKnown(w.d))
 inline World startWorld(const Setup& setup, const Pair* pairs, int known, uint64_t hidden) {
     World w;
     w.setup = &setup;
+    w.d.keepRowOrder = true;
     w.d.rules = &setup.rules, w.d.timing = &setup.timing;
     for (ai::DuelPlayer& p : w.d.player) p.phase = ai::DuelPhase::Spawn, p.at = setup.timing.firstSpawn;
     w.seen = pairs, w.known = known;
@@ -532,7 +533,7 @@ inline void put(World& w, int seat, int id) {
 
 // ---- 席から見える物 ---------------------------------------------------------------------------------------------
 
-inline View view(const World& w, int seat) {
+inline View view(const World& w, int seat, bool ahead) {
     View v;
     const int other = 1 - seat;
     v.seat = seat;
@@ -551,11 +552,12 @@ inline View view(const World& w, int seat) {
     }
     for (ai::DuelPlayer& p : v.pub.player)
         if (p.phase == ai::DuelPhase::Control) p.at = p.spawnFrame, p.lockFrame = -1;
-    const int known = w.beyond ? std::min(w.known, windowKnown(w.d)) : w.known; // 網と鍵に見せるのは、いつも窓まで
+    const int window = w.beyond ? std::min(w.known, windowKnown(w.d)) : w.known;
+    const int known = w.farShown ? w.known : window; // 網と鍵に見せるのは、farShown の時のほかは、窓まで
     const auto shown = [&](int index) { return index < known ? pairAt(w, index) : Pair{EMPTY, EMPTY}; };
     const int first = w.d.player[seat].nextPair - 1, next = q.nextPair;
-    v.bandCount = std::clamp(known - first, 0, BAND);
-    if (w.beyond) {
+    v.bandCount = std::clamp(window - first, 0, BAND); // （farShown の時も、窓に見えている数）
+    if (w.beyond && ahead) {
         v.aheadCount = std::clamp(w.known - first, 0, View::AHEAD);
         for (int k = 0; k < v.aheadCount; ++k) v.ahead[k] = pairAt(w, first + k);
     }

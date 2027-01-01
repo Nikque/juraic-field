@@ -784,7 +784,6 @@ private:
         Lin qkv, out, wide, back;
     };
     struct Ctx {
-        std::thread::id owner;
         Scratch s;
         Buf<float> x, y, h, n, a, b, c;
         Buf<int16_t> q, side, flat; // side・flat：盤1枚の面（列ごと・段ごとの並び）
@@ -907,10 +906,15 @@ private:
     std::unique_ptr<crew::SharedStore> boards, columns; // 盤の幹、席ごとの列の答え
     std::atomic<crew::SharedStore*> lent{nullptr}, lentColumns{nullptr};
 
-    mutable std::mutex lock;
-    std::vector<std::unique_ptr<Ctx>> idle;
-    int out = 0;  // 貸している置き場の数（共有の覚えに触るのも、借りている間だけ）
-    Counts total; // 返された置き場の数え物の合計（lock の中で足す）
+    // スレッドごとの置き場の棚。計算する間（共有の覚えに触る間も）は、自分の番号の棚の錠を持つ。ほかのスレッドは別の棚を使うので、待ち合わない。
+    struct alignas(64) Shelf {
+        std::mutex lock;
+        std::unique_ptr<Ctx> ctx;
+        uint64_t user = 0; // 最後に使ったスレッドの通し番号
+    };
+    std::array<Shelf, crew::ThreadNumber::MOST> shelves;
+    mutable std::mutex lock; // 共有の覚えを作る・外す時と、total
+    Counts total;            // 外した置き場の数え物の合計
 
     static Buf<float> vec(const std::vector<float>& a, int n) {
         Buf<float> b(static_cast<size_t>(n));
@@ -977,7 +981,13 @@ public:
     }
 
     void eval(const Feat* in, int n, Eval* out, Sight* sight) override {
-        Loan c(*this);
+        const crew::ThreadNumber& me = crew::ThreadNumber::mine();
+        Shelf& mine = shelves[size_t(me.number)];
+        const std::lock_guard<std::mutex> g(mine.lock);
+        mine.user = me.serial; // （前のスレッドが残した置き場は、そのまま使う）
+        if (!mine.ctx) mine.ctx = left(me.number);
+        if (!mine.ctx) mine.ctx = fresh();
+        Loan c{mine.ctx};
         for (int i = 0; i < n; ++i) {
             if (sight || !sets) {
                 one(*c, in[i], out[i], sight ? sight + i : nullptr);
@@ -993,17 +1003,21 @@ public:
             k.have = true, k.in = in[i], k.out = out[i];
         }
         V::done();
-        give(std::move(c.ctx));
+        c.whole = true;
     }
 #ifdef LV50_LEND_PROBE
-    bool hasIdle() const override {
-        std::lock_guard<std::mutex> g(lock);
-        return !idle.empty();
+    int workspaces() const override {
+        return int(std::count_if(shelves.begin(), shelves.end(), [](const Shelf& s) { return s.ctx != nullptr; }));
     }
 #endif
     Counts counts() override {
         std::lock_guard<std::mutex> g(lock);
-        return total;
+        Counts all = total;
+        for (Shelf& s : shelves) {
+            const std::lock_guard<std::mutex> h(s.lock);
+            if (s.ctx) add(all, s.ctx->counts);
+        }
+        return all;
     }
 
     void share(int) override {
@@ -1032,10 +1046,15 @@ public:
     }
     std::unique_ptr<Stripped> strip() override {
         auto big = std::make_unique<Big>();
+        std::vector<std::unique_lock<std::mutex>> all;
+        all.reserve(shelves.size()), big->ctx.reserve(shelves.size());
         std::lock_guard<std::mutex> g(lock);
-        if (out) return nullptr;
+        for (Shelf& s : shelves)
+            if (!all.emplace_back(s.lock, std::try_to_lock)) return nullptr; // （計算している）
+        for (Shelf& s : shelves)
+            if (s.ctx) add(total, s.ctx->counts), big->ctx.push_back(std::move(s.ctx));
         lent.store(nullptr, std::memory_order_release), lentColumns.store(nullptr, std::memory_order_release);
-        big->idle.swap(idle), big->boards = std::move(boards), big->columns = std::move(columns);
+        big->boards = std::move(boards), big->columns = std::move(columns);
         return big;
     }
 
@@ -1140,48 +1159,31 @@ private:
 
     // ---- スレッドごとの置き場 ----
     struct Big final : Stripped {
-        std::vector<std::unique_ptr<Ctx>> idle;
+        std::vector<std::unique_ptr<Ctx>> ctx;
         std::unique_ptr<crew::SharedStore> boards, columns;
     };
-    struct Loan { // 借りている置き場。計算が例外で終わった時は、書きかけなので、戻さずに捨てる
-        Body& body;
-        std::unique_ptr<Ctx> ctx;
-        explicit Loan(Body& b) : body(b), ctx(b.take()) {}
+    struct Loan { // 使っている置き場。計算が例外で終わった時は、書きかけなので捨てる
+        std::unique_ptr<Ctx>& ctx;
+        bool whole = false;
         ~Loan() {
-            if (ctx) ctx.reset(), body.lose();
+            if (!whole) ctx.reset();
         }
-        Loan(const Loan&) = delete;
-        Loan& operator=(const Loan&) = delete;
         Ctx& operator*() const { return *ctx; }
         Ctx* operator->() const { return ctx.get(); }
     };
-    void lose() {
-        std::lock_guard<std::mutex> g(lock);
-        --out;
-    }
-    std::unique_ptr<Ctx> take() {
-        const auto me = std::this_thread::get_id();
-        {
-            std::lock_guard<std::mutex> g(lock);
-            ++out;
-            for (size_t i = idle.size(); i-- > 0;)
-                if (idle[i]->owner == me || i == 0) { // 前に自分が使った物。無ければ、いちばん長く空いている物
-                    std::unique_ptr<Ctx> c = std::move(idle[i]);
-                    idle.erase(idle.begin() + ptrdiff_t(i));
-                    c->owner = me;
-                    return c;
-                }
+    // 終わったスレッドが残した置き場（無ければ空）：考えるスレッドが作り直されても、置き場が増えないように使い回す。
+    // 同じ番号を、別の重みを計算するスレッドが使い始めていても、残した物と分かる。own：呼んだスレッドの棚（錠を持っている）。
+    std::unique_ptr<Ctx> left(int own) {
+        for (int i = 0; i < int(shelves.size()); ++i) {
+            if (i == own) continue;
+            Shelf& s = shelves[size_t(i)];
+            const std::unique_lock<std::mutex> g(s.lock, std::try_to_lock);
+            if (g && s.ctx && s.user != crew::ThreadNumber::at(i)) return std::move(s.ctx);
         }
-        try {
-            return fresh(me);
-        } catch (...) {
-            lose();
-            throw;
-        }
+        return nullptr;
     }
-    std::unique_ptr<Ctx> fresh(std::thread::id me) const {
+    std::unique_ptr<Ctx> fresh() const {
         auto c = std::make_unique<Ctx>();
-        c->owner = me;
         Tile::size(c->s, cp);
         const size_t D = size_t(d), board = size_t(CELLS) * size_t(cp), n = size_t(std::max(sets * WAYS, 2));
         c->x.make(board), c->y.make(board), c->side.make(board), c->flat.make(board);
@@ -1209,12 +1211,8 @@ private:
         }
         return c;
     }
-    void give(std::unique_ptr<Ctx> c) {
-        std::lock_guard<std::mutex> g(lock);
-        const Counts x = std::exchange(c->counts, Counts{}); // （貸している間は、借りた1本だけが数える）
-        total.evals += x.evals, total.boards += x.boards, total.hits += x.hits, total.sides += x.sides, total.sideHits += x.sideHits, total.trunks += x.trunks, total.asks += x.asks, total.solves += x.solves;
-        --out;
-        idle.push_back(std::move(c));
+    static void add(Counts& to, const Counts& x) {
+        to.evals += x.evals, to.boards += x.boards, to.hits += x.hits, to.sides += x.sides, to.sideHits += x.sideHits, to.trunks += x.trunks, to.asks += x.asks, to.solves += x.solves;
     }
 
     // ---- 盤 ----

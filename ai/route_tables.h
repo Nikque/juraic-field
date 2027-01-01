@@ -2,7 +2,9 @@
 // The tables of ai/route_table.h: what they hold is what these give (compute), and they are taken (load) only when the
 // search here gives the values of their probes again.
 #include "duel.h"
+#include <cstring>
 #include <filesystem>
+#include <fstream>
 
 namespace juraic::ai::route {
 
@@ -36,70 +38,63 @@ inline void unload() {
     anyLoaded().store(false);
     Loaded& l = loaded();
     for (int c = 0; c < 2; ++c) l.straight[c].close(), l.fastest[c].close(), l.picture[c].close();
+    l.bytes = {};
     l.hits = 0, l.misses = 0, l.wrong = 0;
 }
 
-// Maps the tables of directory `dir` (route::fileName), each checked: its form, what it was made for, and its probes
-// searched again. false: none taken, or one there is not right (then none is taken; error says why).
-inline bool load(const std::filesystem::path& dir, std::string& error) {
+// Reads the file `path` of tables whole and takes them, each checked: the form of the file and its sum, what the tables
+// were made for, and their probes searched again. false: none taken (error says why).
+inline bool loadFile(const std::filesystem::path& path, std::string& error) {
     unload();
     Loaded& l = loaded();
-    int taken = 0;
-    for (const Kind kind : {Kind::Straight, Kind::Fastest, Kind::Picture})
-        for (const Clock clock : {Clock::Default, Clock::Recorded}) {
-            const std::filesystem::path path = dir / fileName(kind, clock);
-            std::error_code ec;
-            if (!std::filesystem::exists(path, ec)) continue;
-            Table& t = l.of(kind, int(clock));
-            if (!t.open(path, error)) return unload(), false;
-            const Header& h = t.header();
-            if (h.kind != uint32_t(kind) || h.clock != uint32_t(clock) || h.speed != uint32_t(SPEED) ||
-                h.limit != (kind == Kind::Fastest ? uint32_t(FASTEST_LIMIT) : 0u) || h.probes == 0 ||
-                !(h.policy == (kind == Kind::Picture ? picturePlanner().routePolicy() : PlanPolicy{}))) {
-                error = std::string(fileName(kind, clock)) + ": made for something else";
-                return unload(), false;
-            }
-            for (uint32_t i = 0; i < h.probes; ++i) {
-                const Probe p = t.probe(i);
-                Value held;
-                if (p.board >= h.boards || p.id >= uint32_t(PLACEMENTS) || !t.at(p.board, int(p.id), held) ||
-                    held != Value{p.v[0], p.v[1], p.v[2]} || compute(kind, clock, boardOf(p.board, int(h.radix)), int(p.id)) != held) {
-                    error = std::string(fileName(kind, clock)) + ": made with other rules (a probe is not found again)";
-                    return unload(), false;
-                }
-            }
-            ++taken;
-        }
-    if (!taken) {
-        error = "no table in the folder";
+    const std::string name = path.filename().string() + ": "; // (for the messages: the name of the file is ASCII)
+    const auto refuse = [&](const std::string& why) {
+        unload();
+        error = name + why;
         return false;
+    };
+    std::ifstream in(path, std::ios::binary);
+    if (!in) return refuse("cannot be opened");
+    FileHeader h{};
+    if (!in.read(reinterpret_cast<char*>(&h), sizeof h)) return refuse("too short");
+    if (std::memcmp(h.magic, MAGIC, sizeof MAGIC) || h.version != VERSION) return refuse("not tables of this version");
+    std::error_code ec;
+    const uint64_t size = std::filesystem::file_size(path, ec);
+    constexpr uint64_t MOST_BYTES = uint64_t(MOST_TABLES) * 2 * MOST_CELLS;
+    if (ec || h.fileSize != size || size > MOST_BYTES || size < sizeof h) return refuse("cut short or too long");
+    l.bytes.resize((size_t(size) + 7) / 8);
+    uint8_t* const data = reinterpret_cast<uint8_t*>(l.bytes.data());
+    in.seekg(0);
+    if (!in.read(reinterpret_cast<char*>(data), std::streamsize(size))) return refuse("cannot be read");
+    if (std::memcmp(data, &h, sizeof h) || digestOf(data + DIGEST_FROM, size_t(size) - DIGEST_FROM) != h.digest) return refuse("damaged");
+    if (h.tables < 1 || h.tables > MOST_TABLES || size < sizeof h + h.tables * sizeof(Header)) return refuse("wrong number of tables");
+    size_t at = sizeof h + h.tables * sizeof(Header);
+    for (uint32_t i = 0; i < h.tables; ++i) {
+        Header t;
+        std::memcpy(&t, data + sizeof h + i * sizeof t, sizeof t);
+        const Kind kind = Kind(t.kind);
+        const Clock clock = Clock(t.clock);
+        if ((kind != Kind::Straight && kind != Kind::Fastest && kind != Kind::Picture) || (clock != Clock::Default && clock != Clock::Recorded) ||
+            t.speed != uint32_t(SPEED) || t.limit != (kind == Kind::Fastest ? uint32_t(FASTEST_LIMIT) : 0u) || t.probes == 0 ||
+            !(t.policy == (kind == Kind::Picture ? picturePlanner().routePolicy() : PlanPolicy{})))
+            return refuse("made for something else");
+        Table& table = l.of(kind, int(clock));
+        if (table.loaded()) return refuse(tableName(kind, clock) + " is there twice");
+        if (!table.take(t, data, size_t(size), at)) return refuse("parts out of place in " + tableName(kind, clock));
+        for (uint32_t k = 0; k < t.probes; ++k) {
+            const Probe& p = table.probe(k);
+            Value held;
+            if (p.board >= BOARDS || p.id >= uint32_t(PLACEMENTS) || !table.at(p.board % LOW, p.board / LOW, int(p.id), held) ||
+                held != Value{p.v[0], p.v[1], p.v[2]} || compute(kind, clock, boardOf(p.board, STATES), int(p.id)) != held)
+                return refuse(tableName(kind, clock) + " was made with other rules (a probe is not found again)");
+        }
     }
+    if (at != size) return refuse("cut short or too long");
     anyLoaded().store(true);
     return true;
 }
 
-// The tests: changes the first probe of a table file and its value, so that the two agree with each other but not
-// with the search.
-inline bool spoilProbe(const std::string& path) {
-    FILE* f = std::fopen(path.c_str(), "r+b");
-    if (!f) return false;
-    Header h{};
-    bool ok = std::fread(&h, sizeof h, 1, f) == 1 && h.probes > 0;
-    Probe p{};
-    ok = ok && std::fseek(f, long(h.probeOffset), SEEK_SET) == 0 && std::fread(&p, sizeof p, 1, f) == 1;
-    uint16_t code = 0;
-    const uint64_t slot = uint64_t(p.board) * PLACEMENTS + p.id;
-    const long at = long(h.codeOffset + (h.codeBytes ? slot * h.codeBytes : slot / 4));
-    ok = ok && h.codeBytes <= 2 && std::fseek(f, at, SEEK_SET) == 0 && std::fread(&code, h.codeBytes ? h.codeBytes : 1, 1, f) == 1; // (little-endian)
-    if (h.codeBytes == 0) code = uint16_t(code >> (slot % 4) * 2 & 3);
-    ok = ok && code < h.values;
-    int16_t four[4]{};
-    ok = ok && std::fseek(f, long(h.valueOffset + uint64_t(code) * 8), SEEK_SET) == 0 && std::fread(four, 8, 1, f) == 1;
-    four[0] = int16_t(four[0] + 7);
-    p.v[0] = four[0];
-    ok = ok && std::fseek(f, long(h.valueOffset + uint64_t(code) * 8), SEEK_SET) == 0 && std::fwrite(four, 8, 1, f) == 1;
-    ok = ok && std::fseek(f, long(h.probeOffset), SEEK_SET) == 0 && std::fwrite(&p, sizeof p, 1, f) == 1;
-    return (std::fclose(f) == 0) && ok;
-}
+// The tables of directory `dir` (FILE_NAME). false: none taken - no file, or one that is not right.
+inline bool load(const std::filesystem::path& dir, std::string& error) { return loadFile(dir / FILE_NAME, error); }
 
 } // namespace juraic::ai::route

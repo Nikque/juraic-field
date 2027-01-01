@@ -14,6 +14,7 @@
 #include <fstream>
 #include <functional>
 #include <memory>
+#include <span>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -192,6 +193,20 @@ inline std::string aiOfLevel(int level, int style) {
     return "lv" + std::to_string(styleLevel(level, 0));
 }
 
+// The AI of a seat as the screen names it, by its name in the sources and the replays (ai/agents.h; Lv50 and Lv51 are
+// "lv50", "lv51" and "lv51ex" there). ex: the seat is marked for the Ex of its level (play/level_ex.h).
+inline std::wstring aiSeatName(const std::string& name, bool ex) {
+    if (name == "lv51ex") return L"Lv51Ex";
+    if (name == "lv50" || name == "lv51") return L"Lv" + std::wstring(name.begin() + 2, name.end());
+    // (the AI of the game is called Juraic; in the tools, the replays and the sources it is x3, x3q for the one
+    //  that hardly pokes, and lv1 to lv35 and lv1q to lv35q for their levels below the top. The two names on the
+    //  screen are 催促（小） for x3 and 催促（極小） for x3q.)
+    const int named = ai::levelOf(name), level = named ? named : ai::LEVELS;
+    const bool quiet = ai::quietOf(name);
+    if (name == "x3" || name == "x3q" || named) return aiLevelName(level, quiet, !quiet && level >= LEVEL_EX_FROM && ex);
+    return L"AI（" + std::wstring(name.begin(), name.end()) + L"）";
+}
+
 // ---- versus ------------------------------------------------------------------------------
 struct Versus {
     // (SetEnd: a set is won and the match goes on - only with Rules::setsNeeded above 1)
@@ -236,6 +251,8 @@ struct Versus {
     // The win chance as Lv50 on a seat reads it, for the screen (none: another AI, or a person).
     std::shared_ptr<lv50::Chance> chance[2];
     bool lv50Away[2]{}; // (Lv39Ex plays the rest of the round there: lv50::replaced)
+    bool farAway[2]{};  // (normal Lv51 plays while future pairs are unreadable: lv50::farFallenBack)
+    int64_t farAwayRound = 0, farAwayMatch = 0;
     int lv50Seats[2]{}; // (how many seats of Lv50 its threads were shared out for)
     // Lv50 on a seat: asked for, but not playing (the words for the screen; empty: it plays, or was not asked for).
     std::string lv50Missing[2];
@@ -310,15 +327,12 @@ struct Versus {
             //  the seat is marked so; seat 1 is the 2P side)
             placing->fastestWays = ex || placing->ordinaryFastest;
         }
-        // (the AI of the game is called Juraic; in the tools, the replays and the sources it is x3, x3q for the one
-        //  that hardly pokes, and lv1 to lv35 and lv1q to lv35q for their levels below the top. The two names on the
-        //  screen are 催促（小） for x3 and 催促（極小） for x3q.)
-        const bool juraic = name == "x3" || name == "x3q" || namedLevel;
-        agentName[i] = juraic ? aiLevelName(level, quiet, ex)
-                              : L"AI（" + std::wstring(name.begin(), name.end()) + L"）";
+        agentName[i] = aiSeatName(name, selectedEx);
         told[i] = watching && live && !name.empty() ? toldOf(s, i) : Told{};
+
         if (auto* placing = dynamic_cast<ai::PlacementAgent*>(agent[i].get()); placing && told[i].pairs) placing->againFresh = true;
         chance[i].reset(), lv50Missing[i].clear();
+        lv50Away[i] = farAway[i] = false;
         // (Lv50: the match on the screen only - the Ex of the last level, made above, plays where Lv50 cannot)
         if (live && !realGameEx && !name.empty() && seatNetLevel(s, i)) {
             const bool both = chance[1 - i] != nullptr;
@@ -336,11 +350,13 @@ struct Versus {
         else if (!lv50::fits(net, s.rules)) lv50Missing[i] = "4色・4個で消えるルール・通常の速さの時だけ打ちます";
         else {
             auto shown = std::make_shared<lv50::Chance>();
-            if (auto made = lv50::makeMatchAgent(net, shown, seats, lv50Missing[i], agent[i], told[i].rival)) { // （いまの席の Lv39Ex は、Lv50 が打てなくなった時の控えになる）
+            lv50::wantedThreads = s.aiNetThreads;
+            if (auto made = lv50::makeMatchAgent(net, shown, seats, lv50Missing[i], agent[i], told[i].rival, told[i].pairs)) { // （いまの席の Lv39Ex は、Lv50 が打てなくなった時の控えになる）
                 agent[i] = std::move(made), chance[i] = std::move(shown), lv50Seats[i] = seats;
-                agentName[i] = L"Lv" + std::to_wstring(net);
+                const bool farNet = net == 51 && told[i].pairs && lv50::farAvailable;
+                agentName[i] = L"Lv" + std::to_wstring(net) + (farNet ? L"Ex" : L"");
                 seatLog[i] = AiLog{};
-                seatLog[i].name = "lv" + std::to_string(net);
+                seatLog[i].name = "lv" + std::to_string(net) + (farNet ? "ex" : "");
             }
         }
 #endif
@@ -356,6 +372,7 @@ struct Versus {
         agentSeeds = Rng(seed, ai::AGENT_STREAM);
         wins[0] = wins[1] = sets[0] = sets[1] = 0;
         weak = false;
+        farAwayRound = farAwayMatch = 0;
         replay = Replay{s, 2, TIMING_VERSION, {}};
         notesKept = true;
         startRound(s);
@@ -364,6 +381,7 @@ struct Versus {
         keepNotes();
         game.start(s.rules, seeds.next() % 1000000000ull, 2);
         for (int i = 0; i < 2; ++i) {
+            lv50Away[i] = farAway[i] = false;
             if (!agent[i]) continue;
             agent[i]->startRound(i, seatLog[i].seed = agentSeeds.next());
             // (the moment of its choices in this round, which an AI may set as the round begins: for the replay)
@@ -371,10 +389,13 @@ struct Versus {
         }
         state = Ready, timer = 90, paused = false;
     }
-    // The round is over (or left): it goes to the replay, with the AI of its seats.
+    // The round is over (or left): it goes to the replay, with the AI of its seats and the win chances they read.
     void keepRound() {
-        for (int i = 0; i < 2; ++i)
+        int64_t reads = 0;
+        for (int i = 0; i < 2; ++i) {
             if (agent[i]) game.log.ai[i] = seatLog[i];
+            if (chance[i]) game.log.chance[i] = chance[i]->read(reads);
+        }
         replay.rounds.push_back(game.log);
         notesKept = false;
     }
@@ -428,7 +449,10 @@ struct Versus {
             if (seen.ownTsumo) more(game.round.tsumo1, seen.tsumo1);
         }
         if (told[i].columns)
-            for (int k = 0; k < game.round.players; ++k) seen.nextGarbageOrder[size_t(k)] = comingColumns(game.round.garbageRng[k]);
+            for (size_t k = 0; k < size_t(game.round.players); ++k) { // (the levels up to Lv 39Ex read the next drop only)
+                seen.nextGarbageOrder[k] = comingColumns(game.round.garbageRng[k]);
+                seen.garbageColumns[k] = ai::GarbageColumns::of(game.round.garbageRng[k]);
+            }
         return agent[i]->frame(seen);
     }
 };
@@ -443,10 +467,33 @@ struct Viewer {
     int wins[2]{};        // rounds won so far in the set on the screen, for the stars between the fields
     int sets[2]{};        // the sets that are over (a replay with Rules::setsNeeded above 1)
     bool counted = false; // the round on the screen is in `wins`
+    // A round that is over stays on the screen for two seconds, with the seat that won it; then the next begins by itself.
+    static constexpr int ROUND_REST = 2 * FPS;
+    int rest = 0; // the frames it has stayed so far
 
     void startRound() {
         game.startReplay(replay, replay.rounds[round]);
-        frame = 0, counted = false;
+        frame = 0, rest = 0, counted = false;
+    }
+    // The round on the screen has been played to its end; true once it has stayed for its time as well.
+    bool played() const { return frame >= replay.rounds[round].frames.size() || game.round.state != RoundState::Playing; }
+    bool rested() { return ++rest > ROUND_REST; }
+    // A seat of the round as a match names it: the AI that played it, with what it was told beyond the screen (two AIs
+    // that were watched). Empty: a person, or a replay without the lines of the AI.
+    std::wstring seatName(int seat) const {
+        const RoundLog& log = replay.rounds[round];
+        const std::string& name = log.ai[seat].name;
+        if (name.empty()) return {};
+        const Settings& s = replay.settings;
+        std::wstring text = aiSeatName(name, s.rules.cancel && (ai::namedEx(name) || (seat ? s.aiEx : s.aiEx1)));
+        if (!log.ai[1 - seat].name.empty()) text += Versus::toldText(Versus::toldOf(s, seat));
+        return text;
+    }
+    // The win chance the AI of a seat had read by the frame on the screen.
+    std::span<const lv50::Chance::Point> chance(int seat) const {
+        const auto& all = replay.rounds[round].chance[seat];
+        const auto end = std::upper_bound(all.begin(), all.end(), game.round.frame, [](int64_t now, const lv50::Chance::Point& p) { return now < p.frame; });
+        return {all.begin(), end};
     }
     // From the first round again.
     void restart() {

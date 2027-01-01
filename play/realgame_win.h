@@ -182,7 +182,7 @@ struct RealGameMode {
     }
     static int64_t clockFrame() { return realgame::frameAt(clockTime()); }
 
-    void open(int settingsStyle, int settingsLevel) {
+    void open(int settingsStyle, int settingsLevel, bool keepLevel = false) {
         row = ROW_LEVEL;
         autoRead = true, notTheGame = nullptr;
 #if JURAIC_REALGAME_MEMORY
@@ -192,9 +192,11 @@ struct RealGameMode {
         lateTrial = false, primary.lateTrial = false;
 #endif
         stopPlaying(), stopPress();
-        selectedNet = 0;
-        style = settingsStyle ? 1 : 0;
-        level = settingsLevel < 1 ? 1 : settingsLevel > juraic::ai::LAST_LEVEL ? juraic::ai::LAST_LEVEL : settingsLevel;
+        if (!keepLevel) {
+            selectedNet = 0;
+            style = settingsStyle ? 1 : 0;
+            level = settingsLevel < 1 ? 1 : settingsLevel > juraic::ai::LAST_LEVEL ? juraic::ai::LAST_LEVEL : settingsLevel;
+        }
         stopReading("the mode is opened");
     }
     void useSettingsEx(bool selected) {

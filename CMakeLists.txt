@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(juraic_field VERSION 1.1 LANGUAGES CXX)
+project(juraic_field VERSION 1.2 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED YES)
@@ -143,6 +143,18 @@ else()
     endif()
 endif()
 
+# The tables of the ways the AI looks up (ai/route_table.h), next to the game (Android: an asset of the APK,
+# android/app/build.gradle).
+if(TARGET juraic_field_game AND NOT ANDROID)
+    if(NOT DEFINED game_files)
+        set(game_files "$<TARGET_FILE_DIR:juraic_field_game>")
+    endif()
+    add_custom_command(TARGET juraic_field_game POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${game_files}/route-tables"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/route-tables/routes.bin" "${game_files}/route-tables"
+        VERBATIM)
+endif()
+
 # Lv50 (lv50/): the AI of a neural network and a tree search, in the matches of the game on every system, and in the mode
 # of the real game on Windows. x64 (the fastest instructions the processor has, chosen as it starts) or arm64.
 option(JURAIC_NET_SEAT "Build Lv50 into the game" ON)
@@ -174,7 +186,7 @@ if(JURAIC_NET_SEAT AND TARGET juraic_field_game)
         endif()
         add_custom_command(TARGET juraic_field_game POST_BUILD
             COMMAND ${CMAKE_COMMAND} -E make_directory "${game_files}/lv50"
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/lv50/net.lbin" "${CMAKE_CURRENT_SOURCE_DIR}/lv50/net51.lbin" "${CMAKE_CURRENT_SOURCE_DIR}/lv50/ways.bin" "${game_files}/lv50"
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/lv50/net.lbin" "${CMAKE_CURRENT_SOURCE_DIR}/lv50/net51.lbin" "${CMAKE_CURRENT_SOURCE_DIR}/lv50/net51ex.lbin" "${CMAKE_CURRENT_SOURCE_DIR}/lv50/ways.bin" "${game_files}/lv50"
             VERBATIM)
         # The headless check may run outside the source tree.
         file(GLOB lv51_sample CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/lv51-match.txt")
@@ -205,7 +217,7 @@ target_link_libraries(grid_bench PRIVATE juraic_engine)
 add_executable(ai_tune tools/ai_tune.cpp tools/toko_game.h ai/build.h ai/detect.h ai/params.h)
 target_link_libraries(ai_tune PRIVATE Threads::Threads)
 # The tables of the ways from the spawn (ai/route_table.h).
-add_executable(route_table_gen tools/route_table_gen.cpp ai/route_table.h ai/route_tables.h)
+add_executable(route_table_gen tools/route_table_gen.cpp tools/route_table_whole.h ai/route_table.h ai/route_tables.h)
 # The table of the ways of Lv50 (lv50/net/way_table.h).
 add_executable(lv50_ways_gen tools/lv50_ways_gen.cpp lv50/net/way_search.h lv50/net/way_table.h ai/fastest.h ai/route_table.h)
 target_include_directories(lv50_ways_gen PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/lv50")
@@ -229,6 +241,19 @@ if(BUILD_TESTING)
             target_link_options(lv50_match_tests PRIVATE /STACK:8388608)
         endif()
         add_test(NAME lv50_match COMMAND lv50_match_tests "${CMAKE_CURRENT_SOURCE_DIR}")
+        # The weights for every pair to come, when they or their memory cannot be had (lv50/real/think_room.h).
+        add_executable(lv50_far_tests tests/lv50_far_tests.cpp lv50/real/think_room.h lv50/real/net_seat.h)
+        target_include_directories(lv50_far_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/lv50)
+        target_compile_definitions(lv50_far_tests PRIVATE JURAIC_NET_SEAT=1)
+        target_link_libraries(lv50_far_tests PRIVATE Threads::Threads)
+        if(MSVC)
+            target_link_options(lv50_far_tests PRIVATE /STACK:8388608)
+        endif()
+        if(NOT MSVC) # (as play/lv50_engine.cpp)
+            set_source_files_properties(tests/lv50_far_tests.cpp PROPERTIES COMPILE_OPTIONS
+                "-ffp-contract=off;$<$<AND:$<CXX_COMPILER_ID:GNU>,$<NOT:$<CONFIG:Debug>>>:-O2>")
+        endif()
+        add_test(NAME lv50_far COMMAND lv50_far_tests "${CMAKE_CURRENT_SOURCE_DIR}/lv50")
         # When its large memory is given back (play/lv50_lend.h). (With its network: --check-lv50-match of the game.)
         add_executable(lv50_lend_tests tests/lv50_lend_tests.cpp play/lv50_lend.h)
         target_include_directories(lv50_lend_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/lv50)
@@ -388,13 +413,14 @@ target_link_libraries(ai_tests PRIVATE Threads::Threads)
     add_executable(fastest_tests tests/fastest_tests.cpp ai/fastest.h ai/input.h)
     add_test(NAME ai_fastest_ways COMMAND fastest_tests)
     # The tables of the ways from the spawn, looked up instead of searched (ai/route_table.h).
-    add_executable(route_table_tests tests/route_table_tests.cpp ai/route_table.h ai/route_tables.h)
+    add_executable(route_table_tests tests/route_table_tests.cpp tools/route_table_whole.h ai/route_table.h ai/route_tables.h)
     target_link_libraries(route_table_tests PRIVATE Threads::Threads)
     # (a thread of the tests takes the stack a search takes: more than the megabyte a thread has on Windows)
     if(MSVC)
         target_link_options(route_table_tests PRIVATE /STACK:8388608)
     endif()
-    add_test(NAME ai_route_tables COMMAND route_table_tests)
+    # (route-tables/routes.bin is a file of this source: placements drawn at random are searched again)
+    add_test(NAME ai_route_tables COMMAND route_table_tests "${CMAKE_CURRENT_SOURCE_DIR}/route-tables/routes.bin")
     # The reading of the real game's screen (play/realgame_read.h, realgame_follow.h), with pictures drawn from rounds of this program.
     add_executable(realgame_tests tests/realgame_tests.cpp play/realgame_read.h play/realgame_follow.h play/realgame_drive.h play/realgame_film.h play/realgame_log.h play/realgame_menu.h play/realgame_pace.h ai/observe.h ai/agents.h)
     target_link_libraries(realgame_tests PRIVATE Threads::Threads)

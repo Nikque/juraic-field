@@ -1,11 +1,14 @@
-// Makes the tables of ai/route_table.h.
+// Makes the tables of ai/route_table.h: whole ones first (tools/route_table_whole.h), and of them the file the game reads.
 //
 //   route_table_gen chunks <tier>                      the number of chunks of a tier
 //   route_table_gen gen <set> <tier> <chunk> <file>    searches the fields of one chunk and writes what it found
 //   route_table_gen assemble <set> <kind> <radix> <table> <chunk file or directory>... [--partial]
-//   route_table_gen sample <table> <count> <seed>      searches keys drawn evenly from the table again, and from all
-//                                                      fields of its radix; counts those that differ (values the game
-//                                                      does not take, route::takenStraight, as not held)
+//   route_table_gen fold <routes.bin> <table>...       makes the file of the game of whole tables, reads it again and
+//                                                      compares every placement of every field with them
+//   route_table_gen compare <routes.bin> <table>...    that comparison alone
+//   route_table_gen sample <routes.bin> <count> <seed> searches keys drawn evenly from each of its tables again; counts
+//                                                      those that differ (values the game does not take,
+//                                                      route::takenStraight, as not held)
 //
 // set: rec = the clock of Rules::cancel (recordedRules), both kinds; srec = that clock, the straight way only; def =
 // DEFAULT_TIMING, the straight way only; pic = the clock of Rules::cancel, whether the own way of the AI that plays from
@@ -15,7 +18,7 @@
 // keys of all fields, the fields of tier 1 left out. A chunk is written to <file>.part and renamed when it is whole, so
 // that a run stopped anywhere is taken up again by the chunks with no file. A table is written only when every legal
 // placement of every field of its radix is in the chunks given (--partial: what is there).
-#include "../ai/route_tables.h"
+#include "route_table_whole.h"
 #include <algorithm>
 #include <chrono>
 #include <cstring>
@@ -184,7 +187,7 @@ int assemble(int set, route::Kind kind, int radix, const std::string& table, con
         }
     }
     std::sort(files.begin(), files.end());
-    route::Builder b(kind, set != 0 ? route::Clock::Recorded : route::Clock::Default, radix);
+    route::whole::Builder b(kind, set != 0 ? route::Clock::Recorded : route::Clock::Default, radix);
     if (kind == route::Kind::Picture) b.setPolicy(route::picturePlanner().routePolicy());
     std::vector<uint8_t> seen(size_t(b.boards()), 0);
     ChunkHeader h;
@@ -219,40 +222,88 @@ int assemble(int set, route::Kind kind, int radix, const std::string& table, con
     return 0;
 }
 
-int sample(const std::string& path, uint64_t count, uint64_t seed) {
-    route::Table t;
+// Every placement of every field: held by the file as by the whole tables, with the same value.
+int compare(const std::string& file, const std::vector<std::string>& tables) {
     std::string error;
-    if (!t.open(path, error)) return std::cerr << error << '\n', 1;
-    const route::Header& h = t.header();
-    const auto kind = route::Kind(h.kind);
-    const auto clock = route::Clock(h.clock);
-    Rng random(seed, 255);
-    uint64_t held = 0, absent = 0, wrong = 0, illegal = 0;
-    const auto start = std::chrono::steady_clock::now();
-    for (uint64_t i = 0; i < count; ++i) {
-        const uint32_t board = uint32_t((uint64_t(random.next()) << 32 | random.next()) % h.boards);
-        const int id = int(random.next() % PLACEMENTS);
-        const GameField g = route::boardOf(board, int(h.radix));
-        if (!(legalPlacements(g) >> id & 1)) {
-            ++illegal;
-            continue;
-        }
-        route::Value v;
-        if (!t.at(board, id, v) || (kind == route::Kind::Straight && !route::takenStraight(v, t.timing))) {
-            ++absent;
-            continue;
-        }
-        ++held;
-        const route::Value s = route::compute(kind, clock, g, id);
-        if (s != v) {
-            ++wrong;
-            if (wrong <= 20)
-                std::cout << "differs: field " << board << " placement " << id << " table " << v.a << ',' << v.b << ',' << v.c << " search " << s.a << ','
-                          << s.b << ',' << s.c << '\n';
-        }
+    if (!route::loadFile(file, error)) return std::cerr << error << '\n', 1;
+    uint64_t wrong = 0;
+    int there = 0, compared = 0;
+    for (const auto kind : {route::Kind::Straight, route::Kind::Fastest, route::Kind::Picture})
+        for (int c = 0; c < 2; ++c) there += route::loaded().of(kind, c).loaded();
+    for (const auto& name : tables) {
+        route::whole::Table whole;
+        if (!whole.open(name, error)) return std::cerr << error << '\n', 1;
+        const auto& h = whole.header();
+        const route::Table& folded = route::loaded().of(route::Kind(h.kind), int(h.clock));
+        if (!folded.loaded() || !(folded.header().policy == h.policy)) return std::cerr << file << ": has no such table: " << name << '\n', 1;
+        uint64_t held = 0, differ = 0;
+        for (uint32_t high = 0, key = 0; high < route::HIGH; ++high)
+            for (uint32_t low = 0; low < route::LOW; ++low, ++key) {
+                uint32_t board = 0;
+                const bool has = toRadix(key, int(h.radix), board);
+                for (int id = 0; id < PLACEMENTS; ++id) {
+                    route::Value a, b;
+                    const bool in = has && whole.at(board, id, a), found = folded.at(low, high, id, b);
+                    held += in, differ += in != found || (in && a != b);
+                }
+            }
+        std::cout << name << ": " << uint64_t(route::BOARDS) * PLACEMENTS << " placements compared, " << held << " held, " << differ << " differ" << std::endl;
+        wrong += differ, ++compared;
     }
-    const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-    std::cout << path << ": " << count << " keys, " << illegal << " not legal, " << held << " held, " << absent << " not held, " << wrong << " differ; " << s << " s\n";
+    if (compared != there) return std::cerr << file << ": " << there << " tables, " << compared << " compared\n", 1;
+    return wrong ? 1 : 0;
+}
+
+int fold(const std::string& file, const std::vector<std::string>& tables) {
+    route::whole::Folding folding;
+    std::string error;
+    for (const auto& name : tables) {
+        route::whole::Table whole;
+        if (!whole.open(name, error) || !folding.add(whole, error)) return std::cerr << error << '\n', 1;
+    }
+    if (!folding.write(file, error)) return std::cerr << error << '\n', 1;
+    std::cout << file << ": " << std::filesystem::file_size(file) << " bytes" << std::endl;
+    return compare(file, tables);
+}
+
+int sample(const std::string& path, uint64_t count, uint64_t seed) {
+    std::string error;
+    if (!route::loadFile(path, error)) return std::cerr << error << '\n', 1;
+    uint64_t wrong = 0;
+    for (const auto kind : {route::Kind::Straight, route::Kind::Fastest, route::Kind::Picture})
+        for (const auto clock : {route::Clock::Default, route::Clock::Recorded}) {
+            const route::Table& t = route::loaded().of(kind, int(clock));
+            if (!t.loaded()) continue;
+            Rng random(seed, 255);
+            uint64_t held = 0, absent = 0, differ = 0, illegal = 0;
+            const auto start = std::chrono::steady_clock::now();
+            for (uint64_t i = 0; i < count; ++i) {
+                const uint32_t board = uint32_t((uint64_t(random.next()) << 32 | random.next()) % route::BOARDS);
+                const int id = int(random.next() % PLACEMENTS);
+                const GameField g = route::boardOf(board, route::STATES);
+                if (!(legalPlacements(g) >> id & 1)) {
+                    ++illegal;
+                    continue;
+                }
+                route::Value v;
+                if (!t.find(g, id, v) || (kind == route::Kind::Straight && !route::takenStraight(v, t.timing))) {
+                    ++absent;
+                    continue;
+                }
+                ++held;
+                const route::Value s = route::compute(kind, clock, g, id);
+                if (s != v) {
+                    ++differ;
+                    if (differ <= 20)
+                        std::cout << "differs: field " << board << " placement " << id << " table " << v.a << ',' << v.b << ',' << v.c << " search " << s.a << ','
+                                  << s.b << ',' << s.c << '\n';
+                }
+            }
+            const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+            std::cout << route::tableName(kind, clock) << ": " << count << " keys, " << illegal << " not legal, " << held << " held, " << absent << " not held, "
+                      << differ << " differ; " << s << " s\n";
+            wrong += differ;
+        }
     return wrong ? 1 : 0;
 }
 
@@ -278,8 +329,10 @@ int main(int argc, char** argv) {
         std::erase_if(inputs, [&](const std::string& s) { return s == "--partial" ? (partial = true) : false; });
         return assemble(set, kind, radix, a[4], inputs, partial);
     }
+    if (a.size() >= 3 && a[0] == "fold") return fold(a[1], {a.begin() + 2, a.end()});
+    if (a.size() >= 3 && a[0] == "compare") return compare(a[1], {a.begin() + 2, a.end()});
     if (a.size() == 4 && a[0] == "sample") return sample(a[1], std::strtoull(a[2].c_str(), nullptr, 10), std::strtoull(a[3].c_str(), nullptr, 10));
     std::cerr << "usage: route_table_gen chunks <tier> | gen <rec|srec|def|pic> <tier> <chunk> <file> | assemble <rec|srec|def|pic> <straight|fastest|picture> <radix> <table> "
-                 "<chunks>... [--partial] | sample <table> <count> <seed>\n";
+                 "<chunks>... [--partial] | fold <routes.bin> <table>... | compare <routes.bin> <table>... | sample <routes.bin> <count> <seed>\n";
     return 2;
 }

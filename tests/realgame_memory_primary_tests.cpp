@@ -949,6 +949,20 @@ int main() {
         f.put(lists + 0x238, uint8_t(0));
         s = readPrimarySeat14(b, 0, f.read);
         check(s && s->pairsKnown && !s->listedKnown, "... and nothing when the list does not have them so");
+        // Opening frame before pair 0 enters the hands: the standing window matches indices 0..2 of the list.
+        for (int i = 0; i < 6; ++i) f.put(lists + 0x238 + uint64_t(i), window[i]);
+        f.put(lists + 0x238 + 6, uint8_t(1)), f.put(lists + 0x238 + 7, uint8_t(2));
+        f.put(Fixture::operate(0) + 0x9d, uint8_t(0));
+        f.put(Fixture::operate(0) + 0xa0, uint32_t(0));
+        primaryListedPairs14 = false;
+        f.touched.clear();
+        s = readPrimarySeat14(b, 0, f.read);
+        check(s && s->windowKnown && !s->listedKnown && !f.touched.count(Fixture::root(0) + 0x30),
+              "opening frame does not read the list while extra reads are off");
+        primaryListedPairs14 = true;
+        s = readPrimarySeat14(b, 0, f.read);
+        check(s && s->windowKnown && s->listedKnown && s->listed[0].axis == juraic::Cell(4) && s->listed[0].child == juraic::Cell(3),
+              "opening frame reads the pairs beyond the window before pair 0 appears");
         primaryListedPairs14 = false;
     }
     std::printf("memory first: %d checks, %d failures\n", checks, failed);

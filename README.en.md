@@ -2,7 +2,7 @@
 
 [日本語 README](README.md)
 
-[Changes from v0.9.7 to v1.1 (Japanese)](docs/changes-since-0.9.7.md)
+[Changes from v0.9.7 to v1.2 (Japanese)](docs/changes-since-0.9.7.md)
 
 Juraic Field is a falling-block puzzle program for versus and solo play. It has solo chain building ("toko"), two players on one PC, matches against the versus AI "Juraic", AI-versus-AI matches to watch, network matches between two people, saving and playing back replays, and a generator of chain boards. It runs on Windows 10 / 11 (64-bit), Linux (x86-64), macOS (Apple silicon) and Android (arm64). The screens are in Japanese.
 
@@ -119,10 +119,10 @@ The settings have four parts.
 | --- | --- |
 | ルール (rules) | colours (3 to 5), pieces that clear, correction of the first pairs, game speed, drop bonus, garbage rate, margin time, chain requirement, all-clear bonus, garbage that falls at once, rounds to win a set, sets to win a match, delay of a network match |
 | 操作 (controls) | pre-input, diagonal input, quick drop, cancels |
-| AI | search (automatic / by hand) with its width, depth, number of made-up sequences and threads, when a choice begins, its time, whether a building move may fire the main chain, the route tables, larger caches of the reading, the kind of AI and its level (the 2P side, and the 1P side when two AIs are watched) |
+| AI | search (automatic / by hand) with its width, depth, number of made-up sequences and threads, search threads for Lv50 and Lv51, when a choice begins, its time, whether a building move may fire the main chain, the route tables, larger caches of the reading, the kind of AI and its level (the 2P side, and the 1P side when two AIs are watched) |
 | 表示と音 (display and sound) | volume, chain preview, landing position, pictures (1P field, 2P field, the rest) and how dark, music (match, solo, menu) and its volume |
 
-先取本数 is the number of rounds needed to win a set, and 先取セット数 is the number of sets needed to win a match. The default is one set of two rounds; both can be set up to 99.
+先取本数 is the number of rounds needed to win a set, and 先取セット数 is the number of sets needed to win a match. The default is one set of two rounds; both can be set up to 200 (99 in a network match).
 
 During a match, the number won is shown between the two fields: up to five as a row of marks (★ and ◆), and beyond that as numbers ("★ won / needed").
 
@@ -130,8 +130,9 @@ During a match, the number won is shown between the two fields: up to five as a 
 
 - When a match ends, its replay is saved as `.jfreplay` in the folder `replays` next to the executable. In solo play, F5 saves one.
 - To play a replay, choose it under リプレイを見る in the menu, or drop the file onto the window. During a network match, a dropped file is not opened.
-- During playback, Space pauses, holding → plays at four times the speed, and R starts again from the beginning.
-- A replay is a text file that records only the seed of the pieces, the rules and the buttons of every frame. It relies on the same seed and buttons always giving the same game.
+- During playback, Space pauses, holding → plays at four times the speed, and R starts again from the beginning. H hides the list of keys on the screen.
+- For matches of Lv50, Lv51 and Lv51Ex, the win chance is shown during playback as well.
+- A replay is a text file that records the seed of the pieces, the rules, the buttons of every frame, and notes of the AI such as its name and win chance. It relies on the same seed and buttons always giving the same game.
 
 ### Pictures and music
 
@@ -163,12 +164,9 @@ During a match, the number won is shown between the two fields: up to five as a 
 - In matches against the AI and in AI-versus-AI matches, you can change the AI level using a single selector on the screen shown after the match. The change applies from the next match. Holding the button down on a level keeps changing it.
 - It uses up to 24 CPU threads: two fewer than the logical cores of the PC, or one fewer on PCs with fewer than eight logical cores.
 - Each decision is kept within 180 ms and is finished before the frame in which the next pair appears; on a slow PC the search is made narrower. After a round in which the AI was short of time, the top of the screen shows 処理落ち: AI が弱くなった可能性 ("slowdown: the AI may have played weaker").
-- The moves that place a pair are looked up in the AI's route tables in the folder `route-tables` next to the game's executable instead of being searched. The AI plays the same moves as without them and decides sooner. The Windows and Linux packages have these four tables (about 1 GB in all once extracted); the macOS and Android versions do not, and search the ways instead (the same moves):
-  - `straight-default.jrt`: dropping a pair straight down, without cancels
-  - `straight-recorded.jrt`: dropping a pair straight down, with cancels
-  - `fastest-recorded.jrt`: the soonest way to place a pair, with cancels (the reading of the Ex levels)
-  - `picture-recorded.jrt`: whether the Ex of the real game's screen capture can skip its search for a shorter way
-- The tables are read at start. When a table is missing, broken or of another version, no table is used and the ways are searched (the same moves, decided more slowly). The setting AI の置き方の表 can also turn them off (from the next start).
+- The moves that place a pair are looked up in the AI's route tables (`routes.bin` in the folder `route-tables`, about 3.5 MB) instead of being searched. The AI plays the same moves as without them and decides sooner. Every package has the tables: next to the game's executable on Windows and Linux, inside the application on macOS and Android.
+- The tables are read at start. When they are missing, broken or of another version, they are not used and the ways are searched (the same moves, decided more slowly). The setting AI の置き方の表 can also turn them off (from the next start).
+- The four `.jrt` files that the folder `route-tables` had up to v1.1 (about 1 GB in all) are no longer used. They do no harm when they are still there, and you can delete them.
 
 ### Lv50 and Lv51
 
@@ -176,11 +174,20 @@ During a match, the number won is shown between the two fields: up to five as a 
 - An AI that plays with a neural network and a tree search. The weights of the network were learned from matches against itself and from records of other matches.
 - In the matches of this program it uses only what the screen shows: both fields and the visible pairs.
 - It plays matches with cancels on, four colours, groups of four and the normal game speed. With another number of colours, group size or game speed Lv39Ex plays instead, and the screen says so. Lv39Ex also plays the rest of a round when the thinking of Lv50 stops, or gives no answer for three pairs in a row. With キャンセル (cancels) off the level becomes Lv39.
-- When two AIs are watched, the AI part of the settings has what each of the two is shown beyond the screen, all off at first and never used against a person or over a network: every pair to come (先の組を全部見せる, 128 pairs), the columns the next garbage falls in (次のおじゃまの列を見せる), and the pair in the other player's hands as it moves (相手の操作を見せる, Lv50 and Lv51 only).
+- When two AIs are watched, the AI part of the settings lets you choose separately what each of the two AIs is shown beyond the screen. All are off by default, and they are never used against a person or in a network match.
+  - 先の組を全部見せる (show all future pairs): reads up to 128 future pairs. This also applies to Lv 1 to Lv 39Ex. Turning it on with Lv51 switches automatically to Lv51Ex, which uses dedicated weights trained to read future pairs; Lv50 does not switch.
+  - おじゃまの列を見せる (show garbage columns): reads which columns garbage falls in. Lv50, Lv51 and Lv51Ex read not only the next garbage drop but also the columns of later drops (the same condition as 乱数の種の読み取り in the real-game 2P mode). Lv 1 to Lv 39Ex read only the next drop, as before.
+  - 相手の操作を見せる (show opponent's moves): reads which placements are still reachable from the current position of the opponent's falling pair. Used only by Lv50 and Lv51.
+- While playing as Lv51Ex, if the future pairs cannot be read, ordinary Lv51 plays until they can be read again, and the screen shows a notice. Ordinary Lv51 also plays when the dedicated weights are missing or cannot be loaded.
 - During a match, the win chance is shown between the two fields.
   - The number is the win chance from the side of that AI when it last chose a placement. Below it is the number of searches made for that move.
   - The graph is the win chance through the round. Above the middle line that AI is ahead; below it the opponent is ahead.
-- It thinks all the time during a match. It uses one CPU thread fewer than the number of physical cores, up to about 12 (on Android, up to half the number of cores). With more cores it reads deeper. It uses more memory with more threads, about 0.6 GB with 2 and about 1.7 GB with 12, and gives it back about 30 seconds after the match is left.
+- It thinks all the time during a match. You can choose the number of CPU threads under Lv50・Lv51 の探索スレッド in the AI part of the settings; changes take effect from the next match. When watching Lv50 or Lv51 play each other, the threads are split between the two seats. More threads let it read deeper.
+  - 自動（SMT なし） (automatic, without SMT; default): uses one CPU thread fewer than the number of physical cores, up to about 12 (on Android, up to half the number of cores).
+  - 自動（SMT も使う） (automatic, with SMT): uses both threads of each physical core, leaving cores free for the display (2 cores on PCs with 12 or more physical cores, 1 otherwise; in the real-game 2P mode, a quarter of the cores, at least 2). On PCs with too few cores to benefit, it uses the same count as 自動（SMT なし）.
+  - 1 本 to all logical cores of the PC: uses the chosen number of threads.
+- With more threads, it enlarges the table that remembers evaluated positions (4× at 8 or more threads, 2× at 4 to 7 threads; not enlarged when free memory is low). This reduces re-evaluating the same positions and lets it read deeper.
+- It uses more memory with more threads: about 0.6 GB with 2 threads and about 1.7 GB with 12 threads. Each additional thread adds about 120 MB, so the count is capped to what fits in free memory. The memory is released about 30 seconds after the match is left.
 - On Windows and Linux it needs the folder `lv50` next to the executable. Without it Lv39Ex plays instead. On macOS and Android it is inside the application.
 
 ## Juraic playing 2P of the real game (Windows, a trial)
@@ -194,9 +201,9 @@ During a match, the number won is shown between the two fields: up to five as a 
 - 盤面の取得方法 defaults to reading the memory; with Lv51, chosen at first, it is メモリ読み取り（キャンセルあり）. Choosing Ex in the default memory mode switches to メモリ読み取り（キャンセルあり）. Screen capture also supports Ex. Screen capture holds each tap for two frames and accepts a faster route only if a one-frame input delay still lands the pair at the same position and orientation.
 - On the real game's screen of the characters, the character of 2P is picked and confirmed automatically, always the same one; when the cursor cannot be read, it stays with the character of that moment.
 - 入力方式 defaults to キー（スキャンコード）. Assign a keyboard to the 2P side in the real game.
-- The kind and the level of the AI can be changed on that screen. Each time it opens, they start from those of the 2P side in the settings.
+- The kind and the level of the AI can be changed on that screen. The chosen level and cancel setting are kept until the program is closed; if you change the 2P AI or cancel setting on the settings screen, the new setting takes effect the next time this screen opens.
 - You can choose Lv50 and Lv51 as well. They play with メモリ読み取り（キャンセルあり）, and the screen shows the [win chance](#lv50-and-lv51). When you change to one of them after the play has begun, it plays from the next round.
-- 先の組の読み取り, 乱数の種の読み取り and 相手の入力の読み取り are オフ (off) by default. When they are on, the AI also uses what the real game does not show on its screen. Only Lv50 and Lv51 use 相手の入力の読み取り.
+- 先の組の読み取り, 乱数の種の読み取り and 相手の入力の読み取り are オフ (off) by default. When they are on, the AI also uses what the real game does not show on its screen. Turning on 先の組の読み取り with Lv51 switches automatically to Lv51Ex (not with Lv50). Only Lv50 and Lv51 use 相手の入力の読み取り.
 - Install the [ViGEmBus driver](#installing-the-virtual-pad-driver-vigembus) if you select 仮想パッド (virtual pad). In Steam, set Steam Input to disabled for the real game (Properties → Controller): more of the inputs then reach its next frame.
 - The following parts for investigating bugs are built only with `JURAIC_REALGAME_DEBUG=ON` in CMake. The released packages do not have them.
   - The record of each reading, written to `realgame\<date and time>` next to the executable. It can exceed 2 GB in one session.

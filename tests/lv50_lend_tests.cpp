@@ -75,6 +75,8 @@ static void testWatchFailure() {
     failStart = false;
     card.reset();
     check(starts == 1 && t.there && !lender->lent(), "a watch was started on return");
+    lender->retryWatch();
+    check(comes([&] { return t.freed == 1; }, 2000), "last seat retained after a failed watch start");
 }
 
 static void testLastSeat() {
@@ -343,7 +345,7 @@ static void testSampleMemory() {
     options.int8 = options.int8Policy = false;
     std::string error;
     check(model.load(weight(), error, options), error);
-    check(!model.hasIdle(), "the sample kept a workspace");
+    check(!model.workspaces(), "the sample kept a workspace");
     const std::string name = model.name();
     const auto isa = model.isa();
     juraic::net::lnet::Raw raw;
@@ -358,6 +360,91 @@ static void testSampleMemory() {
     direct->eval(raw.sample.data(), 1, &old, nullptr);
     model.eval(raw.sample.data(), 1, &got);
     check(!std::memcmp(&got, &old, sizeof old), "production engine bits");
+}
+
+// Many threads at once, each with a workspace of its own: the same answers to the bit, also while the workspaces are taken away between
+// two sums; and threads begun anew take over what those before them left.
+static void testManyThreads() {
+    juraic::net::LNet model;
+    std::string error;
+    check(model.load(weight(), error), error);
+    juraic::net::lnet::Raw raw;
+    check(raw.read(weight(), error), error);
+    const size_t n = std::min<size_t>(raw.sample.size(), 48);
+    std::vector<juraic::net::Eval> want(n);
+    std::memset(want.data(), 0, n * sizeof want[0]);
+    for (size_t i = 0; i < n; ++i) model.eval(&raw.sample[i], 1, &want[i]);
+    model.strip().reset();
+    const int64_t before = model.counts().evals;
+    model.share(2);
+    constexpr int THREADS = 12;
+    const auto run = [&](int laps, bool taking) {
+        std::atomic<int> wrong{0}, ready{0};
+        std::atomic<bool> over{false};
+        std::vector<std::thread> all;
+        for (int who = 0; who < THREADS; ++who)
+            all.emplace_back([&, who] {
+                juraic::net::Eval got;
+                model.eval(&raw.sample[0], 1, &got);
+                for (++ready; ready < THREADS;) std::this_thread::yield(); // (all of them alive at the same time)
+                for (int k = 0; k < laps; ++k) {
+                    const size_t i = size_t(k * 7 + who * 5) % n;
+                    std::memset(&got, 0, sizeof got);
+                    model.eval(&raw.sample[i], 1, &got);
+                    wrong += std::memcmp(got.logit, want[i].logit, sizeof got.logit) || got.value != want[i].value;
+                }
+            });
+        std::thread taker([&] {
+            for (; taking && !over; std::this_thread::sleep_for(Millis(1))) model.strip().reset();
+        });
+        for (std::thread& t : all) t.join();
+        over = true, taker.join();
+        check(!wrong, "other answers on many threads " + std::to_string(wrong));
+    };
+    run(60, false);
+    check(model.workspaces() == THREADS, "workspaces " + std::to_string(model.workspaces()));
+    run(20, false), run(20, false);
+    check(model.workspaces() == THREADS, "workspaces left over by threads that ended");
+    check(model.counts().evals == before + THREADS * (61 + 21 + 21), "evaluations counted");
+    run(400, true);
+    model.strip().reset();
+    check(!model.workspaces() && model.counts().evals == before + THREADS * (61 + 21 + 21 + 401), "after the last was taken");
+}
+
+// Two models, each with threads of its own: threads begun anew in the other order take over what was left, and nothing is made besides.
+static void testTwoModels() {
+    juraic::net::LNet one, two;
+    std::string error;
+    check(one.load(weight(), error) && two.load(weight(), error), error);
+    juraic::net::lnet::Raw raw;
+    check(raw.read(weight(), error), error);
+    one.strip().reset(), two.strip().reset();
+    constexpr int THREADS = 12;
+    const auto run = [&](std::initializer_list<juraic::net::LNet*> order) {
+        std::atomic<int> ready{0};
+        std::atomic<bool> over{false};
+        std::vector<std::thread> all;
+        for (juraic::net::LNet* model : order) {
+            const int want = int(all.size()) + THREADS;
+            for (int k = 0; k < THREADS; ++k)
+                all.emplace_back([&, model] {
+                    juraic::net::Eval got;
+                    for (int lap = 0; lap < 3; ++lap) model->eval(raw.sample.data(), 1, &got);
+                    for (++ready; !over;) std::this_thread::sleep_for(Millis(1));
+                });
+            while (ready < want) std::this_thread::sleep_for(Millis(1)); // (the numbers of the threads go by the order)
+        }
+        over = true;
+        for (std::thread& t : all) t.join();
+        return one.workspaces() + two.workspaces();
+    };
+    check(run({&one, &two}) == 2 * THREADS, "workspaces of two models");
+    for (int k = 0; k < 3; ++k) {
+        int all = run({&two, &one});
+        check(all == 2 * THREADS, "workspaces of two models, the threads in the other order " + std::to_string(all));
+        all = run({&one, &two});
+        check(all == 2 * THREADS, "workspaces of two models, in the first order again " + std::to_string(all));
+    }
 }
 
 static void testSharedCounts() {
@@ -380,6 +467,8 @@ int main(int argc, char** argv) {
     if (argc > 1) folder = argv[1];
     try {
         testSharedCounts();
+        testManyThreads();
+        testTwoModels();
         testWatchFailure();
         testColumnRetry();
         testWideCounts();

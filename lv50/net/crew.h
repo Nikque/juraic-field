@@ -86,6 +86,32 @@ private:
 };
 inline thread_local Alarm* alarm = nullptr; // このスレッドの目覚まし（木の持ち主が入れる）
 
+// いま動いているスレッドの番号：0 から、空いている一番小さい物。終わったスレッドの番号は、次のスレッドが使う。
+// 通し番号（1 から）は使い回さないので、番号が同じでも、別のスレッドと見分けられる。
+class ThreadNumber {
+public:
+    static constexpr int MOST = 128;
+    int number = -1;
+    const uint64_t serial = ++made_;
+    static const ThreadNumber& mine() {
+        static thread_local const ThreadNumber me;
+        return me;
+    }
+    static uint64_t at(int n) { return at_[n].load(std::memory_order_relaxed); } // いまその番号のスレッドの、通し番号（0：空き）
+
+private:
+    ThreadNumber() {
+        for (int n = 0; n < MOST && number < 0; ++n)
+            if (uint64_t none = 0; at_[n].compare_exchange_strong(none, serial)) number = n;
+        if (number < 0) number = 0; // （全部使っている時だけ、ほかのスレッドと同じ番号になる）
+    }
+    ~ThreadNumber() {
+        uint64_t me = serial;
+        at_[number].compare_exchange_strong(me, 0);
+    }
+    static inline std::atomic<uint64_t> made_{0}, at_[MOST]{};
+};
+
 // v が was と違う値になるまで、少し回ってから眠って待つ。目覚ましのあるスレッドは、用が来た時も戻る。
 inline void waitChange(std::atomic<uint32_t>& v, uint32_t was, int spins) {
     for (int k = 0; k < spins; ++k, relax())

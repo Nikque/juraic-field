@@ -33,11 +33,20 @@ inline constexpr std::chrono::seconds KEEP{30}; // どの席にも貸してい�
 std::shared_ptr<const Prepared> load(const fs::path& tables, const fs::path& weight, const std::string& settings);
 std::shared_ptr<const Prepared> prepared(int level);
 // 席に渡す設定：評価器は、席が（考えるスレッドまで全部）無くなるまでの札を兼ねる。
-inline seat::Config seatConfig(const Prepared& p) {
+inline seat::Config seatConfig(const Prepared& p, bool listed = false) {
     seat::Config config = p.config;
     if (p.lender) config.room.evaluator = std::shared_ptr<net::Evaluator>(p.lender->lend(), p.config.room.evaluator.get());
+    if (listed) {
+        if (const auto extra = prepared(FAR_WEIGHT)) {
+            config.room.farEvaluator = seatConfig(*extra).room.evaluator;
+            config.knownOrder = true;
+        }
+    }
     return config;
 }
+
+// 席の設定に、読む本数・置き場の希望・覚える表の大きさを入れる（設定 wantedThreads と、この PC から）。real：実機の 2P モード
+void applyReading(seat::Config& config, int seats, bool real);
 
 inline void configure(Prepared& p, const fs::path& weight, net::lnet::Options options = {}) {
     // 木を分ける本数（threads=）と置き場の希望（cpus=0:2:4）は、設定の作り手の外で渡す。

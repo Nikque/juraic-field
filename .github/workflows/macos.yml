@@ -56,15 +56,17 @@ jobs:
           cmake --build build -j 4 --verbose --target juraic_field_game random_19_chain ai_match 2>&1 | tee build.log
           grep -F -- "-fprofile-instr-use=$RUNNER_TEMP/combined.profdata" build.log > profile-compile.log
           test -s profile-compile.log
-          python3 tools/native_training.py build build/JuraicField.app/Contents/MacOS/JuraicField "$RUNNER_TEMP/training" --recheck
+          python3 tools/native_training.py build build/JuraicField.app/Contents/MacOS/JuraicField "$RUNNER_TEMP/training" --recheck | tee recheck.log
+          # (the ways of the levels up to 39 looked up in route-tables/routes.bin of the bundle)
+          grep -Eq '^route tables in all rounds: [1-9][0-9]* hits' recheck.log
 
       - name: Tests
         run: |
           set -euo pipefail
-          # (the tests of the rules, the frames and the level of Lv50: built apart, without the profiles)
+          # (the tests of the rules, the frames, the level of Lv50 and the tables of the ways: built apart, without the profiles)
           cmake -S . -B test-build -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$PWD/sdl3"
-          cmake --build test-build -j 4 --target game_tests frame_tests lv50_level_tests
-          ctest --test-dir test-build --output-on-failure -R '^(game_rules|game_frames|lv50_level)$'
+          cmake --build test-build -j 4 --target game_tests frame_tests lv50_level_tests route_table_tests
+          ctest --test-dir test-build --output-on-failure -R '^(game_rules|game_frames|lv50_level|ai_route_tables)$'
           ctest --test-dir build --output-on-failure -R '^(ai_match_same_result|replay_as_on_windows_.*)$'
 
       - name: Checksums of AI matches (the same as on Windows)
@@ -112,6 +114,7 @@ jobs:
           codesign --verify --deep --strict "$expanded/JuraicField.app"
           cmp build/random_19_chain "$expanded/random_19_chain"
           cmp build/JuraicField.app/Contents/MacOS/JuraicField "$expanded/JuraicField.app/Contents/MacOS/JuraicField"
+          cmp route-tables/routes.bin "$expanded/JuraicField.app/Contents/Resources/route-tables/routes.bin"
           cp tests/fixtures/replays/ai-match-1.jfreplay* "$RUNNER_TEMP/"
           "$expanded/JuraicField.app/Contents/MacOS/JuraicField" --check-replay-expected "$RUNNER_TEMP/ai-match-1.jfreplay"
           plutil -p build/JuraicField.app/Contents/Info.plist | grep -E 'HighResolution|MinimumSystem|ShortVersion'

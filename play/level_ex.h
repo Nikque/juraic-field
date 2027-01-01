@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <string>
+#include <string_view>
 
 namespace play {
 
@@ -92,8 +93,14 @@ constexpr int netLevel(int level, int style, int mark, bool cancel) {
     if (style || level != juraic::ai::LAST_LEVEL || !cancel) return 0;
     return mark == 2 ? 50 : mark == 3 ? 51 : 0;
 }
-inline const wchar_t* netLevelText(int level) { return level == 51 ? L"Lv51　AI向け" : L"Lv50　AI向け"; }
-constexpr unsigned netLevelColor(int level) { return level == 51 ? 0xFFDA54 : 0x7CF5FF; }
+inline const wchar_t* netLevelText(int level, bool ex = false) {
+    if (level == 51 && ex) return L"Lv51Ex　AI向け"; return level == 51 ? L"Lv51　AI向け" : L"Lv50　AI向け"; }
+constexpr unsigned netLevelColor(int) { return 0x7CF5FF; }
+constexpr unsigned seatNameColor(std::string_view name) {
+    if (name == "lv50" || name == "Lv50") return netLevelColor(50);
+    if (name == "lv51" || name == "Lv51" || name == "lv51ex" || name == "Lv51Ex") return netLevelColor(51);
+    return 0xC8CEE2;
+}
 
 static_assert(stepAiLevelPick(36, false, false, 1).quiet);
 static_assert(stepAiLevelPick(36, true, false, 1).ex);

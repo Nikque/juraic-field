@@ -40,6 +40,7 @@ public:
         for (int k = 0; k < DEPTH; ++k) late_[size_t(k)] = *rules_, late_[size_t(k)].marginSeconds -= STALL * (k + 1);
         ai::Duel d = view(w, me).pub; // （まだ見えていない固定は、手の中の組として扱う）
         d.nextGarbageOrder[size_t(him_)] = w.order[him_];
+        if (w.order[him_]) d.columns[size_t(him_)] = w.d.columns[size_t(him_)];
         received_ = d.player[me_].incoming.received;
         ai::DuelPlayer& p = d.player[him_];
         if (p.phase == ai::DuelPhase::Control) return appears(d, 0);

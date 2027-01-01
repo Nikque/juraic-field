@@ -82,6 +82,15 @@ namespace juraic::net::seat {
 
 struct WorldSource {
     bool windowOnly = false;
+    virtual bool farReady() const { return true; }
+    virtual bool farWanted() const { return true; }
+    virtual bool showFar(const ai::Observation& o) const {
+        const int first = o.self().nextPair - int(o.self().phase == Phase::Control);
+        if (!farReady() || first < 0 || o.mine().count() < first + BAND) return false;
+        for (int i = first; i < first + BAND; ++i)
+            if (!o.mine().known(i)) return false;
+        return true;
+    }
     virtual ~WorldSource() = default;
     virtual void startRound(int /*seat*/, uint64_t /*seed*/) {}
     // 規則と時計。局の中で色などが変われば、席が作り直す。
@@ -106,6 +115,8 @@ struct WorldSource {
     virtual bool broken() const { return false; }
     // 世界に入れていた事（追加の読み取りで知った物）を捨てた回数。増えたら、それを使って読んだ木と答えも捨てる。
     virtual uint32_t forgot() const { return 0; }
+    // おじゃまの列が分からない状態から分かる状態へ変わった回数。増えたら根を作り直す。
+    virtual uint32_t orderFound() const { return 0; }
 };
 
 // 対戦器の観測から（net/net_agent.h の NetAgent と同じ作り方）。
@@ -152,12 +163,19 @@ public:
             std::vector<Pair> pairs;
             World w;
             if (!world(o, setup, pairs, w)) return;
+            if (!windowOnly)
+                for (int i = 0; i < 2; ++i) {
+                    const ai::DuelPlayer& p = w.d.player[i];
+                    if (!o.nextGarbageOrder[size_t(i)] || w.order[i] || (p.phase == ai::DuelPhase::Spawn && p.dropped > 0 && p.settleFrame >= o.frame - 1)) continue;
+                    w.order[i] = o.nextGarbageOrder[size_t(i)], w.d.nextGarbageOrder[size_t(i)] = w.order[i], w.d.columns[size_t(i)] = o.garbageColumns[size_t(i)];
+                }
             int bits = 0;
             while (w.d.state == RoundState::Playing && !(bits >> other & 1)) {
                 bits = advance(w);
                 if (!bits) break;
             }
             if ((bits >> other & 1) && w.d.frame - 1 == o.frame) {
+                w.known = std::min(w.known, windowKnown(w.d));
                 w.known = std::max(w.known, std::min(int(pairs.size()), windowKnown(w.d)));
                 rivalView_ = view(w, other);
                 rivalViewAt_ = o.frame;
@@ -670,6 +688,7 @@ public:
         me_ = seatIndex;
         ++game_;
         room_->clear();
+        room_->askFar(); // （前の局で渡せなかった重みを、もう一度頼む）
         room_->resume();
         chosen_ = chosenPair_ = calmPair_ = calmAsked_ = choiceWorldPair_ = -1;
         choiceWorldValid_ = false;
@@ -695,6 +714,10 @@ public:
         if (beam_) beamFailed_ = beam_->mine.failed, beamSeen_ = beamCounts();
         uint64_t mixed = seed * 0x9E3779B97F4A7C15ull + uint64_t(seatIndex);
         room_->seed(splitmix64(mixed)); // 局ごとの引き方
+        farShown_ = false;
+        farActive_.store(false, std::memory_order_relaxed);
+        farChecked_.store(false, std::memory_order_relaxed);
+        farWanted_.store(false, std::memory_order_relaxed);
         config_.source->windowOnly = !config_.see;
         config_.source->startRound(seatIndex, seed);
         forgot_ = config_.source->forgot();
@@ -715,6 +738,15 @@ public:
             prepare(o);
             if (!refused_) {
                 if (const uint32_t now = config_.source->forgot(); now != forgot_) forgot_ = now, forgetSeen();
+                if (config_.room.farEvaluator || config_.room.loadFar) {
+                    // 先の組が欠けると専用の網は弱くなる。古い答えを捨て、8組そろうまで普通の網で読む。
+                    const bool wanted = config_.source->farWanted();
+                    const bool shown = wanted && (!config_.room.farReady || config_.room.farReady->load()) && !room_->farMissing() && config_.source->showFar(o);
+                    if (shown != farShown_) farShown_ = shown, forgetSeen();
+                    farWanted_.store(wanted, std::memory_order_relaxed);
+                    farActive_.store(farShown_, std::memory_order_relaxed);
+                    farChecked_.store(true, std::memory_order_relaxed);
+                }
                 read(); // （根を替える前に、いまの根の深い控えを受け取る）
                 probe(1);
                 config_.source->watch(o, *setup_);
@@ -781,6 +813,11 @@ public:
     bool hasChoiceFor(int pair) const { return chosenPair_ == pair; }
     // 戻す前に呼ぶ：考える糸を止める（次の startRound で再開する）。
     void suspend() { room_->stop(); }
+    bool usingFar() const { return farActive_.load(std::memory_order_relaxed); }
+    bool farFallback() const {
+        return farChecked_.load(std::memory_order_relaxed) && farWanted_.load(std::memory_order_relaxed) && !farActive_.load(std::memory_order_relaxed);
+    }
+    int64_t farFallbackPairs() const { return farFallbackPairs_.load(std::memory_order_relaxed); }
     room::ThinkRoom& room() { return *room_; }
     const std::shared_ptr<Stats>& stats() const { return config_.stats; }
 
@@ -852,6 +889,8 @@ protected:
             }
         }
         chosen_ = id, chosenPair_ = o.self().phase == Phase::Control ? o.self().nextPair - 1 : o.self().nextPair;
+        if (!refused_ && farWanted_.load(std::memory_order_relaxed) && !farShown_)
+            farFallbackPairs_.fetch_add(1, std::memory_order_relaxed);
         if (rooted && id >= 0) choiceWorld_ = w, choiceWorldValid_ = true, choiceWorldPair_ = chosenPair_;
         // （②' は見えない組を引いて深く読んだ答えなので、浅い答えには数えない。数は stats の from[5] と記録に残る）
         // （今の根をもう読み切っている時も数えない：どこへ置いても負けが確定した組は、試行0で読み終わる）
@@ -1301,6 +1340,12 @@ private:
     static constexpr int FAR_LEAST = 4;
     void seeMore(const ai::Observation& o, std::vector<Pair>& pairs, World& w) const {
         w.knownOrder = config_.see && config_.knownOrder;
+        if (config_.room.farEvaluator || config_.room.loadFar) {
+            const int first = o.self().nextPair - int(o.self().phase == Phase::Control);
+            w.farShown = farShown_ && int(pairs.size()) >= first + BAND;
+            w.knownOrder = w.farShown;
+            if (w.farShown) w.beyond = true, w.known = int(pairs.size());
+        }
         if (!config_.see) {
             const int limit = windowKnown(w.d);
             if (int(pairs.size()) > limit) pairs.resize(size_t(limit));
@@ -1314,7 +1359,7 @@ private:
             const ai::DuelPlayer& p = w.d.player[i];
             // （観測がまだ降る前の姿で、World ではもう降っている：観測の順は、その降りの物）
             if (!o.nextGarbageOrder[size_t(i)] || w.order[i] || (p.phase == ai::DuelPhase::Spawn && p.dropped > 0 && p.settleFrame >= o.frame - 1)) continue;
-            w.order[i] = o.nextGarbageOrder[size_t(i)], w.d.nextGarbageOrder[size_t(i)] = w.order[i];
+            w.order[i] = o.nextGarbageOrder[size_t(i)], w.d.nextGarbageOrder[size_t(i)] = w.order[i], w.d.columns[size_t(i)] = o.garbageColumns[size_t(i)];
         }
     }
 
@@ -1401,6 +1446,15 @@ private:
         const View* ahead = more && !own && aheadValid_ && (!predicted_.attacked || aheadAgain_) && p.nextPair == ahead_.pub.player[root.seat].nextPair - 1 ? &ahead_ : nullptr;
         postedMark_ = room::markOf(root, game_, uint32_t(own ? p.nextPair - 1 : p.nextPair));
         if (root.rivalKnown) root.rivalView.knownOrder = root.world.knownOrder;
+        if ((config_.room.farEvaluator || config_.room.loadFar) && root.rivalKnown) {
+            // 相手が組を持った時の盤を保ち、その組から先の帯だけを同じツモで作り直す。
+            View& v = root.rivalView;
+            const int first = v.pub.player[v.seat].nextPair - 1;
+            v.bandCount = std::min(v.bandCount, std::clamp(windowKnown(v.pub) - first, 0, BAND));
+            for (int k = 0; k < BAND; ++k)
+                v.band[k] = root.world.farShown && first + k < root.world.known ? pairAt(root.world, first + k)
+                          : k < v.bandCount ? v.band[k] : Pair{EMPTY, EMPTY};
+        }
         if (!config_.see && root.rivalKnown) {
             View& v = root.rivalView;
             v.aheadCount = 0, v.order.reset(), v.opOrder.reset(), v.pub.nextGarbageOrder = {}, v.columns = {};
@@ -1423,7 +1477,9 @@ private:
         const bool has = config_.source->rivalNow(now);
         if (has != postedRival_.has_value()) return true;
         if (!has || o.frame - postedAt_ < config_.room.extra.slack / 2) return false;
+        if (now.gone != postedRival_->gone) return true;
         for (int id = 0; id < PLACEMENTS; ++id) {
+            if (now.gone >> id & 1) continue;
             if ((now.check[size_t(id)] > 0 || postedRival_->check[size_t(id)] > 0) && now.check[size_t(id)] != postedRival_->check[size_t(id)]) return true;
             if (const float a = now.share[size_t(id)], b = postedRival_->share[size_t(id)]; a > 2 * b || b > 2 * a) return true;
         }
@@ -1450,7 +1506,7 @@ private:
         // （窓の先の組は、1組進むたびに数が増えるだけで、根は同じ。渡し直すと、決める瞬間の答えが浅い根の物になる）
         const int window = std::max(o.player[0].nextPair, o.player[1].nextPair) + 3;
         const auto counted = [&](int n) { return n >= window + FAR_LEAST ? -1 : n; };
-        mix(counted(o.tsumo.count())), mix(counted(o.tsumo1.count())), mix(chosenPair_), mix(chosen_), mix(airPair_), mix(early);
+        mix(counted(o.tsumo.count())), mix(counted(o.tsumo1.count())), mix(chosenPair_), mix(chosen_), mix(airPair_), mix(early), mix(config_.source->orderFound());
         sign |= 1;
         bool blind = early && olderSign_ == sign && olderHeld(); // 先に読む根へ移れるか
         // （先へ進めていない根は、作った時に見えていた事だけの物なので、相手の時計の遅れが後で変わっても正しいまま。遅れが減った分は、相手を早く見る
@@ -1982,6 +2038,9 @@ private:
     GameField calmField_;
     Way way_{};                                                     // 空中で替えた手の実際の時刻（wayPair_ の組）
     size_t checked_ = 0;                                            // 両席の列を比べ終えた組数
+    bool farShown_ = false;
+    std::atomic<bool> farActive_{false}, farChecked_{false}, farWanted_{false};
+    std::atomic<int64_t> farFallbackPairs_{0};
     uint32_t game_ = 0, fallback_ = 0, forgot_ = 0; // forgot_：最後に見た WorldSource::forgot
     uint64_t signature_ = 0, ticket_ = 0, errorsAtStart_ = 0;
     int64_t thirdAt_ = -1;

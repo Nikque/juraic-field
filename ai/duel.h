@@ -374,32 +374,19 @@ struct Duel {
     // the AI cannot know them, so its reading takes them from here.
     Rng garbageRng[2]{Rng(0), Rng(0)};
     bool fullGarbageOrder = false;
+    bool keepRowOrder = false; // (when columns is unset, a drop of whole rows uses no random draws so the next order stays)
     std::array<std::optional<std::array<uint8_t, W>>, 2> nextGarbageOrder{};
-    // Only a seat whose random state was read knows the order after the next drop.
-    struct Columns {
-        uint32_t state;
-        uint8_t cursor;
-        bool operator==(const Columns&) const = default;
-        uint64_t key() const { return uint64_t(state) << 8 | cursor; }
-        std::array<uint8_t, W> order() const {
-            uint32_t s = state;
-            std::array<uint8_t, W> remaining{0, 1, 2, 3, 4, 5}, out{};
-            for (size_t i = 0; i < W; ++i) {
-                s = s * 1566083941u + 2531011u;
-                const size_t pick = ((s >> 16) * (W - i)) >> 16;
-                out[(i + W - cursor) % W] = remaining[pick];
-                for (size_t j = pick; j + 1 < W - i; ++j) remaining[j] = remaining[j + 1];
-            }
-            return out;
-        }
-    };
+    // Only a seat whose random state was read, or that is told it, knows the order after the next drop.
+    using Columns = GarbageColumns;
     std::array<std::optional<Columns>, 2> columns{};
     void usedOrder(int seat, int amount) {
         auto& order = nextGarbageOrder[size_t(seat)];
         auto& c = columns[size_t(seat)];
-        if (!c) return order.reset();
-        for (int k = 0; k < W; ++k) c->state = c->state * 1566083941u + 2531011u;
-        c->cursor = uint8_t((c->cursor + amount) % W);
+        if (!c) {
+            if (!keepRowOrder || amount % W) order.reset();
+            return;
+        }
+        if (!c->use(amount)) return c.reset(), order.reset();
         order = c->order();
     }
     // Params::x3TallPaths. 0: placeFast takes the frame of the lock from the Timing tables, whatever

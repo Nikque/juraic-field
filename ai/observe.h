@@ -30,6 +30,62 @@ struct SeenTsumo {
     Pair pair(int index) const { return pairs[size_t(index)]; } // only when known(index)
 };
 
+// The orders in which garbage that does not fill a row takes the columns, as far as they are known: drop after drop.
+struct GarbageColumns {
+    // The real game: its generator, and how many of the six columns drawn last were used.
+    uint32_t state = 0;
+    uint8_t cursor = 0;
+    // A watched match (of): the next draws of Round::garbageRng, `left` of them (0: the real game). dropGarbage makes
+    // below(n) of a draw, n from 6 down to 2, so a draw is one of twelve cases: four bits each, the next one lowest.
+    uint8_t left = 0;
+    std::array<uint64_t, 2> cases{};
+    static constexpr int MOST = 32, NEEDED = W - 1; // (an order takes five draws)
+    // The cases in order, by the smallest draw of each: of the whole range, the first number out of the second.
+    static constexpr uint8_t FROM[12][2] = {{0, 1}, {1, 6}, {1, 5}, {1, 4}, {1, 3}, {2, 5}, {1, 2}, {3, 5}, {2, 3}, {3, 4}, {4, 5}, {5, 6}};
+    static GarbageColumns of(Rng rng) {
+        GarbageColumns c;
+        for (; c.left < MOST; ++c.left, rng.next()) {
+            uint64_t found = 0;
+            for (int k = 1; k < 12; ++k) found += Rng(rng).below(FROM[k][1]) >= FROM[k][0];
+            c.cases[size_t(c.left / 16)] |= found << c.left % 16 * 4;
+        }
+        return c;
+    }
+    bool operator==(const GarbageColumns&) const = default;
+    uint64_t key() const { return left ? (cases[0] * 0x9E3779B97F4A7C15ull ^ cases[1]) * 0xBF58476D1CE4E5B9ull + left : uint64_t(state) << 8 | cursor; }
+    std::array<uint8_t, W> order() const {
+        if (left) {
+            std::array<uint8_t, W> out{0, 1, 2, 3, 4, 5};
+            for (int i = 0; i < NEEDED; ++i) {
+                const auto& from = FROM[cases[0] >> i * 4 & 15];
+                std::swap(out[size_t(i)], out[size_t(i + (W - i) * from[0] / from[1])]);
+            }
+            return out;
+        }
+        uint32_t s = state;
+        std::array<uint8_t, W> remaining{0, 1, 2, 3, 4, 5}, out{};
+        for (size_t i = 0; i < W; ++i) {
+            s = s * 1566083941u + 2531011u;
+            const size_t pick = ((s >> 16) * (W - i)) >> 16;
+            out[(i + W - cursor) % W] = remaining[pick];
+            for (size_t j = pick; j + 1 < W - i; ++j) remaining[j] = remaining[j + 1];
+        }
+        return out;
+    }
+    // `amount` pieces fell. False: the order after them is not known.
+    bool use(int amount) {
+        const int n = amount % W;
+        if (!left) {
+            for (int k = 0; k < W; ++k) state = state * 1566083941u + 2531011u;
+            cursor = uint8_t((cursor + amount) % W);
+            return true;
+        }
+        if (left < n + NEEDED) return false;
+        if (n) cases[0] = cases[0] >> n * 4 | cases[1] << (64 - n * 4), cases[1] >>= n * 4, left = uint8_t(left - n);
+        return true;
+    }
+};
+
 struct Observation {
     Rules rules;
     Timing timing = DEFAULT_TIMING;
@@ -46,6 +102,8 @@ struct Observation {
     SeenTsumo tsumo1;
     // Order of the six columns for the next drop, only when the memory reader observed it for this seat.
     std::array<std::optional<std::array<uint8_t, W>>, 2> nextGarbageOrder{};
+    // A match in which the AI is told the columns of its garbage (play/session.h): those of the drops after the next too.
+    std::array<std::optional<GarbageColumns>, 2> garbageColumns{};
     // The game read from memory (play/memory/primary_play14.h): a seat shown as Next whose field is still busy - the
     // frames to the end of its landing, its chain or its garbage's fall (0: none, as observe() has it), and whether that
     // is a chain. The reading ends that first (Duel): the garbage sure above the seat falls before its next pair, and
@@ -163,7 +221,7 @@ inline int seenPairs(const Round& r) {
 // Fills `o` (its memory is used again: this is called every frame).
 inline void observe(const Round& r, int me, Observation& o) {
     o.rules = r.rules;
-    o.nextGarbageOrder = {};
+    o.nextGarbageOrder = {}, o.garbageColumns = {};
     o.busyLeft[0] = o.busyLeft[1] = 0, o.busyChain[0] = o.busyChain[1] = false, o.overdue[0] = o.overdue[1] = 0, o.ledgers.on = false;
     o.timing = r.timing;
     o.players = r.players;

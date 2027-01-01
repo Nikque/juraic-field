@@ -35,6 +35,11 @@ inline PointF pointF(float x, float y) { return PointF{x, y}; }
 constexpr float CANVAS_W = 1280, CANVAS_H = 720;
 constexpr float CELL = 46;
 
+struct TextTint {
+    size_t start, length;
+    ColorF color;
+};
+
 inline ColorF rgb(int r, int g, int b, float a = 1) { return colorF(r / 255.f, g / 255.f, b / 255.f, a); }
 inline ColorF pieceColor(Cell c, float a = 1) {
     switch (c) {

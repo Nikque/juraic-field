@@ -13,7 +13,12 @@
 //   AI <seat 0|1> <name> <seed> <width> <depth> <queues> <ahead> <choices>      (a seat an AI played; after the END of its round)
 //   <moves>:<pairs>:<placement>:<frames late>:<searches cut>[:<width>.<width>...] ...   one for every choice
 //   AIEND
+//   CHANCE <seat 0|1> <count>      (a seat whose AI read its win chance, Lv50 and Lv51; after the END of its round)
+//   <frame>:<win chance, in ten thousandths>:<positions read> ...      one for every choice
+//   CHANCEEND
 //
+// The CHANCE lines are shown as the replay is played (play/main.cpp, drawViewer) and change nothing of it. A version
+// that does not know them passes over them, as over the AI lines.
 // The AI lines are what the game's AI needs to make its choices again (in a measuring tool): the
 // seed of the agent, the search it was given, and what the clock decided in each choice (ai/pace.h,
 // X3Pace::Note; frames late = the frames the pair waited for its choice, ai/agent.h). Playing a
@@ -118,6 +123,7 @@ struct RoundLog {
     juraic::GameField board; // start field of player 1 (practice)
     std::vector<uint16_t> frames; // buttons of player 1 | buttons of player 2 << 8
     AiLog ai[2];
+    std::vector<lv50::Chance::Point> chance[2]; // the win chance the AI of a seat read, by the frames (none: no such AI)
 };
 
 struct Replay {
@@ -184,6 +190,14 @@ inline bool saveReplay(const std::filesystem::path& path, Replay& r) {
             }
             out << "\nAIEND\n";
         }
+        for (int seat = 0; seat < 2; ++seat) {
+            const auto& points = round.chance[seat];
+            if (points.empty()) continue;
+            out << "CHANCE " << seat << ' ' << points.size() << '\n';
+            for (size_t i = 0; i < points.size(); ++i)
+                out << points[i].frame << ':' << int(std::clamp(points[i].value, 0.0f, 1.0f) * 10000.0f + 0.5f) << ':' << points[i].reads << (i % 8 == 7 ? '\n' : ' ');
+            out << "\nCHANCEEND\n";
+        }
     }
     out.close();
     if (out) return true;
@@ -199,6 +213,9 @@ inline bool loadReplay(const std::filesystem::path& path, Replay& r) {
     r = Replay{r.settings, 1, r.timingVersion, {}};
     r.settings.rules.setsNeeded = 1; // (a replay from before there were sets does not name them: its match was one set)
     r.settings.rules.cancel = false; // (... nor the cancel: its rounds were played without)
+    r.settings.aiEx = r.settings.aiEx1 = 0; // (... nor the Ex of a level, nor what a watched AI was told beyond the screen)
+    for (int Settings::*told : {&Settings::aiPairs, &Settings::aiPairs1, &Settings::aiColumns, &Settings::aiColumns1, &Settings::aiRival, &Settings::aiRival1})
+        r.settings.*told = 0;
     r.settings.rules.clearTopGarbage = r.timingVersion >= 15; // (before: garbage in the 13th row never cleared)
     SettingsTable table(r.settings);
     while (in >> word) {
@@ -254,6 +271,23 @@ inline bool loadReplay(const std::filesystem::path& path, Replay& r) {
             }
             if (word != "AIEND" || a.choices.size() != choices) return false;
             r.rounds.back().ai[seat] = std::move(a);
+        } else if (word == "CHANCE") {
+            int seat = -1;
+            size_t count = 0;
+            if (!(in >> seat >> count) || seat < 0 || seat > 1 || r.rounds.empty()) return false;
+            std::vector<lv50::Chance::Point> points;
+            while (in >> word && word != "CHANCEEND") {
+                std::istringstream part(word);
+                lv50::Chance::Point p{};
+                char colon = 0;
+                int value = 0;
+                if (!(part >> p.frame >> colon >> value >> colon >> p.reads) || value < 0 || value > 10000 ||
+                    p.frame < (points.empty() ? 0 : points.back().frame)) return false;
+                p.value = float(value) / 10000.0f;
+                points.push_back(p);
+            }
+            if (word != "CHANCEEND" || points.size() != count) return false;
+            r.rounds.back().chance[seat] = std::move(points);
         } else {
             const size_t eq = word.find('=');
             if (eq == std::string::npos) continue;

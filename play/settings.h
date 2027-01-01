@@ -20,6 +20,7 @@
 #include <fstream>
 #include <functional>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace play {
@@ -57,6 +58,7 @@ struct Settings {
     int aiWidth = 40, aiDepth = 10, aiQueues = 3;
     int aiBudget = 180; // milliseconds a choice may take at most (the AI begins in the first frame of the 11 before its pair appears, and its choice is made before that pair: ai/params.h thinkSpare)
     int aiThreads = 0;  // threads of a search; 0 = as many as queues, one less than the machine has at most
+    int aiNetThreads = lv50::THREADS_AUTO; // threads Lv50 and Lv51 read a move with (play/lv50_threads.h): -1 = automatic with SMT, 0 = automatic, else as many as said
     // Frames before its pair appears at which the AI begins a choice (12 = as soon as the pair before
     // has come to rest); 0 = the AI sets it for every round, as late as this machine's searches allow.
     int aiLead = 0;
@@ -162,8 +164,11 @@ inline int seatNetLevel(const Settings& s, int seat) {
     if (!lv50::BUILT) return 0;
     return netLevel(seat ? s.aiLevel : s.aiLevel1, seat ? s.aiStyle : s.aiStyle1, seat ? s.aiEx : s.aiEx1, s.rules.cancel);
 }
-inline std::wstring seatLevelText(const Settings& s, int seat) {
-    if (const int net = seatNetLevel(s, seat)) return netLevelText(net);
+inline bool seatFar(const Settings& s, int seat) {
+    return seatNetLevel(s, seat) == 51 && (seat ? s.aiPairs : s.aiPairs1) && !lv50::farFailed;
+}
+inline std::wstring seatLevelText(const Settings& s, int seat, bool watching = true) {
+    if (const int net = seatNetLevel(s, seat)) return netLevelText(net, watching && seatFar(s, seat));
     const int style = seat ? s.aiStyle : s.aiStyle1, level = styleLevel(seat ? s.aiLevel : s.aiLevel1, style);
     return levelText(level, !style && levelEx(level, (seat ? s.aiEx : s.aiEx1) != 0, s.rules.cancel), style != 0);
 }
@@ -173,8 +178,17 @@ inline unsigned seatLevelColor(const Settings& s, int seat) {
 }
 
 // The parts of the settings screen.
+// The most threads the setting of Lv50 and Lv51 offers: every one of the machine.
+inline int mostNetThreads() {
+    static const int most = std::clamp(int(std::thread::hardware_concurrency()), 1, lv50::THREADS_LIMIT);
+    return most;
+}
 enum SettingSection { SEC_RULES, SEC_CONTROLS, SEC_AI, SEC_VIEW, SETTING_SECTIONS };
 inline const wchar_t* const SETTING_SECTION_NAMES[SETTING_SECTIONS] = {L"ルール", L"操作", L"AI", L"表示と音"};
+
+// The most rounds a set and the most sets a match can be set to, and the most a match over a network is played for: the
+// versions before 1.2 know no more than these 99 (play/netplay.h, NetPlay::host).
+constexpr int MOST_WINS = 200, NET_MOST_WINS = 99;
 
 struct SettingItem {
     const wchar_t* name;
@@ -243,8 +257,8 @@ struct SettingsTable {
             {L"連鎖しばり", "chainRequirement", 1, 20, 1, member(&juraic::Rules::chainRequirement), [](int v) { return v <= 1 ? std::wstring(L"なし") : number(v) + L" 連鎖"; }},
             {L"全消しボーナス", "allClearBonus", 0, 9900, 100, member(&juraic::Rules::allClearBonus), [](int v) { return number(v) + L" 点"; }},
             {L"1 回に降るおじゃまの上限", "maxGarbagePerDrop", 6, 72, 6, member(&juraic::Rules::maxGarbagePerDrop), [](int v) { return number(v) + L" 個"; }},
-            {L"先取本数", "winsNeeded", 1, 99, 1, member(&juraic::Rules::winsNeeded), [](int v) { return number(v) + L" 本"; }},
-            {L"先取セット数", "setsNeeded", 1, 99, 1, member(&juraic::Rules::setsNeeded), [](int v) { return number(v) + L" セット"; }},
+            {L"先取本数", "winsNeeded", 1, MOST_WINS, 1, member(&juraic::Rules::winsNeeded), [](int v) { return number(v) + L" 本"; }},
+            {L"先取セット数", "setsNeeded", 1, MOST_WINS, 1, member(&juraic::Rules::setsNeeded), [](int v) { return number(v) + L" セット"; }},
             {L"ネット対戦の遅延（部屋を立てる側）", "netDelay", 0, 30, 1, [](Settings& x) -> int& { return x.netDelay; },
              [](int v) { return v ? number(v) + L" フレーム" : std::wstring(L"自動（回線に合わせる）"); }},
             // (the AI: the three values of the search stand right below their switch, grey while it is automatic)
@@ -255,6 +269,12 @@ struct SettingsTable {
             {L"AI 仮のツモ列の数", "aiQueues", 1, 8, 1, [](Settings& x) -> int& { return x.aiQueues; }, [](int v) { return number(v) + L" 本"; }}, // (up to the eight of the automatic search, ai/params.h)
             {L"AI の探索スレッド", "aiThreads", 0, 16, 1, [](Settings& x) -> int& { return x.aiThreads; },
              [](int v) { return v ? number(v) + L" 本" : std::wstring(L"自動"); }},
+            {L"Lv50・Lv51 の探索スレッド", "aiNetThreads", lv50::THREADS_AUTO_SMT, mostNetThreads(), 1, [](Settings& x) -> int& { return x.aiNetThreads; },
+             [](int v) {
+                 if (v > 0) return number(v) + (v == mostNetThreads() ? L" 本（この PC の全部）" : L" 本");
+                 const int n = lv50::automaticShown[size_t(v == lv50::THREADS_AUTO_SMT)];
+                 return std::wstring(v == lv50::THREADS_AUTO_SMT ? L"自動（SMT も使う" : L"自動（SMT なし") + (n ? L"。" + number(n) + L" 本）" : L"）");
+             }},
             // (automatic: the AI sets the frames for every round only with the automatic search; with a
             //  search by hand it begins twelve frames before its pair, play/main.cpp, seat())
             {L"AI が判断を始める時点", "aiLead", 0, 12, 2, [](Settings& x) -> int& { return x.aiLead; },
@@ -272,18 +292,18 @@ struct SettingsTable {
             // (with the cancel the levels from LEVEL_EX_FROM up come twice, the second time as "Ex": the row steps through
             //  both and keeps the mark in aiEx, which has no row of its own - play/level_ex.h)
             {L"AI のレベル（2P 側）", "aiLevel", 1, juraic::ai::LAST_LEVEL, 1, [](Settings& x) -> int& { return x.aiLevel; },
-             [this, &s](int v) { const int net = netLevel(v, s.aiStyle, s.aiEx, cancel != 0); return lv50::BUILT && net ? std::wstring(netLevelText(net)) : levelText(styleLevel(v, s.aiStyle), !s.aiStyle && levelEx(v, s.aiEx != 0, cancel != 0), s.aiStyle != 0); }},
+             [this, &s](int v) { const int net = netLevel(v, s.aiStyle, s.aiEx, cancel != 0); return lv50::BUILT && net ? std::wstring(netLevelText(net, s.aiPairs && !lv50::farFailed)) : levelText(styleLevel(v, s.aiStyle), !s.aiStyle && levelEx(v, s.aiEx != 0, cancel != 0), s.aiStyle != 0); }},
             {L"AI の Ex（2P 側）", "aiEx", 0, LAST_AI_MARK, 1, [](Settings& x) -> int& { return x.aiEx; }, onOff},
             {L"AI（観戦の 1P 側）", "aiStyle1", 0, 1, 1, [](Settings& x) -> int& { return x.aiStyle1; },
              [](int v) { return std::wstring(v ? L"Juraic 催促（極小）" : L"Juraic 催促（小）"); }},
             {L"AI のレベル（観戦の 1P 側）", "aiLevel1", 1, juraic::ai::LAST_LEVEL, 1, [](Settings& x) -> int& { return x.aiLevel1; },
-             [this, &s](int v) { const int net = netLevel(v, s.aiStyle1, s.aiEx1, cancel != 0); return lv50::BUILT && net ? std::wstring(netLevelText(net)) : levelText(styleLevel(v, s.aiStyle1), !s.aiStyle1 && levelEx(v, s.aiEx1 != 0, cancel != 0), s.aiStyle1 != 0); }},
+             [this, &s](int v) { const int net = netLevel(v, s.aiStyle1, s.aiEx1, cancel != 0); return lv50::BUILT && net ? std::wstring(netLevelText(net, s.aiPairs1 && !lv50::farFailed)) : levelText(styleLevel(v, s.aiStyle1), !s.aiStyle1 && levelEx(v, s.aiEx1 != 0, cancel != 0), s.aiStyle1 != 0); }},
             {L"AI の Ex（観戦の 1P 側）", "aiEx1", 0, LAST_AI_MARK, 1, [](Settings& x) -> int& { return x.aiEx1; }, onOff},
             {L"観戦：1P 側に先の組を全部見せる", "aiPairs1", 0, 1, 1, [](Settings& x) -> int& { return x.aiPairs1; }, onOff},
-            {L"観戦：1P 側に次のおじゃまの列を見せる", "aiColumns1", 0, 1, 1, [](Settings& x) -> int& { return x.aiColumns1; }, onOff},
+            {L"観戦：1P 側におじゃまの列を見せる", "aiColumns1", 0, 1, 1, [](Settings& x) -> int& { return x.aiColumns1; }, onOff},
             {L"観戦：1P 側に相手の操作を見せる", "aiRival1", 0, 1, 1, [](Settings& x) -> int& { return x.aiRival1; }, onOff},
             {L"観戦：2P 側に先の組を全部見せる", "aiPairs", 0, 1, 1, [](Settings& x) -> int& { return x.aiPairs; }, onOff},
-            {L"観戦：2P 側に次のおじゃまの列を見せる", "aiColumns", 0, 1, 1, [](Settings& x) -> int& { return x.aiColumns; }, onOff},
+            {L"観戦：2P 側におじゃまの列を見せる", "aiColumns", 0, 1, 1, [](Settings& x) -> int& { return x.aiColumns; }, onOff},
             {L"観戦：2P 側に相手の操作を見せる", "aiRival", 0, 1, 1, [](Settings& x) -> int& { return x.aiRival; }, onOff},
             // (the pictures: one for each field and one for the rest of the screen; toko's field is the first player's)
             {L"背景（1P 側のフィールド）", PICTURE_KEYS[PICTURE_FIELD1], 0, int(s.backgroundFiles[PICTURE_FIELD1].size()), 1, [](Settings& x) -> int& { return x.background[PICTURE_FIELD1]; }, picture(PICTURE_FIELD1)},
@@ -303,7 +323,7 @@ struct SettingsTable {
                     if (item.key == key) item.section = section;
         };
         in(SEC_CONTROLS, {"preInput", "cancel", "diagonal", "quickDrop"});
-        in(SEC_AI, {"aiAuto", "aiLead", "aiBudget", "aiThreads", "aiWidth", "aiDepth", "aiQueues", "aiBuildHold", "aiRouteTables", "aiReadCaches", "aiLevel", "aiLevel1",
+        in(SEC_AI, {"aiAuto", "aiLead", "aiBudget", "aiThreads", "aiNetThreads", "aiWidth", "aiDepth", "aiQueues", "aiBuildHold", "aiRouteTables", "aiReadCaches", "aiLevel", "aiLevel1",
                     "aiPairs1", "aiColumns1", "aiRival1", "aiPairs", "aiColumns", "aiRival"});
         in(SETTING_SECTIONS, {"aiStyle", "aiStyle1", "aiEx", "aiEx1"}); // (on no part of the screen: kept in the settings file, changed by the rows of the levels)
         for (SettingItem& item : items) {

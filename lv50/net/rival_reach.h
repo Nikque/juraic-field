@@ -61,7 +61,8 @@ public:
         return usable_;
     }
     // 姿 hand から、置き方 id で手を終えられる一番早い確かめのフレーム（絶対の番号）。0：置けない。
-    int64_t check(const InHand& hand, int id) const {
+    int64_t check(const InHand& hand, int id, bool* gone = nullptr) const {
+        if (gone) *gone = false;
         const Goal& g = goal_[size_t(id)];
         if (g.check <= 0) return 0;
         PairControl p;
@@ -72,12 +73,16 @@ public:
         int left = g.bound(p);
         p.quickWindow = 0;
         for (int k = 0; k <= QUICK; ++k) p.quickLock = uint8_t(k), left = std::min(left, g.bound(p));
+        bool miss = left > WaySearch::LATEST;
         // 移動は姿に反映済み。向きが同じなら回転の蹴りだけでは列は変わらない。
         // 2フレームの横移動の残り1フレームは、押し直しても横と下が通らない。
         if (hand.input.value_or(0) && hand.moved && route_.moveFrames == 2) {
             p.moveWait = 1, p.quickLock = 0;
-            left = std::max(left, g.bound(p));
+            const int moved = g.bound(p);
+            if (moved > WaySearch::LATEST + 1) miss = true;
+            left = std::max(left, moved);
         }
+        if (gone) *gone = miss;
         return hand.at - 1 + std::max(left, g.least) + g.rest;
     }
     // 出た瞬間から打った時の確かめ（道の表。S からの差）。0：置けない。
@@ -101,7 +106,17 @@ private:
 // 偽：使えない。
 inline bool readRival(RivalReach& reach, const GameField& field, const Setup& setup, const InHand& hand, int64_t spawn, int wide, int64_t held, bool twins, const Lates& lates, RivalNow& out) {
     if (hand.at < 0 || !reach.board(field, setup)) return false;
-    for (int id = 0; id < PLACEMENTS; ++id) out.check[size_t(id)] = reach.check(hand, id);
+    uint32_t gone = 0;
+    for (int id = 0; id < PLACEMENTS; ++id) {
+        bool miss = false;
+        out.check[size_t(id)] = reach.check(hand, id, &miss);
+        if (miss) gone |= 1u << id;
+    }
+    if (twins) {
+        const uint32_t both = gone & (gone >> (PLACEMENTS / 2));
+        gone = both | (both << (PLACEMENTS / 2));
+    }
+    out.gone = gone;
     for (int id = 0; id < PLACEMENTS; ++id) {
         int soonest = reach.soonest(id);
         int64_t check = out.check[size_t(id)];

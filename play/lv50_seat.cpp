@@ -144,6 +144,8 @@ public:
         }
     }
     uint32_t fallback() const override { return failure | NetSeat::fallback(); }
+    bool farFallback() const override { return NetSeat::farFallback(); }
+    int64_t farFallbackPairs() const override { return NetSeat::farFallbackPairs(); }
     void suspend() override { NetSeat::suspend(); }
 
     void clearSignals() override {
@@ -328,15 +330,25 @@ uint8_t fillSpareFrame14(juraic::ai::Agent& agent, const juraic::ai::Observation
     return buttons;
 }
 
-std::unique_ptr<juraic::ai::Agent> makeNetSeat14(std::string& reason, int level) {
+std::unique_ptr<juraic::ai::Agent> makeNetSeat14(std::string& reason, int level, bool listed) {
     const auto prepared = lv50::prepared(level);
     if (!prepared) {
         reason = "Lv" + std::to_string(level) + " の準備ができていません";
         return {};
     }
     try {
-        auto result = std::make_unique<RealGameSeat>(lv50::seatConfig(*prepared));
+        auto config = lv50::seatConfig(*prepared, level == 51 && listed);
+        if (level == 51 && !config.room.farEvaluator) {
+            config.room.farReady = &lv50::farAvailable;
+            config.room.loadFar = []() -> std::shared_ptr<net::Evaluator> {
+                if (auto extra = lv50::prepared(lv50::FAR_WEIGHT)) return lv50::seatConfig(*extra).room.evaluator;
+                return {};
+            };
+        }
+        lv50::applyReading(config, 1, true);
+        auto result = std::make_unique<RealGameSeat>(std::move(config));
         result->netLevel = level;
+        result->farWeight = level == 51 && listed && lv50::farAvailable;
         reason.clear();
         return result;
     } catch (const std::exception& e) {

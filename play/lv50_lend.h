@@ -35,16 +35,7 @@ public:
         auto card = std::shared_ptr<Lender>(shared_from_this());
         {
             std::lock_guard<std::mutex> hold(lock_);
-            if (!worker_.joinable()) {
-                try {
-#ifdef LV50_START_WATCH
-                    worker_ = LV50_START_WATCH([this] { work(); });
-#else
-                    worker_ = std::thread([this] { work(); });
-#endif
-                } catch (...) { // 作れない時は持ち続ける。次の貸し出しでまた試す
-                }
-            }
+            if (!worker_.joinable()) startWatchLocked();
             ++out_, due_.reset();
         }
         return std::shared_ptr<void>(static_cast<void*>(this), [card = std::move(card)](void*) { card->back(); }); // （作れない時は、その場で back が呼ばれる）
@@ -54,6 +45,11 @@ public:
         std::lock_guard<std::mutex> hold(lock_);
         if (due_) due_ = *due_ - rest_ + next, wake_.notify_all();
         return std::exchange(rest_, next);
+    }
+    // 見張りを作れなかったまま最後の席が消えた時も、返す時刻はそのままに、画面の側で作り直す。
+    void retryWatch() {
+        std::unique_lock<std::mutex> hold(lock_, std::try_to_lock);
+        if (hold && due_ && !worker_.joinable()) startWatchLocked();
     }
     // 出ている札の数。
     int lent() const {
@@ -68,10 +64,19 @@ public:
 
 private:
     using Clock = std::chrono::steady_clock;
+    void startWatchLocked() {
+        try {
+#ifdef LV50_START_WATCH
+            worker_ = LV50_START_WATCH([this] { work(); });
+#else
+            worker_ = std::thread([this] { work(); });
+#endif
+        } catch (...) { // 作れない時は持ち続ける。画面の更新か次の貸し出しでまた試す
+        }
+    }
     void back() noexcept {
         std::lock_guard<std::mutex> hold(lock_);
         if (--out_) return;
-        if (!worker_.joinable()) return;
         due_ = Clock::now() + rest_;
         wake_.notify_all();
     }

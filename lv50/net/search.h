@@ -55,6 +55,7 @@ struct Decision {
 struct RivalNow {
     std::array<int64_t, PLACEMENTS> check{}; // 置き方ごとの、一番早い確かめのフレーム（絶対の番号。0：置けない）
     std::array<float, PLACEMENTS> share{};   // 置き方ごとの、割合の倍率
+    uint32_t gone = 0;                       // いまの姿からは届かない置き方（ビット）
 };
 
 // 根の相手が組を操作中の時、その組が出た瞬間の相手の View（分かっていれば）。相手の置き先は、その節の統計で引く。

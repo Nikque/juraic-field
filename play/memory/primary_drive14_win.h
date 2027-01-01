@@ -62,6 +62,8 @@ public:
         // clock left poor (all 0 for an agent that does not count them).
         std::array<int64_t, 6> thinking{};
         std::array<int, 2> notice{};
+        bool farFallback = false;
+        int64_t farFallbackPairs = 0;
     };
     // Sets the buttons on the pad (game/control.h Button bits, the turns as they go out), and tells what became of them
     // (PressResult14). Called on the thread of the play.
@@ -653,6 +655,10 @@ private:
                 status_.target = placing ? placing->targetPlacement() : -1, status_.held = buttons, status_.slowestUs = slowest, status_.notice = waiting;
                 status_.delay = player->delay(), status_.measured = player->measured(), status_.delayChanges = delayChanges;
                 status_.thinking = thoughtAll_;
+#if JURAIC_NET_SEAT
+                status_.farFallback = netSeat_.farFallback();
+                status_.farFallbackPairs = netSeat_.farFallbackPairs();
+#endif
             }
             if (recordPlay_) {
                 std::ostringstream line;

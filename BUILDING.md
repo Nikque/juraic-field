@@ -22,19 +22,22 @@ cd build/Release
 
 ### AI の置き方の表（`route-tables`）
 
-ゲームは起動の時に、exe の隣の `route-tables` フォルダーから AI の置き方の表を読みます（設定の `aiRouteTables=1`、初期値）。表は git に入っていないので、ビルドしただけでは置かれません。表が無ければ、AI は探索で同じ手を選びます（判断に時間がかかります）。
+ゲームは起動の時に、`route-tables/routes.bin`（約 3.5 MB）から AI の置き方の表を読みます（設定の `aiRouteTables=1`、初期値）。このファイルは git に入っていて、ビルドするとゲームの隣の `route-tables` フォルダーにコピーされます（macOS はアプリの中、Android は APK の中）。表が無ければ、AI は探索で同じ手を選びます（判断に時間がかかります）。
 
-| ファイル | 中身 | 大きさ |
-| --- | --- | --- |
-| `straight-default.jrt` | キャンセルなしの時の、組をそのまま下ろす操作 | 約 200 MB |
-| `straight-recorded.jrt` | キャンセルありの時の、組をそのまま下ろす操作 | 約 400 MB |
-| `fastest-recorded.jrt` | キャンセルありの時の、最も早く置ける操作（`fastestEnd`） | 約 400 MB |
-| `picture-recorded.jrt` | 実機の画面認識の Ex の操作を縮める探索を省けるか（`shortenPictureWay`） | 約 50 MB |
+`routes.bin` には、次の 4 つの表が入っています。
 
-- 表は盤の各列の高さ（13 段と 14 段目まで）と置き方を鍵にした物で、`tools/route_table_gen` で作ります（使い方は `tools/route_table_gen.cpp` の先頭）。作るには多くの CPU 時間がかかります。
-- 読み込みの時に、表ごとに確かめの 16 件を探索でやり直します。合わない表、短い表、別の版や別の設定で作った表があると、どの表も使いません。
-- `route_table_tests`（CTest の `ai_route_tables`）が、鍵・引き方・合わない表を断ることを確かめます。
-- PGO の学習（`tools/native_training.py`）は、exe の隣に表を置いて流すと、表を引く所も学習します。学習の後の確かめ（`--recheck`）で、表を引いた数を `route tables in all rounds: … hits, … misses` と書きます。Windows では、実機の画面認識の道も `--check-picture-rounds` で流します。
+| 表 | 中身 |
+| --- | --- |
+| `straight-default` | キャンセルなしの時の、組をそのまま下ろす操作 |
+| `straight-recorded` | キャンセルありの時の、組をそのまま下ろす操作 |
+| `fastest-recorded` | キャンセルありの時の、最も早く置ける操作（`fastestEnd`） |
+| `picture-recorded` | 実機の画面認識の Ex の操作を縮める探索を省けるか（`shortenPictureWay`） |
+
+- 表は盤の各列の高さ（13 段と 14 段目まで）と置き方を鍵にした物です。置き方ごとに見ると、高さが違っても答えの並びが同じになる列の組み合わせがたくさんあります。そこで、左 3 列と右 3 列のそれぞれで、並びが同じ物を 1 つにまとめてあります。まとめる前の表は、合わせて約 1 GB です。
+- 表は `tools/route_table_gen` で作ります（使い方は `tools/route_table_gen.cpp` の先頭）。まとめる前の表を 1 つずつ `.jrt` ファイルに作り、`fold` で `routes.bin` にまとめます。`fold` は、書いたファイルを読み直し、すべての盤と置き方の答えをまとめる前の表と比べます。まとめる前の表は git に入っていません。作るには多くの CPU 時間がかかります。
+- 読み込みの時に、ファイル全体の照合値を確かめ、表ごとに 16 件を探索でやり直します。壊れたファイル、長さの違うファイル、別の版や別の設定で作った表は使いません。v1.1 までの `.jrt` は読みません。
+- `route_table_tests`（CTest の `ai_route_tables`）が、鍵・引き方・まとめ方と、壊れたファイルや合わない表を断ることを確かめます。git にある `routes.bin` も、無作為に選んだ盤と置き方を探し直して比べます。
+- PGO の学習（`tools/native_training.py`）では、ゲームの隣の表を引く所も学習します。学習の後の確かめ（`--recheck`）で、表を引いた数を `route tables in all rounds: … hits, … misses` と書きます。Windows では、実機の画面認識の道も `--check-picture-rounds` で流します。
 
 ### Lv50 の重みと操作の表（`lv50/`）
 

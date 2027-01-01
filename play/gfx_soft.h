@@ -105,18 +105,18 @@ struct GfxBase {
     void clip(RectF r) { raster.clip(r); }
     void unclip() { raster.unclip(); }
     // align: -1 left, 0 centre, 1 right
-    void text(const std::wstring& s, float x, float y, float w, float, int size, ColorF c, int align = -1) {
-        drawText(s, x, y, w, SIZES[size], c, align);
+    void text(const std::wstring& s, float x, float y, float w, float, int size, ColorF c, int align = -1, const TextTint* level = nullptr) {
+        drawText(s, x, y, w, SIZES[size], c, align, false, level);
     }
-    void fitText(const std::wstring& s, float x, float y, float w, float h, int size, ColorF c, int align = -1) {
+    void fitText(const std::wstring& s, float x, float y, float w, float h, int size, ColorF c, int align = -1, const TextTint* level = nullptr) {
         if (s.empty() || w <= 4 || h <= 0) return;
         clip({x, y, x + w, y + h});
-        drawText(s, x + 2, y, w - 4, std::min(SIZES[size], h / 1.4f), c, align, true);
+        drawText(s, x + 2, y, w - 4, std::min(SIZES[size], h / 1.4f), c, align, true, level);
         unclip();
     }
 
 private:
-    void drawText(const std::wstring& s, float x, float y, float w, float size, ColorF c, int align, bool fit = false) {
+    void drawText(const std::wstring& s, float x, float y, float w, float size, ColorF c, int align, bool fit = false, const TextTint* level = nullptr) {
         Face& f = face[face[1].ready ? 1 : 0];
         if (!f.ready) return;
         // (the characters and the room each takes, once for the line and its edge)
@@ -131,14 +131,14 @@ private:
             if (i + 1 < l.text.size()) l.width += l.kern[i];
         }
         if (fit && l.width > w * raster.scale) {
-            drawText(s, x, y, w, size * w * raster.scale / l.width, c, align);
+            drawText(s, x, y, w, size * w * raster.scale / l.width, c, align, false, level);
             return;
         }
         if (shadow) {
             // (a picture is behind the game: every text gets a dark edge, so that it can be read on any picture)
             for (int k = 0; k < 4; ++k) line(f, l, x + (k & 1 ? 1.5f : -1.5f), y + (k & 2 ? 1.5f : -1.5f), w, colorF(0, 0, 0, 0.7f * c.a), align);
         }
-        line(f, l, x, y, w, c, align);
+        line(f, l, x, y, w, c, align, level);
     }
 
     struct Line {
@@ -146,7 +146,7 @@ private:
         std::u32string text;
         std::vector<float> advance, kern; // by character: its advance, and the kerning to the next one
     };
-    void line(Face& f, const Line& l, float x, float y, float w, ColorF c, int align) {
+    void line(Face& f, const Line& l, float x, float y, float w, ColorF c, int align, const TextTint* level = nullptr) {
         const float left = x * raster.scale + raster.dx, boxW = w * raster.scale;
         float pen = align < 0 ? left : align == 0 ? left + (boxW - l.width) / 2 : left + boxW - l.width;
         // (the line lower by 0.22 of the size: the middle of the letters then stands where DirectWrite puts that of the
@@ -154,7 +154,7 @@ private:
         const float baseline = y * raster.scale + raster.dy + f.ascent(l.px) + 0.22f * l.px;
         for (size_t i = 0; i < l.text.size(); ++i) {
             const Face::Glyph& g = f.glyph(l.px, l.text[i]);
-            if (!g.mask.empty()) raster.mask(g.mask.data(), g.w, g.h, int(std::lround(pen)) + g.x, int(std::lround(baseline)) + g.y, c);
+            if (!g.mask.empty()) raster.mask(g.mask.data(), g.w, g.h, int(std::lround(pen)) + g.x, int(std::lround(baseline)) + g.y, level && i >= level->start && i - level->start < level->length ? level->color : c);
             pen += l.advance[i];
             if (i + 1 < l.text.size()) pen += l.kern[i];
         }

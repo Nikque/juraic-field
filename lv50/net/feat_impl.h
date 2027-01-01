@@ -935,7 +935,7 @@ inline void makeFeat(const View& v, Feat& out) {
             allClear = waves && a.scoring.allClear;
             const RoundState lost = me == 0 ? RoundState::Won1 : RoundState::Won0;
             dead = x.state == lost;
-            if (dead && b.fallen > 0 && !(v.knownOrder && v.opOrder)) {
+            if (dead && b.fallen % W && !(v.knownOrder && v.opOrder)) {
                 // 相手が端数の列しだいで先に（同時に）窒息するなら、必ずではない
                 ai::Duel y = start;
                 y.nextGarbageOrder[size_t(rival)] = THIRD_FIRST;

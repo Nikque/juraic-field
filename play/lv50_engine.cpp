@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <fstream>
 #include <future>
+#include <map>
 #include <mutex>
 #include <set>
 #include <sstream>
@@ -28,9 +29,9 @@
 namespace play::lv50 {
 namespace {
 std::mutex lock_;
-std::shared_ptr<const Prepared> prepared_[2];
+std::shared_ptr<const Prepared> prepared_[3];
 std::mutex loading_; // 道の表の置き場は共通。
-const char* weightName(int level) { return level == 51 ? "net51.lbin" : "net.lbin"; }
+const char* weightName(int level) { return level == FAR_WEIGHT ? "net51ex.lbin" : level == 51 ? "net51.lbin" : "net.lbin"; }
 
 // 物理コアの数（分からない時は、論理コアの半分）。
 int physicalCores() {
@@ -57,6 +58,57 @@ int physicalCores() {
     return cores.empty() ? half : int(cores.size());
 #endif
 }
+// 使ってよい論理コアを、物理コアごとに分けた物（分からない時は空）。
+std::vector<Core> coresOf() {
+    std::vector<Core> out;
+#ifdef _WIN32
+    DWORD_PTR process = 0, system = 0;
+    if (!GetProcessAffinityMask(GetCurrentProcess(), &process, &system) || !process) return out;
+    DWORD bytes = 0;
+    GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &bytes);
+    std::vector<uint8_t> list(bytes);
+    if (!bytes || !GetLogicalProcessorInformationEx(RelationProcessorCore, reinterpret_cast<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(list.data()), &bytes)) return out;
+    for (DWORD at = 0; at < bytes;) {
+        const auto& info = *reinterpret_cast<const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(list.data() + at);
+        if (!info.Size) break;
+        const uint64_t mine = info.Processor.GroupMask[0].Group == 0 ? uint64_t(info.Processor.GroupMask[0].Mask) & uint64_t(process) : 0;
+        if (mine) out.push_back({std::countr_zero(mine), std::popcount(mine)});
+        at += info.Size;
+    }
+#elif defined(__linux__) && !defined(__ANDROID__)
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    if (sched_getaffinity(0, sizeof set, &set) != 0) return out;
+    std::map<std::string, Core> found;
+    for (int k = 0; k < CPU_SETSIZE; ++k) {
+        if (!CPU_ISSET(k, &set)) continue;
+        std::ifstream in("/sys/devices/system/cpu/cpu" + std::to_string(k) + "/topology/thread_siblings_list");
+        std::string same;
+        if (!std::getline(in, same)) return {};
+        Core& core = found.try_emplace(same, Core{k, 0}).first->second;
+        ++core.count;
+    }
+    for (const auto& [name, core] : found) out.push_back(core);
+    std::sort(out.begin(), out.end(), [](const Core& a, const Core& b) { return a.first < b.first; });
+#endif
+    return out;
+}
+int64_t freeMemory() {
+#ifdef _WIN32
+    MEMORYSTATUSEX now{};
+    now.dwLength = sizeof now;
+    if (GlobalMemoryStatusEx(&now)) return int64_t(std::min(now.ullAvailPhys, now.ullAvailPageFile));
+#elif defined(__linux__)
+    std::ifstream in("/proc/meminfo");
+    for (std::string name, unit; in >> name;) {
+        int64_t kilobytes = 0;
+        if (!(in >> kilobytes)) break;
+        std::getline(in, unit);
+        if (name == "MemAvailable:") return kilobytes * 1024;
+    }
+#endif
+    return -1;
+}
 // このゲームが使ってよい論理コアの数（タスクマネージャーなどで絞られていれば、その数）。
 int usableCpus() {
     const int all = std::max(1, int(std::thread::hardware_concurrency()));
@@ -81,11 +133,11 @@ struct Given {
 #endif
     }
 };
-// 考えるスレッドの数：物理コアの数から、画面と入力の分の1つを残す。多くて12。席が2つの時は分ける。
-// 使ってよい論理コアより多くしない（1つの木を分けて読むので、多いと待ち合って、読める量が減る）。
+// 自動の時の、考えるスレッドの数：物理コアの数から、画面と入力の分の1つを残す。多くて12。席が2つの時は分ける。
 int threadsOf(int seats) {
-    const int each = std::max(1, seats);
-    return std::clamp(std::min((physicalCores() - 1) / each, usableCpus() / each), 1, 12);
+    Machine m;
+    m.physical = physicalCores(), m.usable = usableCpus();
+    return automaticThreads(m, seats);
 }
 std::string settingsOf(int threads) {
     return "threads=" + std::to_string(threads) +
@@ -118,6 +170,10 @@ public:
         DuelWorldSource::startRound(seat, seed);
         lates_ = {}, last_ = juraic::Phase::Dead, pair_ = -1, me_ = seat, frame_ = -2, sure_ = false, air_.pair = -1, hand_ = {}, setup_ = nullptr;
     }
+#ifdef JURAIC_MIXED_TEST
+    int rested() const { return hand_.rested; }
+    int64_t at() const { return hand_.at; }
+#endif
     void watch(const juraic::ai::Observation& o, const net::Setup& setup) override {
         DuelWorldSource::watch(o, setup);
         const juraic::Player& q = o.player[1 - o.me];
@@ -126,8 +182,8 @@ public:
         if (q.phase == juraic::Phase::Control) {
             const bool fresh = !next || last_ != juraic::Phase::Control || pair_ != q.nextPair;
             if (fresh) sure_ = next && last_ == juraic::Phase::Next, pair_ = q.nextPair, spawn_ = o.frame - 1, board_ = q.field, colors_ = q.colors;
-            // （組は、出たフレームには動かず、次のフレームから動く。姿は「フレーム at − 1 まで済んだ物」で、出た時が at ＝ 出たフレーム）
-            hand_.pose = q.pair, hand_.at = o.frame - 1, hand_.rested = q.pair.groundFrames, hand_.input = q.buttons;
+            // （組は出たフレームにも1回進む。姿は「フレーム at − 1 まで済んだ物」で、at ＝ o.frame）
+            hand_.pose = q.pair, hand_.at = o.frame, hand_.rested = juraic::restedFrames(q.pair, setup.timing), hand_.input = q.buttons;
             hand_.moved = !fresh && q.pair.dir == dir_ && std::abs(q.pair.x - x_) == 1;
             x_ = q.pair.x, dir_ = q.pair.dir;
         } else if (next && last_ == juraic::Phase::Control && sure_ && pair_ == q.nextPair && (q.phase == juraic::Phase::Split || q.phase == juraic::Phase::Land)) {
@@ -213,7 +269,7 @@ class MatchAgent final : public juraic::ai::Agent {
     bool away_ = false;
     int me_ = 0;
     uint64_t seed_ = 0;
-    int64_t judged_ = 0, unread_ = 0;
+    int64_t judged_ = 0, unread_ = 0, farMissed_ = 0;
 
 public:
     MatchAgent(seat::Config config, std::shared_ptr<Chance> chance)
@@ -245,6 +301,11 @@ public:
     }
     void stop() { seat_->suspend(); }
     bool replaced() const { return away_; }
+    bool farFallenBack() const { return !away_ && seat_->farFallback(); }
+    int64_t takeFarFallbackPairs() {
+        const int64_t now = seat_->farFallbackPairs();
+        return now - std::exchange(farMissed_, now);
+    }
     int64_t trials() const { return int64_t(seat_->room().counts().trials); }
     auto stats() const { return seat_->stats(); }
     // 前に呼んだ時からの組のうち、探索が間に合わなかった組（ネットワークの答えだけか、答えの無い組）が5つに1つ以上あるか（5組より少なければ見ない）。
@@ -283,9 +344,9 @@ std::shared_ptr<const Prepared> load(const fs::path& tables, const fs::path& wei
 }
 
 std::shared_ptr<const Prepared> prepared(int level) {
-    if (level != 50 && level != 51) return {};
+    if (level != 50 && level != 51 && level != FAR_WEIGHT) return {};
     std::lock_guard<std::mutex> hold(lock_);
-    return prepared_[level == 51];
+    return prepared_[level - 50];
 }
 
 std::string prepare(const std::filesystem::path& directory, int level) {
@@ -294,7 +355,8 @@ std::string prepare(const std::filesystem::path& directory, int level) {
         try {
             auto p = load(directory / "lv50", directory / "lv50" / weightName(level), settingsOf(threadsOf(1)));
             std::lock_guard<std::mutex> hold(lock_);
-            prepared_[level == 51] = std::move(p);
+            prepared_[level - 50] = std::move(p);
+            if (level == FAR_WEIGHT) farAvailable = true, farFailed = false;
         } catch (const std::exception& e) {
             why = e.what();
             if (why.empty()) why = "Lv" + std::to_string(level) + " の準備に失敗しました";
@@ -308,16 +370,45 @@ std::string prepare(const std::filesystem::path& directory, int level) {
     } catch (const std::exception& e) {
         why = e.what();
     }
+    if (level == FAR_WEIGHT && !why.empty()) farFailed = true;
     return why;
 }
 
 bool ready(int level) { return prepared(level) != nullptr; }
 
+void retryWatches() {
+    std::unique_lock<std::mutex> hold(lock_, std::try_to_lock);
+    if (!hold) return;
+    for (const auto& p : prepared_)
+        if (p) p->lender->retryWatch();
+}
+
 void settle(int level) {
     retired_.wait();
     std::shared_ptr<const Prepared> gone;
     std::lock_guard<std::mutex> hold(lock_);
-    gone.swap(prepared_[level == 51]);
+    gone.swap(prepared_[level - 50]);
+    if (level == FAR_WEIGHT) farAvailable = false, farFailed = false;
+}
+
+Machine machine() {
+    Machine m;
+    m.physical = physicalCores(), m.usable = usableCpus(), m.cores = coresOf(), m.freeBytes = freeMemory();
+    return m;
+}
+void countThreads() {
+    Machine m = machine();
+    m.freeBytes = -1; // （空いているメモリーで減る分は、席を作る時に決まる）
+    automaticShown[0] = readingOf(m, THREADS_AUTO, 1, false).threads;
+    automaticShown[1] = readingOf(m, THREADS_AUTO_SMT, 1, false).threads;
+}
+void applyReading(seat::Config& config, int seats, bool real) {
+    const Reading how = readingOf(machine(), wantedThreads.load(), seats, real);
+    config.room.params.threads = how.threads;
+    config.room.params.tableBits = how.tableBits;
+    if (!how.cpus.empty()) config.room.cpus = how.cpus;
+    config.mix.more = config.mix.more && how.further;
+    config.room.extra.fullCrew = how.fullCrew;
 }
 
 bool fits(int level, const juraic::Rules& rules) {
@@ -325,12 +416,12 @@ bool fits(int level, const juraic::Rules& rules) {
     return net::waysFit(net::Setup::of(rules, juraic::recordedRules(juraic::Timing{})));
 }
 
-std::unique_ptr<juraic::ai::Agent> makeMatchAgent(int level, std::shared_ptr<Chance> chance, int seats, std::string& reason, std::unique_ptr<juraic::ai::Agent>& spare, bool rival) {
+std::unique_ptr<juraic::ai::Agent> makeMatchAgent(int level, std::shared_ptr<Chance> chance, int seats, std::string& reason, std::unique_ptr<juraic::ai::Agent>& spare, bool rival, bool listed) {
     const auto p = prepared(level);
     if (!p) return reason = "Lv" + std::to_string(level) + " の準備ができていません", nullptr;
     try {
-        auto config = seatConfig(*p);
-        config.room.params.threads = threadsOf(seats);
+        auto config = seatConfig(*p, level == 51 && listed);
+        applyReading(config, seats, false);
         if (rival) config.source = std::make_shared<WatchingSource>();
         reason.clear();
         auto made = std::make_unique<MatchAgent>(std::move(config), std::move(chance));
@@ -347,6 +438,16 @@ std::unique_ptr<juraic::ai::Agent> makeMatchAgent(int level, std::shared_ptr<Cha
 bool replaced(const juraic::ai::Agent* agent) {
     auto* const mine = dynamic_cast<const MatchAgent*>(agent);
     return mine && mine->replaced();
+}
+
+bool farFallenBack(const juraic::ai::Agent* agent) {
+    auto* const mine = dynamic_cast<const MatchAgent*>(agent);
+    return mine && mine->farFallenBack();
+}
+
+int64_t takeFarFallbackPairs(juraic::ai::Agent* agent) {
+    auto* const mine = dynamic_cast<MatchAgent*>(agent);
+    return mine ? mine->takeFarFallbackPairs() : 0;
 }
 
 bool shortOfTime(juraic::ai::Agent* agent) {
@@ -408,11 +509,11 @@ bool watchedRounds(std::ostream& report) {
         }
     }
     report << "相手の操作を見た局 組 " << pairs << " 外れ " << wrong << " 固定の直前の姿で時刻が同じ " << exact << " 残りの置き場所 " << (looks ? double(left) / double(looks) : 0) << '\n';
-    return pairs > 100 && !wrong;
+    return pairs > 100 && !wrong && exact * 2 >= pairs;
 }
 
 // 決まった局：両方の席を Lv50 が打つ。時計を止め、1組ごとに決まった量だけ読む。手はどの PC・どの OS でも同じ。
-bool sameRound(const Prepared& p, int index, std::ostream& report, const Prepared* second = nullptr) {
+bool sameRound(const Prepared& p, int index, std::ostream& report, const Prepared* second = nullptr, bool listed = false) {
     fake::Gate gate[2];
     std::unique_ptr<seat::NetSeat> seats[2];
     struct Release {
@@ -421,7 +522,7 @@ bool sameRound(const Prepared& p, int index, std::ostream& report, const Prepare
     } release{gate};
     juraic::Round r = roundOf(uint64_t(4000 + index));
     for (int i = 0; i < 2; ++i) {
-        auto config = second ? seatConfig(i ? *second : p) : p.config;
+        auto config = listed ? seatConfig(p, true) : second ? seatConfig(i ? *second : p) : p.config;
         config.room.threads = 0, config.room.params.threads = 1, config.room.idleMillis = 0;
         config.room.params.simulations = 32, config.minDepth = 32;
         config.slowLimit = config.shallowLimit = 1 << 30;
@@ -438,7 +539,14 @@ bool sameRound(const Prepared& p, int index, std::ostream& report, const Prepare
     juraic::ai::Observation seen;
     while (r.state == juraic::RoundState::Playing && r.frame < 20000 && (second || std::min(r.player[0].moves, r.player[1].moves) < 25)) {
         uint8_t buttons[2];
-        for (int i = 0; i < 2; ++i) juraic::ai::observe(r, i, seen), buttons[i] = seats[i]->frame(seen);
+        for (int i = 0; i < 2; ++i) {
+            juraic::ai::observe(r, i, seen);
+            if (listed) {
+                const int end = std::max(r.player[0].nextPair, r.player[1].nextPair) + juraic::TSUMO_PAIRS;
+                for (int k = seen.tsumo.count(); k < end; ++k) seen.tsumo.pairs.push_back(r.tsumo.pair(k));
+            }
+            buttons[i] = seats[i]->frame(seen);
+        }
         juraic::PlayerEvents events[2];
         r.step(buttons, events);
     }
@@ -715,6 +823,62 @@ bool returnRounds(const Prepared& p, const std::string& wanted, std::ostream& re
 } // namespace
 
 #ifdef JURAIC_MIXED_TEST
+int watchedClock(const juraic::ai::Observation& o) {
+    WatchingSource source;
+    const net::Setup setup = net::Setup::of(o.rules, o.timing);
+    source.startRound(o.me, 1);
+    source.watch(o, setup);
+    return source.rested();
+}
+int64_t watchedAt(const juraic::ai::Observation& o) {
+    WatchingSource source;
+    const net::Setup setup = net::Setup::of(o.rules, o.timing);
+    source.startRound(o.me, 1);
+    source.watch(o, setup);
+    return source.at();
+}
+bool watchedCheck(const std::filesystem::path& folder, std::ostream& report) {
+    if (seat::tableFolder.empty()) seat::tableFolder = folder / "lv50";
+    std::string err;
+    if (!seat::waysReady(err)) return false;
+    return watchedRounds(report);
+}
+bool weightChecks(const std::filesystem::path& folder) {
+    for (int level : {50, 51}) if (!prepare(folder, level).empty()) return false;
+    if (ready(FAR_WEIGHT) || !prepare(folder, FAR_WEIGHT).empty()) return false;
+    const auto setup = net::Setup::make(net::Physics::Real);
+    juraic::Pair pairs[10];
+    for (auto& p : pairs) p = {juraic::Cell(1), juraic::Cell(2)};
+    net::Root root{};
+    root.world = net::startWorld(setup, pairs, 10, 1);
+    if (!(net::advance(root.world) & 1)) return false;
+    for (int level : {50, 51}) {
+        const auto p = prepared(level);
+        const auto config = seatConfig(*p, level == 51);
+        if (bool(config.room.farEvaluator) != (level == 51)) return false;
+        if (level == 51 && config.room.farEvaluator.get() != prepared(FAR_WEIGHT)->config.room.evaluator.get()) return false;
+        for (int i : {0, 1}) {
+            root.seat = i;
+            auto answer = [&](net::room::Config rc) {
+                rc.params.threads = rc.threads = 1;
+                rc.params.tableBits = 10;
+                rc.cap = 8;
+                rc.idleMillis = 0;
+                net::room::ThinkRoom room(rc);
+                room.post(root, net::room::markOf(root, 1, 0));
+                net::room::Answer out{};
+                if (!room.waitIdle(10000) || room.latest(out) != net::room::Match::Current) out.count = 0;
+                return out;
+            };
+            const auto original = answer(p->config.room), off = answer(config.room);
+            if (!original.count || original.id != off.id || original.count != off.count ||
+                std::memcmp(&original.value, &off.value, sizeof(float)) ||
+                std::memcmp(original.move, off.move, sizeof(original.move[0])*size_t(original.count))) return false;
+            std::printf("Lv%d seat %d: same answer and ranking\n", level, i+1);
+        }
+    }
+    return true;
+}
 bool mixedRound(std::ostream& report) {
     const auto first = prepared(50), second = prepared(51);
     return first && second && first->config.room.evaluator != second->config.room.evaluator &&
@@ -763,6 +927,16 @@ int checkProfile(const fs::path& directory, const fs::path& file, int seconds) {
     }
     if (!tried) report << "一度も読んでいない\n";
     return report.flush() && tried ? 0 : 1; // （遅い機械では続きの読みまで届かない事がある。数は報告で見る）
+}
+
+int exFixture(const fs::path& directory, const fs::path& file) {
+    if (!prepare(directory, 51).empty() || !prepare(directory, FAR_WEIGHT).empty()) return 1;
+    std::ofstream report(file, std::ios::binary);
+    if (!report) return 2;
+    try {
+        for (int i = 1; i <= 3; ++i) if (!sameRound(*prepared(51), i, report, nullptr, true)) return 1;
+    } catch (...) { return 1; }
+    return report.flush() ? 0 : 1;
 }
 
 int checkMatch(const fs::path& directory, const fs::path& file, int seconds, int level) {

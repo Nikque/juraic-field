@@ -154,6 +154,7 @@ struct Extra {
     float over = 0;     // fover：返しで、値に足す「上回って返せる見込み」の重み（根の試行の配り方と、final=1〜3 の答え選びに）
     float shrink = 0;   // 未訪問でない手の Q を、親の値へ寄せる重み（訪問 shrink 回分）
     std::shared_ptr<Guide> guide; // 根の方策に混ぜる候補（空：混ぜない）
+    bool fullCrew = false; // guide が裏で読んでいる間も、木の手伝いを休ませない（コアが余る時だけ）
     std::function<std::shared_ptr<Rail>()> makeRail; // 道筋の作り手（空：使わない）。Search ごとに1つ作る。draws と keep=1 が要る
     std::shared_ptr<Rail> rail;                      // （Search が makeRail で作った物。外からは入れない）
     // ---- 時間 ----
@@ -317,11 +318,12 @@ inline uint32_t sureLosses(const View& v, const Feat& f) {
         place(g, placement(id), v.band[0]);
         return std::any_of(g.row14.begin(), g.row14.end(), [](Cell c) { return c != EMPTY; }) ? spread : *high - *low;
     };
-    const int64_t limit = last >= 127 ? feat::FOREVER : (last + 1) * 600 / RAW_ONE + 1 + spread, rival = stacksOut(v, v.S + limit) - v.S;
+    const bool known = v.knownOrder && v.order;
+    const int64_t limit = last >= 127 ? feat::FOREVER : (last + 1) * 600 / RAW_ONE + 1 + (known ? 0 : spread), rival = stacksOut(v, v.S + limit) - v.S;
     for (uint32_t left = sure; left; left &= left - 1) {
         const int id = std::countr_zero(left);
         const int8_t* m = f.move[id];
-        const int64_t first = rival - (m[mv::drop] > 0 && m[mv::drop] < ROW ? margin(id) : 0);
+        const int64_t first = rival - (!known && m[mv::drop] > 0 && m[mv::drop] < ROW ? margin(id) : 0);
         // （特徴と同じ目盛りで比べる。目盛りが切れて見分けられない時は外さない）
         if (!(m[mv::nextT2] < feat::T2(first) || m[mv::nextT3] < feat::T3(first))) sure &= ~(1u << id);
     }
@@ -549,9 +551,11 @@ struct Search::Impl {
         int64_t first = 0, limit = 0;             // 最初の試行の番号、いまの根で始めてよい試行の数
         bool timed = false, running = false;
         std::chrono::steady_clock::time_point until;
-        std::atomic<int64_t> claimed{0}, done{0}; // いまの根で、番号を取った試行・戻し終えた試行
-        std::atomic<uint32_t> ticks{0};           // 1試行が終わるたびに増える（ぶつかった1本が待つ）
-        std::atomic<uint32_t> go{0}, nudge{0};    // 始めの合図、休んでいる1本を起こす合図
+        // （全員が試行ごとに書く数は、読むだけの物と別のキャッシュ行に置く）
+        alignas(64) std::atomic<int64_t> claimed{0}; // いまの根で、番号を取った試行
+        alignas(64) std::atomic<int64_t> done{0};    // いまの根で、戻し終えた試行
+        std::atomic<uint32_t> ticks{0};              // 1試行が終わるたびに増える（ぶつかった1本が待つ）
+        alignas(64) std::atomic<uint32_t> go{0}, nudge{0}; // 始めの合図、休んでいる1本を起こす合図
         std::atomic<uint32_t> out{0};             // まだ止まっていない手伝いの数
         std::atomic<bool> stop{false}, quit{false}, resting{false};
         std::atomic<bool> hurry{false}; // 急いで止める（根の入れ替えなど）：ぶつかって待っている試行は、やり直さずにやめる
@@ -599,7 +603,7 @@ struct Search::Impl {
         }
         // ビームが裏で読んでいる間は休む（ビームを入れて threads 本を保つ）。
         void giveWay(const Impl& lane) {
-            if (!lane.extra.guide || !lane.extra.guide->busy()) return;
+            if (!lane.extra.guide || lane.extra.fullCrew || !lane.extra.guide->busy()) return;
             for (;;) {
                 const uint32_t seen = nudge.load(std::memory_order_acquire);
                 resting.store(true);
@@ -846,7 +850,7 @@ struct Search::Impl {
                 const Pair p{r.palette[size_t(a)], r.palette[size_t(b)]};
                 const bool same = (p.axis == real.axis && p.child == real.child) || (p.axis == real.child && p.child == real.axis);
                 pairs[size_t(third)] = same ? real : p;
-                const int at = table.find(keyOf(view(w, seat)));
+                const int at = table.find(keyOf(view(w, seat, false)));
                 if (at < 0 || table[at].state != Node::Ready) continue;
                 const Node& t = table[at];
                 double c = 0, v = 0;
@@ -979,8 +983,8 @@ struct Search::Impl {
         if (!rootBits) return true;
 
         const bool together = q.spawnFrame == base.d.frame - 1;
+        if (rootBits >> other & 1) rivalNow = root.rivalNow;
         if (extra.slack && (rootBits >> other & 1)) {
-            rivalNow = root.rivalNow;
             if (!together) {
                 rivalBehind = root.rivalBehind;
                 if (rivalBehind >= env::HELD_LAST && root.past) {
@@ -1065,7 +1069,14 @@ struct Search::Impl {
             throw;
         }
         feats.clear();
-        if (rival >= 0) rivalRoot(root.rivalPairs);
+        if (rival >= 0) {
+            if (rivalNow && rivalNow->gone) {
+                const Node& rn = table[rival];
+                const uint32_t use = rn.open ? rn.open : rn.legal;
+                if (use & rivalMask & ~rivalNow->gone) rivalMask &= ~rivalNow->gone;
+            }
+            rivalRoot(root.rivalPairs);
+        }
         if (own >= 0) {
             const Node& n = table[own];
             if (extra.guide || extra.rail) rootView = views[seat];
@@ -1171,7 +1182,7 @@ struct Search::Impl {
                 bool fresh = false;
                 for (int s = 0; s < 2; ++s) {
                     if (!(bits >> s & 1)) continue;
-                    views[s] = view(w, s), key[s] = keyOf(views[s]);
+                    views[s] = view(w, s, false), key[s] = keyOf(views[s]);
                     tree::Hold g(table, key[s]);
                     node[s] = table.find(key[s]);
                     if (node[s] < 0) fresh = true;

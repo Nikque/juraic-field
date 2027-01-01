@@ -182,6 +182,8 @@ public:
     const SpareFill14& spareFill() const { return fill_; }
     bool enabled() const { return seat_ != nullptr; }
     bool returning() const { return returning_; }
+    bool farFallback() const { return seat_ && !returning_ && seat_->farFallback(); }
+    int64_t farFallbackPairs() const { return seat_ ? seat_->farFallbackPairs() : 0; }
     // 画面側の準備の後に呼ぶ。控えは、速さ測り（最初の startRound の中）を操作の糸が始まる前に済ませる。
     void begin(std::unique_ptr<Agent>& active, std::unique_ptr<Agent> spare, int me, bool cancel, int level = 50) {
         // 席を使わない始め方（別のレベル）では、止めた局の控えの印を残しておく

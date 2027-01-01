@@ -343,6 +343,47 @@ void byHand() {
     // Nothing seen can save him, but it falls in two parts, with a pair in between.
     CHECK(sure(fieldOf("666666" "666666" "666666"), 90, {3, 4}) && last.depth == 1);
 
+    // Two consecutive fractional drops: the second drop's column order comes from Duel::columns.
+    {
+        ai::Duel::Columns bothThird{}, secondMiss{};
+        bool foundBoth = false, foundMiss = false;
+        for (uint32_t st = 1; (!foundBoth || !foundMiss) && st < 50000; ++st) {
+            ai::Duel::Columns c{st, 0};
+            const auto o1 = c.order();
+            if (o1[0] != DEATH_X) continue;
+            ai::Duel::Columns c2 = c;
+            for (int k = 0; k < W; ++k) c2.state = c2.state * 1566083941u + 2531011u;
+            c2.cursor = uint8_t((c2.cursor + 1) % W);
+            const auto o2 = c2.order();
+            if (!foundBoth && o2[0] == DEATH_X) bothThird = c, foundBoth = true;
+            if (!foundMiss && o2[0] != DEATH_X && o2[0] != 0) secondMiss = c, foundMiss = true;
+        }
+        CHECK(foundBoth && foundMiss);
+        // Column 2 has height 10, column 0 height 11, the others 12 (room = 6 <= 8 so narrow() is true); col 0 tops with three 1s.
+        // Move 1 is already checking with confirmed=1 (drop 1), and a second piece lands at 4020 (drop 2 after move 2).
+        // Move 2 has pair {3,4} (cannot clear 1s); move 3 has {1,2} (clears col 0 if alive after drop 2).
+        // Only when BOTH drop 1 and drop 2 hit col 2 does col 2 reach height 12 (dead) before move 3.
+        const GameField col2Ten = fieldOf(
+            ".6.666" "16.666" "166666" "166666" "666666" "666666"
+            "666666" "666666" "666666" "666666" "666666" "666666");
+        std::vector<Pair> distinct{{1, 2}, {3, 4}, {3, 4}, {1, 2}, {1, 4}, {2, 3}};
+        const auto twoDrops = [&](std::optional<ai::Duel::Columns> col) {
+            World w = startWorld(setup, distinct.data(), int(distinct.size()), 1);
+            w.d.frame = 4001;
+            w.d.player[ME].phase = ai::DuelPhase::Control, w.d.player[ME].spawnFrame = 4000, w.d.player[ME].nextPair = 2;
+            ai::DuelPlayer& his = w.d.player[HIM];
+            his.field = col2Ten;
+            his.phase = ai::DuelPhase::Check, his.at = 4002, his.nextPair = 2;
+            his.incoming.confirmed = 1;
+            his.incoming.pending = 1, his.incoming.confirmAt = 4020;
+            if (col) w.order[HIM] = w.d.nextGarbageOrder[HIM] = col->order(), w.d.columns[HIM] = col;
+            return last.certain(w, ME, 6000);
+        };
+        CHECK(twoDrops(bothThird));
+        CHECK(!twoDrops(secondMiss));
+        CHECK(!twoDrops(std::nullopt));
+    }
+
     // The placements that clear nothing.
     const GameField own = fieldOf("11.22." "343434");
     const Pair hand[3] = {{1, 2}, {3, 4}, {3, 4}};
