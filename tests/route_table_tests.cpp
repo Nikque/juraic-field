@@ -11,6 +11,7 @@
 //  6. the whole tables that file is made from (tools/route_table_whole.h) give back what was written, and folded they hold the
 //     same for every placement of every field;
 //  7. route-tables/routes.bin, given as the argument, is a file this source makes: placements drawn at random are searched again.
+#include "../lv50/net/thread.h" // (a thread of macOS has half a megabyte of stack: too little for a search)
 #include "../tools/route_table_whole.h"
 #include <cstdio>
 #include <filesystem>
@@ -18,7 +19,6 @@
 #include <iostream>
 #include <stdexcept>
 #include <string>
-#include <thread>
 #include <vector>
 
 using namespace juraic;
@@ -513,12 +513,12 @@ static void testBigCachesInThreads() {
         return room[sizeof room - 4096] == char((sizeof room - 4096) >> 12);
     };
     bool ran = false;
-    std::thread([&] { ran = roomy(); }).join();
+    juraic::net::Thread([&] { ran = roomy(); }).join();
     check(ran, "a thread has 2 MB of stack with the larger caches off");
     route::setBigCaches(true);
     for (int t = 0; t < 2; ++t) {
         bool same = true;
-        std::thread([&] {
+        juraic::net::Thread([&] {
             same = roomy();
             size_t k = 0;
             for (int pass = 0; pass < 2; ++pass, k = 0)
