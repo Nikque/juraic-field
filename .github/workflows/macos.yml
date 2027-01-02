@@ -70,8 +70,8 @@ jobs:
           # (the tests of the rules, the frames, the level of Lv50 and the tables of the ways: built apart, without the profiles)
           cmake -S . -B test-build -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$PWD/sdl3"
           cmake --build test-build -j 4 --target game_tests frame_tests lv50_level_tests route_table_tests
-          ctest --test-dir test-build --output-on-failure -R '^(game_rules|game_frames|lv50_level|lv50_weights|ai_route_tables)$'
-          ctest --test-dir build --output-on-failure -R '^(ai_match_same_result|replay_as_on_windows_.*)$'
+          ctest --test-dir test-build --output-on-failure -R '^(game_rules|game_frames|lv50_level|ai_route_tables)$'
+          ctest --test-dir build --output-on-failure -R '^(lv50_weights|ai_match_same_result|replay_as_on_windows_.*)$'
 
       - name: Checksums of AI matches (the same as on Windows)
         run: |
