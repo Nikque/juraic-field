@@ -224,7 +224,7 @@ During a match, the number won is shown between the two fields: up to five as a 
   - Auto (with SMT): uses both threads of each physical core, leaving cores free for the display (2 cores on PCs with 12 or more physical cores, 1 otherwise; in the real-game 2P mode, a quarter of the cores, at least 2). On PCs with too few cores to benefit, it uses the same count as Auto (no SMT).
   - 1 thread to all logical cores the game can use (64 at most): uses the chosen number of threads. When both seats of a watched match use Lv50 or Lv51 (including Ex), it is the total for both. Each gets half, rounded down (two each when you choose 5), and at least one.
 - With more threads, it enlarges the table that remembers evaluated positions (2× at 4 or more threads for a seat; 4× at 8 or more for Lv51Ex, which sees every pair to come, and for Lv51 in the real-game 2P mode; not enlarged when free memory is low). This reduces re-evaluating the same positions and lets it read deeper.
-- It uses more memory with more threads. On our test PC, one AI with 12 threads takes up to about 0.5 GB for Lv51 and about 0.8 GB for Lv51Ex.
+- It uses more memory with more threads. On our test PC, one AI with 12 threads takes up to about 0.5 GB for Lv51 and about 0.8 GB for Lv51Ex (measured with a build without PGO).
 - The game counts on 20 MB per additional thread (60 MB for an Lv51 seat that is shown the future pairs) and adds threads beyond Auto (no SMT) only as far as free memory allows.
 - The memory is released about 30 seconds after the match is left (a match begun before that goes on using it).
 - On Windows and Linux it needs the folder `lv50` next to the executable. Without it Lv39Ex plays instead. On macOS and Android it is inside the application.
