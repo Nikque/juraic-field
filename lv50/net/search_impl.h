@@ -1,4 +1,7 @@
 #pragma once
+#ifdef __ANDROID__
+#include "../../core/mobile_cpu.h"
+#endif
 // net/search.h の中身。
 //
 // 1試行：根の World を写し、見えない物を引き直し、組が出た席の節を鍵で引いて手を選び、置いて、進める。
@@ -13,10 +16,10 @@
 //
 // 何本かで読む時（SearchParams::threads が2以上。実機だけ）：持ち主1本と手伝いが、同じ木に「降りる → 葉を評価 → 戻す」を別々にくり返す。
 //   - 1本ごとに Impl を1つ持つ（道・葉・特徴・数え物は自分の物）。共有するのは、表（tree::Table）と持ち主の根だけ。
-//   - 節に触る時は、その組の錠（tree::Hold）を持つ。錠は同時に1つだけ持ち、評価や盤を進める間は持たない。
+//   - 節に触る時は、その組の錠（tree::Hold）を持つ。節の中からあふれた手の数の箱（tree::Kept）も、同じ錠の中だけで触る。錠は同時に1つだけ持ち、評価や盤を進める間は持たない。
 //   - 引いた節は、錠を放すと捨てられ得る。使う時に鍵を見直し、違えば試行を戻してやり直す（道の節は pins が守る）。
 //   - ほかの1本が評価中の節に着いたら、試行を戻し、どれか1試行が終わるのを待って、同じ番号でやり直す。
-//   - 止める時（halt）は、出ている試行を全部戻し終える。根を替える仕事（prepare・leave・clear）は、必ず止めてから始める。
+//   - 止める時（halt）は、出ている試行を全部戻し終える。始めの合図で起きるのが間に合わなかった手伝いは待たず、止めた後は入れない（Team::gate）。根を替える仕事（prepare・leave・clear）は、必ず止めてから始める。
 #include "net/crew.h"
 #include "net/leaf_pool.h"
 #include "net/style.h"
@@ -33,6 +36,7 @@
 #include <iterator>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -58,10 +62,13 @@ struct Guide {
     virtual float mix(const View& v, uint32_t open, float (&g)[PLACEMENTS]) = 0;
     // 直前の mix の答えが、まだ出来ていない（木は、試行の束の切れ目でもう一度 mix を呼ぶ）。
     virtual bool late() const { return false; }
-    // 直前の mix の後に、もっと良い答えが出来た（木は、試行の束の切れ目でもう一度 mix を呼ぶ）。答えを渡した後も続く読みは、busy には数えない。
+    // 直前の mix の後に、待っていた答えか、もっと良い答えが出来た（木は、試行の束の切れ目でもう一度 mix を呼ぶ）。答えを渡した後も続く読みは、busy には
+    // 数えない。
     virtual bool fresher() const { return false; }
     // 木が休む（次の根が来るまで mix を呼ばない）。
     virtual void rest() {}
+    // 木が、mix を呼んだ根を離れた（その答えは、もう待たない。次の根が手番の席の組を持っていなければ、mix は呼ばれない）。
+    virtual void leave() {}
     virtual void generation(uint32_t) {}
     // 裏のスレッドで読んでいる（ほかのスレッドから聞いてよい）。何本かで読む木は、その間は手伝いを1本休ませて、合わせた本数を保つ。
     virtual bool busy() const { return false; }
@@ -165,25 +172,71 @@ struct Extra {
 };
 inline thread_local Extra extra;
 
-struct Node {
+// 節の、手ごとの数のほかの物。
+struct Head {
     enum State : uint8_t { Waiting, Ready };
     Key key;
-    uint32_t stamp = 0;  // 最後に通った世代。0：空き
     int32_t pins = 0;    // いまの周の道・根で使っている数。0でない間は捨てない
+    uint32_t legal = 0, dead = 0, open = 0; // open：選べる手（確定の窒息と、ぞろ目の写しを除いた物）
+    uint32_t slow = 0;   // 静かな節の、ちぎる手（Extra::calmCost を引く手。補正が切なら0）
+    uint32_t board = WaysHere::NOWHERE; // 手番の席の盤の、道の表の中の番号（手を置く時刻を引くたびに、盤から数え直さない）
+    double sum = 0;      // 戻した値の和
+    float value = 0;     // 評価器の値
+    int32_t visits = 0;  // 戻した回数
+    uint32_t tried = 0;  // 1度でも選んだ手
     State state = Waiting;
     bool lost = false;   // 選べる手が無い（全部が確定の窒息）
     bool twins = false;  // 手の組がぞろ目（twinOf の2つは同じ盤になる）
-    uint32_t legal = 0, dead = 0, open = 0; // open：選べる手（確定の窒息と、ぞろ目の写しを除いた物）
-    uint32_t slow = 0;   // 静かな節の、ちぎる手（Extra::calmCost を引く手。補正が切なら0）
-    float value = 0;     // 評価器の値
-    int32_t visits = 0;  // 戻した回数
-    double sum = 0;      // 戻した値の和
-    int32_t n[PLACEMENTS]{};
-    int32_t loss[PLACEMENTS]{}; // 仮の負け
-    double w[PLACEMENTS]{}, w2[PLACEMENTS]{};
+    bool grouped = false; // The current occupant has been tracked as an own root.
     float prior[PLACEMENTS]{};
     double mean() const { return (double(value) + sum) / (1.0 + visits); }
 };
+// 手ごとの数を、手の番号で引ける形（表から写して、答えを読むのに使う）。
+struct Node : Head {
+    int32_t n[PLACEMENTS]{};
+    int32_t loss[PLACEMENTS]{}; // 仮の負け
+    double w[PLACEMENTS]{}, w2[PLACEMENTS]{};
+};
+// 1つの手の数。
+struct Tally {
+    double w = 0, w2 = 0;
+    int32_t n = 0, loss = 0;
+};
+// 表に置く形。多くの節は少しの手しか選ばないので、選んだ手の数だけを、番号の順に詰めて持つ。FEW 手までは節の中、超えたら全部を別の箱に置く。
+struct alignas(64) Kept : Head {
+    static constexpr int FEW = 4;
+    const Tally* tallies() const { return many ? many.get() : few; } // 選んだ手（tried）の、番号の順
+    // 手 id の数。無ければ0で作る（箱が取れない時は例外。その時も、節は前のまま）。
+    Tally& of(int id) {
+        const int at = std::popcount(tried & ((1u << id) - 1)), count = std::popcount(tried);
+        if (!(tried >> id & 1)) {
+            if (count == FEW) {
+                auto box = std::make_unique<Tally[]>(PLACEMENTS);
+                std::copy_n(few, FEW, box.get()), many = std::move(box);
+            }
+            Tally* const t = many ? many.get() : few;
+            std::move_backward(t + at, t + count, t + count + 1);
+            t[at] = Tally{}, tried |= 1u << id;
+        }
+        return (many ? many.get() : few)[at];
+    }
+    Node whole() const {
+        Node n;
+        static_cast<Head&>(n) = *this;
+        const Tally* t = tallies();
+        for (uint32_t left = tried; left; left &= left - 1, ++t) {
+            const int id = std::countr_zero(left);
+            n.n[id] = t->n, n.loss[id] = t->loss, n.w[id] = t->w, n.w2[id] = t->w2;
+        }
+        return n;
+    }
+
+private:
+    friend class Table;
+    Tally few[FEW];
+    std::unique_ptr<Tally[]> many;
+};
+static_assert(sizeof(Kept) == 256);
 
 // ぞろ目で同じ盤になる、もう1つの置き方（上⇔下、右⇔左）。
 constexpr int twinOf(int id) { return id < 6 ? id + 11 : id < 11 ? id + 11 : id < 17 ? id - 11 : id - 11; }
@@ -194,54 +247,82 @@ class Table {
 public:
     static constexpr int WAYS = 8;
     void resize(int bits) {
-        nodes.assign(size_t(1) << std::clamp(bits, 3, 24), Node{});
-        latches = std::make_unique<crew::Latch[]>(nodes.size() / WAYS);
+        const size_t count = size_t(1) << std::clamp(bits, 3, 24);
+        auto next = std::make_unique<Set[]>(count / WAYS);
+        nodes = std::vector<Kept>(count);
+        sets = std::move(next);
         now = floor = 1;
     }
-    void clear() { floor = ++now; }
+    void clear() {
+        floor = ++now;
+        for (size_t i = 0; i < nodes.size() / WAYS; ++i) // （箱を返す。ほかの節は、次に使う時に空にする）
+            for (unsigned left = std::exchange(sets[i].boxed, uint8_t(0)); left; left &= left - 1) nodes[i * WAYS + size_t(std::countr_zero(left))] = Kept{};
+    }
     void nextGeneration() { ++now; }
-    Node& operator[](int i) { return nodes[size_t(i)]; }
+    Kept& operator[](int i) { return nodes[size_t(i)]; }
+    int size() const { return int(nodes.size()); }
+    uint32_t stampAt(int i) const { return sets[size_t(i) / WAYS].stamp[i % WAYS]; }
+    bool live(int i) const { return stampAt(i) >= floor; } // clear の後に作った節
+    bool boxed(int i) const { return nodes[size_t(i)].many != nullptr; }
+    bool marked(int i) const { return sets[size_t(i) / WAYS].boxed >> i % WAYS & 1; }
+    // 節 i の、手 id の数（Kept::of）。
+    Tally& of(int i, int id) {
+        Tally& t = nodes[size_t(i)].of(id);
+        if (boxed(i)) sets[size_t(i) / WAYS].boxed |= uint8_t(1 << i % WAYS);
+        return t;
+    }
     int find(const Key& key) {
         const size_t base = size_t(key.a) & (nodes.size() - 1) & ~size_t(WAYS - 1);
-        for (int k = 0; k < WAYS; ++k) {
-            Node& n = nodes[base + size_t(k)];
-            if (n.stamp >= floor && n.key == key) return n.stamp = now, int(base) + k;
-        }
+        Set& set = sets[base / WAYS];
+        for (int k = 0; k < WAYS; ++k)
+            if (set.stamp[k] >= floor && set.tag[k] == tagOf(key) && nodes[base + size_t(k)].key == key) return set.stamp[k] = now, int(base) + k;
         return -1;
     }
     // 新しい節の場所（−1：その組が全部使用中）。
     int make(const Key& key) {
         const size_t base = size_t(key.a) & (nodes.size() - 1) & ~size_t(WAYS - 1);
+        Set& set = sets[base / WAYS];
+        const Kept* const n = &nodes[base];
         int at = -1;
-        for (int k = 0; k < WAYS; ++k) {
-            const Node& n = nodes[base + size_t(k)];
-            if (n.stamp < floor) { at = int(base) + k; break; }
-            if (n.pins) continue;
-            if (at < 0) { at = int(base) + k; continue; }
-            const Node& old = nodes[size_t(at)];
-            if (n.stamp != old.stamp ? n.stamp < old.stamp : n.visits < old.visits) at = int(base) + k;
-        }
+        for (int k = 0; k < WAYS && at < 0; ++k)
+            if (set.stamp[k] < floor) at = k;
+        if (at < 0)
+            for (int k = 0; k < WAYS; ++k) {
+                if (at >= 0 && set.stamp[k] > set.stamp[at]) continue; // （節の中は、要る時だけ見る）
+                if (!n[k].pins && (at < 0 || set.stamp[k] < set.stamp[at] || n[k].visits < n[at].visits)) at = k;
+            }
         if (at < 0) return -1;
-        Node& n = nodes[size_t(at)];
-        n = Node{};
-        n.key = key, n.stamp = now;
-        return at;
+        set.stamp[at] = now, set.tag[at] = tagOf(key), set.boxed &= uint8_t(~(1 << at));
+        nodes[base + size_t(at)] = Kept{}, nodes[base + size_t(at)].key = key;
+        return int(base) + at;
     }
-    void drop(int i) { nodes[size_t(i)].stamp = 0, nodes[size_t(i)].pins = 0; }
+    void drop(int i) {
+        Set& set = sets[size_t(i) / WAYS];
+        nodes[size_t(i)] = Kept{}, set.stamp[i % WAYS] = 0, set.boxed &= uint8_t(~(1 << i % WAYS));
+    }
 
     bool shared = false; // 何本かで読んでいる（替えるのは、持ち主が、手伝いの止まっている時だけ）
 
 private:
     friend class Hold;
-    std::vector<Node> nodes;
-    std::unique_ptr<crew::Latch[]> latches; // 組ごとの錠
+    // 組ごとの錠と、節を引く時に見る物。1つのキャッシュ行に収め、ほとんどの外れは、節の中を見ずに分かる。
+    struct alignas(64) Set {
+        crew::Latch latch;
+        uint32_t stamp[WAYS]{}; // 節が最後に通った世代。0：空き
+        uint16_t tag[WAYS]{};   // 鍵の一部（組を選ぶのに使わない所）
+        uint8_t boxed = 0;      // 箱を持つ節（消す時に、節の中を見ずに済ませる）
+    };
+    static_assert(sizeof(Set) == 64);
+    static uint16_t tagOf(const Key& key) { return uint16_t(key.b); }
+    std::vector<Kept> nodes;
+    std::unique_ptr<Set[]> sets;
     uint32_t now = 1, floor = 1;
 };
 
 // 節（または、鍵の入る組）の錠。1本で読む時と、節の無い時（−1）は何もしない。
 class Hold {
 public:
-    Hold(Table& t, int node) : table(t), latch(t.shared && node >= 0 ? &t.latches[size_t(node) / Table::WAYS] : nullptr) { if (latch) latch->lock(); }
+    Hold(Table& t, int node) : table(t), latch(t.shared && node >= 0 ? &t.sets[size_t(node) / Table::WAYS].latch : nullptr) { if (latch) latch->lock(); }
     Hold(Table& t, const Key& key) : Hold(t, int(size_t(key.a) & (t.nodes.size() - 1))) {}
     ~Hold() { release(); }
     Hold(const Hold&) = delete;
@@ -252,7 +333,7 @@ public:
     }
     void move(int node) { // 放してから、別の節の錠を取る
         release();
-        if (table.shared) latch = &table.latches[size_t(node) / Table::WAYS], latch->lock();
+        if (table.shared) latch = &table.sets[size_t(node) / Table::WAYS].latch, latch->lock();
     }
 
 private:
@@ -261,40 +342,67 @@ private:
 };
 
 // 相手が、これから動かせる組を全部3列目へ積んだ時に窒息する、一番早いフレーム（limit までに窒息しなければ limit + 1）。
-// 縦に積む（1組で2段）。残りが奇数の段なら、3列目に片方だけが乗る横の置き方も、確かめが早ければ使う。
-// 消えない組で数えるので、本当の組ではこれより早くならない。こちらは新しい手を打たない。
+// 縦に積む（1組で2段）。残りが奇数の段なら、どれか1組を、3列目に片方だけが乗る横の置き方にしても、組の数は同じ：何組目を横にするかと、左右の
+// どちらへ出すかの全部を数えて、一番早い物を取る。
+// 消えない組で数えるので、相手へ向かうおじゃまが無ければ、本当の組ではこれより早くならない。こちらは新しい手を打たない。
 inline int64_t stacksOut(const View& v, int64_t limit) {
-    ai::Duel d = v.pub;
-    ai::DuelPlayer& p = d.player[1 - v.seat];
-    int64_t held = v.held >= 0 ? v.S - v.behind : d.frame - 1; // いま空中の組が、最後に手元に見えていたフレーム
-    // 相手が d より何フレーム先まで進んでいる事があり得るか：次の組が出る時刻の幅（v.loose）と、確かめがもう過ぎている分（v.behind の根）
-    int64_t ahead = v.loose;
-    while (d.state == RoundState::Playing && d.frame <= limit) {
-        if (p.phase == ai::DuelPhase::Control) {
-            if (ahead) p.spawnFrame -= std::exchange(ahead, 0), held = std::min(held, p.spawnFrame);
-            static constexpr int ON[6] = {DEATH_X, DEATH_X + 11, DEATH_X + 5, DEATH_X + 6, DEATH_X + 16, DEATH_X + 17}; // 縦2つ、横4つ
-            static_assert(placement(ON[2]).childX() == DEATH_X && placement(ON[3]).x == DEATH_X && placement(ON[4]).x == DEATH_X && placement(ON[5]).childX() == DEATH_X);
-            int h[W], id = -1;
-            p.field.heights(h);
-            Way best;
-            for (int n = 0; n < ((DEATH_Y + 1 - h[DEATH_X]) % 2 ? 6 : 2); ++n) {
-                const int k = ON[n];
-                const Way way = env::airWay(v.held, 1 - v.seat, wayOf(p.field, k, *v.setup), p.spawnFrame, held);
-                if (way.check > 0 && (id < 0 || way.check < best.check)) best = way, id = k;
-            }
-            if (id < 0) break;
-            feat::putPair(d, 1 - v.seat, id, Pair{GARBAGE, GARBAGE}, best), held = p.spawnFrame;
-            if (const int64_t gone = d.frame - p.at; gone > 0) { // （過ぎている分だけ、次の組も早く出る）
-                d.run(d.frame + 1);
-                if (p.phase == ai::DuelPhase::Spawn) {
-                    const int64_t back = std::min(gone, p.at - d.frame);
-                    p.at -= back, ahead = gone - back;
+    struct Line { // 積み方の1つ
+        ai::Duel d;
+        int64_t held;  // いま空中の組が、最後に手元に見えていたフレーム
+        int64_t ahead; // 相手が d より何フレーム先まで進んでいる事があり得るか：次の組が出る時刻の幅（v.loose）と、確かめがもう過ぎている分（v.behind の根）
+    };
+    // 同じ盤になる2つの向き：縦、左の列へ出る横、右の列へ出る横
+    static constexpr int ON[3][2] = {{DEATH_X, DEATH_X + 11}, {DEATH_X + 5, DEATH_X + 16}, {DEATH_X + 6, DEATH_X + 17}};
+    static_assert(placement(ON[1][0]).childX() == DEATH_X && placement(ON[1][1]).x == DEATH_X && placement(ON[2][0]).x == DEATH_X && placement(ON[2][1]).childX() == DEATH_X);
+    int64_t soonest = limit + 1;
+    const auto stack = [&](const auto& self, Line l) -> void {
+        ai::DuelPlayer& p = l.d.player[1 - v.seat];
+        // （今までの一番より早くならない所で、やめる）
+        while (l.d.state == RoundState::Playing && l.d.frame <= std::min(limit, soonest - 1 + l.ahead)) {
+            if (p.phase == ai::DuelPhase::Control) {
+                if (l.ahead) p.spawnFrame -= std::exchange(l.ahead, 0), l.held = std::min(l.held, p.spawnFrame);
+                int h[W], id[3] = {-1, -1, -1}, count = 0;
+                p.field.heights(h);
+                Way way[3];
+                const int left = DEATH_Y + 1 - h[DEATH_X];
+                for (int n = 0; n < (left % 2 ? 3 : 1); ++n, count += id[count] >= 0)
+                    for (const int k : ON[n]) {
+                        const Way road = seatWay(p.field, k, *v.setup, 1 - v.seat);
+                        const Way w = env::airWay(v.held, 1 - v.seat, road, p.spawnFrame, l.held);
+                        if (w.check > 0 && (id[count] < 0 || w.check < way[count].check)) way[count] = w, id[count] = k;
+                    }
+                if (!count) return;
+                const auto put = [&](Line& to, int n) {
+                    ai::DuelPlayer& q = to.d.player[1 - v.seat];
+                    feat::putPair(to.d, 1 - v.seat, id[n], Pair{GARBAGE, GARBAGE}, way[n]), to.held = q.spawnFrame;
+                    if (const int64_t gone = to.d.frame - q.at; gone > 0) { // （過ぎている分だけ、次の組も早く出る）
+                        to.d.run(to.d.frame + 1);
+                        if (q.phase == ai::DuelPhase::Spawn) {
+                            const int64_t back = std::min(gone, q.at - to.d.frame);
+                            q.at -= back, to.ahead = gone - back;
+                        }
+                    }
+                };
+                int first = 0; // 一番早く終わる置き方から先に見る
+                for (int n = 1; n < count; ++n)
+                    if (way[n].check < way[first].check) first = n;
+                // （残りが1段なら、どれも最後の組：おじゃまが降らなければ、一番早い物だけでよい）
+                if (count > 1 && (left > 1 || p.incoming.total() > 0)) {
+                    const Line here = l;
+                    put(l, first), self(self, l);
+                    for (int n = 0; n < count; ++n)
+                        if (n != first) l = here, put(l, n), self(self, l);
+                    return;
                 }
+                put(l, first);
+                continue;
             }
+            l.d.run(limit + 1);
         }
-        d.run(limit + 1);
-    }
-    return d.state == RoundState::Playing ? limit + 1 : d.frame - 1 - ahead;
+        if (l.d.state != RoundState::Playing) soonest = std::min(soonest, l.d.frame - 1 - l.ahead);
+    };
+    stack(stack, Line{v.pub, v.held >= 0 ? v.S - v.behind : v.pub.frame - 1, v.loose});
+    return soonest;
 }
 
 // 確定の窒息（mv::dead）の手のうち、必ず負けるので選べる手から外す物。相手が先に（同じフレームに）窒息し得る手は入れない：
@@ -331,7 +439,7 @@ inline uint32_t sureLosses(const View& v, const Feat& f) {
 }
 
 // 評価の答えから、選べる手と方策を作る。sure：選べる手から外す手（sureLosses）。戻り値：外した手の数。
-inline int expand(Node& n, const Feat& f, const Eval& e, uint32_t sure, float temp = 1.0f, float eye = 0.0f, float calmTemp = 1.0f, bool calmCost = false) {
+inline int expand(Head& n, const Feat& f, const Eval& e, uint32_t sure, float temp = 1.0f, float eye = 0.0f, float calmTemp = 1.0f, bool calmCost = false) {
     if ((calmTemp != 1.0f || calmCost) && !f.side[0][side::total] && !f.side[1][side::total] && !f.glob[glob::opChain] && !f.glob[glob::gap]) {
         temp *= calmTemp;
         for (int id = 0; calmCost && id < PLACEMENTS; ++id) // 欄 cell：軸の段・軸の列・子の段・子の列
@@ -379,28 +487,43 @@ inline int expand(Node& n, const Feat& f, const Eval& e, uint32_t sure, float te
         }
     if (n.open) n.open = use;
     for (int id = 0; id < PLACEMENTS; ++id) n.prior[id] = use >> id & 1 ? float(p[id] / total) : 0.0f;
-    n.state = Node::Ready;
+    n.state = Head::Ready;
     return std::popcount(sure);
 }
 
 // Q + c·P·√N/(1+n)。N は、この節の訪問（最初の評価を1と数える）。未訪問の Q は 親の値 − firstPlay·√(訪問済みの方策の和)。
-// shake：方策の項の揺れの幅（0：揺らさない）。draw は揺れを引く状態。
-inline int select(const Node& n, uint32_t mask, const float* prior, float c, float firstPlay, float shake = 0, uint64_t draw = 0, float shrink = 0, const float* over = nullptr, float push = 0, float calmCost = 0) {
+// shake：方策の項の揺れの幅（0：揺らさない）。draw は揺れを引く状態（手ごとの揺れは、選べる手の、番号の順で何番目かで決まる）。
+// 同じ値なら、方策の大きい手、それも同じなら番号の小さい手。
+inline int select(const Kept& n, uint32_t mask, const float* prior, float c, float firstPlay, float shake = 0, uint64_t draw = 0, float shrink = 0, const float* over = nullptr, float push = 0, float calmCost = 0) {
+    if (std::has_single_bit(mask)) return std::countr_zero(mask);
     int visits = 1;
     double seen = 0;
-    for (int id = 0; id < PLACEMENTS; ++id)
-        if (mask >> id & 1)
-            if (const int k = n.n[id] + n.loss[id]) visits += k, seen += prior[id];
-    const double root = std::sqrt(double(visits)), fresh = n.mean() - firstPlay * std::sqrt(seen);
+    const Tally* t = n.tallies();
+    for (uint32_t left = n.tried; left; left &= left - 1, ++t)
+        if (const int id = std::countr_zero(left); mask >> id & 1)
+            if (const int k = t->n + t->loss) visits += k, seen += prior[id];
+    const double mean = n.mean(), root = std::sqrt(double(visits)), fresh = mean - firstPlay * std::sqrt(seen), widest = 1.0 + shake;
     int best = -1;
     double high = -INFINITY;
-    for (int id = 0; id < PLACEMENTS; ++id) {
-        if (!(mask >> id & 1)) continue;
-        const int k = n.n[id] + n.loss[id];
-        const double wide = shake > 0 ? 1.0 + shake * (double(splitmix64(draw) >> 11) / 4503599627370496.0 - 1.0) : 1.0;
-        double score = (k ? (n.w[id] + shrink * n.mean()) / (k + shrink) : fresh) + c * prior[id] * root / (1 + k) * wide + (over ? push * over[id] : 0.0f);
-        if (n.slow >> id & 1) score -= calmCost;
-        if (best < 0 || score > high || (score == high && prior[id] > prior[best])) high = score, best = id;
+    const auto look = [&](int id, double q, double part) { // part：方策の項
+        const double plus = over ? push * over[id] : 0.0f, less = n.slow >> id & 1 ? calmCost : 0.0f;
+        if (shake > 0) {
+            if (q + part * widest + plus - less < high) return; // （揺れの最大でも、今の1番に届かない）
+            uint64_t at = draw + uint64_t(std::popcount(mask & ((1u << id) - 1))) * 0x9E3779B97F4A7C15ull; // （splitmix64 を1回引くごとに進む量）
+            part *= 1.0 + shake * (double(splitmix64(at) >> 11) / 4503599627370496.0 - 1.0);
+        }
+        const double score = q + part + plus - less;
+        if (best < 0 || score > high || (score == high && (prior[id] > prior[best] || (prior[id] == prior[best] && id < best)))) high = score, best = id;
+    };
+    // 1度でも選んだ手から見る（1番はたいていこの中にあり、残りの手を早く飛ばせる）
+    t = n.tallies();
+    for (uint32_t left = n.tried; left; left &= left - 1, ++t) {
+        const int id = std::countr_zero(left), k = t->n + t->loss;
+        if (mask >> id & 1) look(id, k ? (t->w + shrink * mean) / (k + shrink) : fresh, c * prior[id] * root / (1 + k));
+    }
+    for (uint32_t left = mask & ~n.tried; left; left &= left - 1) {
+        const int id = std::countr_zero(left);
+        look(id, fresh, c * prior[id] * root);
     }
     return best;
 }
@@ -459,6 +582,7 @@ struct Tilted : Evaluator, crew::Sharing {
                 if (fires(in[i], id)) out[i].logit[id] += tilt;
     }
     const char* name() const override { return net.name(); }
+    bool fatalOrder() const override { return net.fatalOrder(); }
 };
 
 // 値の差が lean までなら、撃つ手（early が偽なら撃たない手）の中で訪問が一番多い物に替える。
@@ -477,6 +601,7 @@ struct Search::Impl {
     using Node = tree::Node;
     struct Step {
         int node, move, seat;
+        uint32_t revision;
     };
     struct Leaf {
         size_t from, to;       // steps の範囲
@@ -485,6 +610,7 @@ struct Search::Impl {
         double ready[2]{};     // 評価しない席の値（節が既にある）
         bool lost[2]{};        // 評価しない席の、負けが決まった印
         uint32_t sure[2]{};    // 評価する席の、必ず負ける手
+        uint32_t board[2]{};   // 評価する席の、盤の番号（tree::Head::board）
         int bits = 0;
     };
 
@@ -505,13 +631,34 @@ struct Search::Impl {
     int seat = 0, rootBits = 0, own = -1, rival = -1;
     tree::Style style;            // 打ち方の札
     uint32_t rivalMask = 0;       // 相手の、まだ固定が見えていないはずの置き先（slack の時は、いつも全部）
+    bool rivalDone = false;       // 相手はもう、必ず負ける手にしか届かない（rivalMask は、その手だけ）
     int rivalBehind = 0;          // Root::rivalBehind（slack が0なら0）
     std::optional<World> past;    // Root::past
     std::optional<RivalNow> rivalNow; // Root::rivalNow
+    struct Columns {
+        Key key{};
+        int node = -1;
+        int seat = -1, pair = -1;
+        int64_t spawn = -1;
+        tree::Tally cell[PLACEMENTS][PLACEMENTS]{};
+        uint32_t version[PLACEMENTS]{}, accepted[PLACEMENTS]{};
+        int64_t check[PLACEMENTS]{};
+        uint32_t gone = 0;
+        bool started = false;
+    };
+    std::unique_ptr<Columns> columns;
     bool rivalLate = false;       // どの置き先も、最速ならもう固定が見えているはず（put が「今」の固定にする。試験が読む）
     uint32_t rivalSlow = 0;       // 相手が、今までのどの組よりも遅くないと打てない置き先（slack の時だけ）
     float rivalPrior[PLACEMENTS]{}; // 相手の根の方策：節の方策の、rivalSlow の分を下げた物（節の方は書き換えない）
     float rootPrior[PLACEMENTS]{}, rootLift[PLACEMENTS]{}; // rootLift：混ぜた候補の割合（一番の手で1。混ぜていなければ0）
+    std::optional<WaysHere> ways; // いまの規則と時計の、道の表
+    std::array<Way, PLACEMENTS> rivalWays{};
+    bool haveRivalWays = false;
+    Way rivalWay(int id) const {
+        if (haveRivalWays) return rivalWays[size_t(id)];
+        return seatWay(base.d.player[1 - seat].field, id, *base.setup, 1 - seat);
+    }
+    uint32_t rootBoard[2]{};      // 根の盤の番号
     View rootView;          // 手番の席の根（guide がある時だけ）
     bool guideLate = false; // 候補をまだ読んでいる
     float rootPromise = 0;  // 混ぜた候補の見込み（Guide::promise）
@@ -521,6 +668,7 @@ struct Search::Impl {
     // いまの周
     std::vector<Step> steps;
     std::vector<Leaf> leaves; // steps は、葉の道を順に並べた物（最後に、降りている途中の道が続く）
+    Key met;                  // 直前にぶつかった節の鍵
     size_t settled = 0;       // うち、値を戻し終えた葉の数
     std::vector<Feat> feats;
     std::vector<Eval> evals;
@@ -549,15 +697,20 @@ struct Search::Impl {
         std::vector<std::unique_ptr<Impl>> lanes; // 手伝いの1本ごとの物
         SearchParams params;                      // ここから下の5つは、全員が止まっている時に持ち主が書く
         int64_t first = 0, limit = 0;             // 最初の試行の番号、いまの根で始めてよい試行の数
+        int64_t wanted = 0;                       // いまの根で戻し終えたい試行の数
         bool timed = false, running = false;
         std::chrono::steady_clock::time_point until;
         // （全員が試行ごとに書く数は、読むだけの物と別のキャッシュ行に置く）
         alignas(64) std::atomic<int64_t> claimed{0}; // いまの根で、番号を取った試行
         alignas(64) std::atomic<int64_t> done{0};    // いまの根で、戻し終えた試行
-        std::atomic<uint32_t> ticks{0};              // 1試行が終わるたびに増える（ぶつかった1本が待つ）
+        alignas(64) std::atomic<uint32_t> waiting{0}; // ぶつかって、ほかの1本の終わりを待っている本数
+        std::atomic<uint32_t> ticks{0};               // 待っている本がある間、1試行が終わるたびに増える
         alignas(64) std::atomic<uint32_t> go{0}, nudge{0}; // 始めの合図、休んでいる1本を起こす合図
-        std::atomic<uint32_t> out{0};             // まだ止まっていない手伝いの数
+        // 読んでいる手伝いの数と、だれも入れない印（CLOSED。止まっている間）。起きるのが遅れて入れなかった手伝いは、何も持っていないので待たない。
+        static constexpr uint32_t CLOSED = 1u << 31;
+        std::atomic<uint32_t> gate{CLOSED};
         std::atomic<bool> stop{false}, quit{false}, resting{false};
+        std::atomic<bool> lost{false};  // 置き場が取れず、番号を取ったまま休んだ本がある
         std::atomic<bool> hurry{false}; // 急いで止める（根の入れ替えなど）：ぶつかって待っている試行は、やり直さずにやめる
         std::mutex errorLock;
         std::exception_ptr error;
@@ -579,6 +732,19 @@ struct Search::Impl {
             for (Thread& t : threads) t.join();
         }
         static void signal(std::atomic<uint32_t>& a) { a.fetch_add(1, std::memory_order_acq_rel), a.notify_all(); }
+        // ぶつかった1本が、待つ前に名乗る。名乗りを見なかった本の終わりは、もう done に出ている（名乗ってから done を読むので、その本が
+        // 評価した節も見える）：だから、名乗った後にもう1度節を見て、まだ評価中なら、その終わりは必ず ticks で知らされる。
+        struct Waiter {
+            Team& team;
+            bool on = false;
+            void tell() {
+                if (std::exchange(on, true)) return;
+                team.waiting.fetch_add(1), (void)team.done.load();
+            }
+            ~Waiter() {
+                if (on) team.waiting.fetch_sub(1, std::memory_order_relaxed);
+            }
+        };
         void fail(std::exception_ptr e) {
             {
                 std::lock_guard<std::mutex> g(errorLock);
@@ -587,18 +753,37 @@ struct Search::Impl {
             stop.store(true, std::memory_order_release);
             signal(ticks), signal(nudge);
         }
+        bool enter() {
+            for (uint32_t n = gate.load(std::memory_order_acquire); !(n & CLOSED);)
+                if (gate.compare_exchange_weak(n, n + 1, std::memory_order_acq_rel, std::memory_order_acquire)) return true;
+            return false;
+        }
         void serve(Impl& lane, bool last) {
-            for (uint32_t seen = 0;; ++seen) {
+#ifdef __ANDROID__
+            mobile_cpu::lowerPriority();
+            const int helpers = int(lanes.size());
+            int index = 0;
+            while (index < helpers && lanes[size_t(index)].get() != &lane) ++index;
+#endif
+            if (const auto& born = lane.top->born) born();
+            for (uint32_t seen = 0;;) {
                 crew::waitChange(go, seen, 4000);
+                seen = go.load(std::memory_order_acquire); // （眠っている間に何回始まっていても、読むのは今の物だけ）
                 if (quit) return;
+                if (!enter()) continue;
                 try {
-                    do {
+                    for (bool more = !lane.rests; more; more = lane.turn()) {
+#ifdef __ANDROID__
+                        if (index >= mobile_cpu::available(helpers)) break;
+#endif
                         if (last) giveWay(lane);
-                    } while (lane.turn());
+                    }
+                } catch (const std::bad_alloc&) { // （この1本の置き場が取れない。この根は休み、ほかの本で読み続ける。取った番号の分は、drive が読み足す）
+                    lane.abandon(), lane.rests = true, lost = true, signal(ticks);
                 } catch (...) {
                     lane.abandon(), fail(std::current_exception());
                 }
-                if (out.fetch_sub(1, std::memory_order_acq_rel) == 1) out.notify_all();
+                if (gate.fetch_sub(1, std::memory_order_acq_rel) == (CLOSED | 1)) gate.notify_all();
             }
         }
         // ビームが裏で読んでいる間は休む（ビームを入れて threads 本を保つ）。
@@ -615,14 +800,26 @@ struct Search::Impl {
     };
     std::chrono::steady_clock::duration lap{}; // 直前の試行にかかった時間
     std::function<void(std::vector<Thread>&, bool)> urge; // 全員が止まるのを待つ間（真）と、止まった後（偽）に、手伝いのスレッドを渡して呼ぶ（考える部屋が優先度を替える）
+    std::function<void()> born; // 手伝いのスレッドが、読み始める前に1回呼ぶ（考える部屋が優先度と置き場を付ける）
+    bool rests = false;         // （手伝いの1本だけ）置き場が取れなかったので、この根は休む
+    std::unique_ptr<feat::PartShare> parts; // 網の入力の、片側の分を全員で共有する覚え（何本かで読む木の持ち主だけ）
     std::unique_ptr<Team> team; // （最後に壊れると困るので、壊すのは ~Impl の頭）
 
     ~Impl() { halt(), team.reset(); }
     Impl(Impl& boss, Helper) : evaluator(boss.evaluator), extra(boss.extra), top(&boss), table(boss.store), pool(nullptr) {} // 手伝いの1本
     void follow() { // 根を写す（全員が止まっている時）
         base = top->base, seat = top->seat, rootBits = top->rootBits, own = top->own, rival = top->rival;
-        style = top->style, rivalMask = top->rivalMask, rivalBehind = top->rivalBehind, rivalLate = top->rivalLate, turnNo = top->turnNo;
+        style = top->style, rivalMask = top->rivalMask, rivalDone = top->rivalDone, rivalBehind = top->rivalBehind, rivalLate = top->rivalLate, turnNo = top->turnNo;
+        ways.emplace(*top->ways);
         count = Decision{}, lap = {};
+    }
+    // 入力の部品を全員で共有する覚えを用意する（全員が止まっている時）。メモリーが足りなければ無いまま読み、次に始める時にまた試す。
+    void shareParts() {
+        if (parts) return;
+        try {
+            parts = std::make_unique<feat::PartShare>();
+        } catch (const std::bad_alloc&) {
+        }
     }
     // 全員で読み始める。left：足す試行の上限。
     void start(const SearchParams& p, int64_t left, const std::chrono::steady_clock::time_point* until) {
@@ -634,13 +831,14 @@ struct Search::Impl {
             team.reset(), team = std::make_unique<Team>(*this, helpers), team->claimed = claimed, team->done = done;
             if (auto* e = dynamic_cast<crew::Sharing*>(&evaluator)) e->share(helpers + 1);
         }
+        shareParts();
         Team& t = *team;
-        t.params = p, t.first = int64_t(serial) - t.claimed, t.limit = t.claimed + left, t.timed = until != nullptr;
+        t.params = p, t.first = int64_t(serial) - t.claimed, t.limit = t.claimed + left, t.wanted = t.done + left, t.timed = until != nullptr;
         if (until) t.until = *until;
-        t.stop = false, t.hurry = false, t.error = nullptr, lap = {};
+        t.stop = false, t.hurry = false, t.lost = false, t.error = nullptr, lap = {};
         for (auto& lane : t.lanes) lane->follow();
         table.shared = t.running = true;
-        t.out.store(uint32_t(helpers), std::memory_order_relaxed);
+        t.gate.store(0, std::memory_order_release);
         Team::signal(t.go);
     }
     // 全員を止める。出ている試行は戻し終える（だから仮の負けは残らない）。止まっている時は何もしない。
@@ -652,10 +850,12 @@ struct Search::Impl {
         t.stop.store(true, std::memory_order_release);
         if (hurry) Team::signal(t.ticks);
         Team::signal(t.nudge);
-        if (urge) urge(t.threads, true);
-        for (int k = 0; k < 4000 && t.out.load(std::memory_order_acquire); ++k) crew::relax();
-        for (uint32_t n; (n = t.out.load(std::memory_order_acquire)) != 0;) t.out.wait(n, std::memory_order_acquire);
-        if (urge) urge(t.threads, false);
+        if (t.gate.fetch_or(Team::CLOSED, std::memory_order_acq_rel)) { // （読んでいる途中の手伝いがいる）
+            if (urge) urge(t.threads, true);
+            for (int k = 0; k < 4000 && t.gate.load(std::memory_order_acquire) != Team::CLOSED; ++k) crew::relax();
+            for (uint32_t n; (n = t.gate.load(std::memory_order_acquire)) != Team::CLOSED;) t.gate.wait(n, std::memory_order_acquire);
+            if (urge) urge(t.threads, false);
+        }
         table.shared = t.running = false;
         serial = uint64_t(t.first + t.claimed);
         for (auto& lane : t.lanes) {
@@ -675,30 +875,35 @@ struct Search::Impl {
         do {
             if (k >= t.limit) return false;
         } while (!t.claimed.compare_exchange_weak(k, k + 1, std::memory_order_relaxed));
-        for (;;) {
-            const uint32_t seen = t.ticks.load(std::memory_order_acquire); // （降りる前に見る：ぶつかった相手の終わりを見落とさない）
-            if (descend(t.params, uint64_t(t.first + k)) != Went::Collided) break;
-            crew::waitChange(t.ticks, seen, 2000);
+        for (Team::Waiter me{t}; descend(t.params, uint64_t(t.first + k)) == Went::Collided;) {
+            me.tell();
+            const uint32_t seen = t.ticks.load(std::memory_order_acquire); // （節を見る前に読む：ぶつかった相手の終わりを見落とさない）
+            if (evaluating(met)) crew::waitChange(t.ticks, seen, 2000);
             // 待つ間に急いで止める印が出たか、締め切りが来たら、もう1度は降りない（この番号の試行は無しになる。戻した試行の数は done が数える）。
             // 数の上限で終わる時は、頼まれた回数をちょうど読むために、やり直して終える
             if (t.hurry.load(std::memory_order_acquire) || (t.timed && std::chrono::steady_clock::now() >= t.until)) return false;
         }
         flush();
-        t.done.fetch_add(1, std::memory_order_release);
-        Team::signal(t.ticks);
+        t.done.fetch_add(1);
+        if (t.waiting.load()) Team::signal(t.ticks);
         if (t.timed) lap = std::chrono::steady_clock::now() - from;
         return true;
     }
+    bool evaluating(const Key& key) const { // その鍵の節を、ほかの1本が評価している
+        const tree::Hold g(table, key);
+        const int at = table.find(key);
+        return at >= 0 && table[at].state == Node::Waiting;
+    }
     // 持ち主だけ、試行の合間に：出来たビームの答えを根に混ぜ、休んでいる1本を起こす。
     void tend() {
-        if (!extra.guide || extra.guide->busy()) return;
+        if (!extra.guide) return;
         if (stale() && own >= 0 && !team->params.noise) { // （混ぜる計算は長いので手元に作り、写す時だけ錠を取る）
             float prior[PLACEMENTS], over[PLACEMENTS];
             guideRoot(peek(own), prior, over);
             const tree::Hold g(table, own);
             for (int id = 0; id < PLACEMENTS; ++id) rootPrior[id] = rootCalm[id] = prior[id], rootOver[id] = over[id];
         }
-        if (team->resting.load()) Team::signal(team->nudge);
+        if (team->resting.load() && !extra.guide->busy()) Team::signal(team->nudge);
     }
     // 全員を走らせたまま、持ち主が1試行だけ手伝って戻る（考える部屋が使う）。left：始める時の、足す試行の上限。偽：終わった（全員止まっている）。
     bool drive(const SearchParams& p, int64_t left, const std::chrono::steady_clock::time_point* until = nullptr) {
@@ -713,13 +918,13 @@ struct Search::Impl {
         if (more) return true;
         halt();
         if (team->error) std::rethrow_exception(std::exchange(team->error, nullptr));
-        return false;
+        return team->lost && team->done < team->wanted; // （休んだ本が取った番号の分だけ足りない：残りの本で、もう一度始める）
     }
     bool dropError() { return team && !team->running && std::exchange(team->error, nullptr) != nullptr; } // 止めた後に残っていた失敗を捨てる。真：あった
     int64_t finished() const { return team ? team->done.load(std::memory_order_acquire) : 0; } // いまの根で戻し終えた試行
     Node peek(int at) { // 走っている間に、節を1つ写す
         const tree::Hold g(table, at);
-        return table[at];
+        return table[at].whole();
     }
 
     explicit Impl(Evaluator& e)
@@ -747,14 +952,22 @@ struct Search::Impl {
 
     // 網の入力。先に読む時（fan=2）の鍵は、まだ誰の手にも無い組の並びを見ないので、入力も決まった並びで作る
     // （見たままの並びで作ると、同じ節の値と方策が、先に読んだ並びの物になる）。
+    bool anyOrder() const { return extra.fan == 2 && !base.farShown; }
     void input(const View& v, Feat& out) const {
-        if (extra.fan != 2) return makeFeat(v, out);
-        View plain = v;
-        env::plainOrder(plain), makeFeat(plain, out);
+        // Present future pairs in the order used for training, even when the key distinguishes them.
+        if (extra.fan != 2) return makeFeat(v, out, top->parts.get());
+        Pair band[BAND], opPairs[3];
+        env::plainOrder(v.band, band);
+        env::plainOrder(v.opPairs, opPairs);
+        makeFeatWithPairs(v, out, top->parts.get(), band, opPairs);
     }
-    Key keyOf(const View& v) const {
-        Key k = style.key(viewKey(v, extra.fan == 2, extra.slack));
-        k.b ^= uint64_t(int64_t(v.behind)) * 0x9E3779B97F4A7C15ull ^ uint64_t(int64_t(v.loose)) * 0xD1342543DE82EF95ull;
+    Key keyOf(const View& v) const { return mixed(viewKey(v, anyOrder(), extra.slack), v.behind, v.loose); }
+    Key keyOf(const World& w, int s) const { // view(w, s) の鍵
+        return mixed(env::worldKey(w, s, anyOrder(), extra.slack), 0, env::looseOf(w, 1 - s));
+    }
+    Key mixed(const Key& key, int behind, int loose) const {
+        Key k = style.key(key);
+        k.b ^= uint64_t(int64_t(behind)) * 0x9E3779B97F4A7C15ull ^ uint64_t(int64_t(loose)) * 0xD1342543DE82EF95ull;
         return k;
     }
     // 根の自席の姿に、相手の時計の遅れ behind（View::behind）を入れるか。木の中で作った節は、遅れていない時の姿なので、
@@ -768,13 +981,28 @@ struct Search::Impl {
         return std::memcmp(&f[0], &f[1], sizeof(Feat)) != 0 || sureOf(v, f[1]) != sure;
     }
     // behind：根で、相手の組が最後に見えていたのが何フレーム前か（Root::rivalBehind）。
-    // now：根で、相手の組の今の姿から分かっている事（Root::rivalNow。無ければ空）。
-    void place(World& w, int s, int id, uint64_t mix, int behind = 0, const RivalNow* now = nullptr) const {
+    // now：根で、相手の組の今の姿から分かっている事（Root::rivalNow。無ければ空）。board：その席の盤の番号（WaysHere::numberOf。無くてもよい）。
+    void place(World& w, int s, int id, uint64_t mix, int behind = 0, const RivalNow* now = nullptr,
+               uint32_t board = WaysHere::NOWHERE, bool atRivalRoot = false) const {
+        placeAt(w, s, id, mix, behind, now ? now->check[id] : 0, board, atRivalRoot);
+    }
+    static Way timedWay(Way way, int64_t spawn, int64_t now, int64_t check, int held, int s) {
+        if (const int64_t later = check - (spawn + way.check); check && way.check > 0 && later > 0)
+            way.check = int16_t(way.check + later), way.lock = int16_t(way.lock + later);
+        return env::airWay(held, s, way, spawn, now);
+    }
+    void placeAt(World& w, int s, int id, uint64_t mix, int behind, int64_t check,
+                 uint32_t board, bool atRivalRoot) const {
         const ai::DuelPlayer& p = w.d.player[s];
-        if (!extra.slack || s == seat) return put(w, s, id);
-        Way way = wayOf(p.field, id, *w.setup);
-        if (const int64_t later = now ? now->check[size_t(id)] - (p.spawnFrame + way.check) : 0; way.check > 0 && later > 0) way.check = int16_t(way.check + later), way.lock = int16_t(way.lock + later);
-        way = env::airWay(w.held, s, way, p.spawnFrame, w.d.frame - 1 - behind);
+        Way way = atRivalRoot ? top->rivalWay(id) : ways->at(p.field, board, id);
+        if (s == w.setup->dropSeat) {
+            if (!atRivalRoot) way = dropWay(p.field, id, *w.setup, way);
+            const int64_t observed = check ? check - (way.check - way.lock) : 0;
+            const int64_t now = std::max(observed, w.d.frame - 1 - behind);
+            return putWay(w, s, id, env::notBefore(way, p.spawnFrame, now));
+        }
+        if (!extra.slack || s == seat) return putWay(w, s, id, env::notBefore(way, p.spawnFrame, w.d.frame - 1));
+        way = timedWay(way, p.spawnFrame, w.d.frame - 1 - behind, check, w.held, s);
         if (const int64_t gone = w.d.frame - (p.spawnFrame + way.check); gone > 0) {
             if (placeBack(w, s, id, way)) return;
             way.check = int16_t(way.check + gone);
@@ -814,9 +1042,14 @@ struct Search::Impl {
     }
     uint32_t sureOf(const View& v, const Feat& f) const { return extra.trustDead ? tree::sureLosses(v, f) : 0; }
     void draw(World& w, uint64_t hidden) const {
-        redraw(w, hidden);
-        // （席を入れ替えた局面が、同じ試行で同じ列を引くように、根の席を先にする）
-        if (seat) std::swap(w.d.garbageRng[0], w.d.garbageRng[1]);
+        w.hidden = hidden;
+        for (int i = 0; i < 2; ++i) {
+            w.d.nextGarbageOrder[i] = w.order[i];
+            // Finite observations still consume draws before the first unknown drop.
+            const auto& columns = w.d.columns[i];
+            if (w.order[i] && columns && !columns->left) continue;
+            w.d.garbageRng[i] = Rng(hidden, env::GARBAGE_COLUMNS + uint64_t(i ^ seat));
+        }
     }
 
     // 根の方策（rootPrior）を作る：評価器の方策に、外の候補（Extra::guide）を混ぜる。
@@ -852,7 +1085,7 @@ struct Search::Impl {
                 pairs[size_t(third)] = same ? real : p;
                 const int at = table.find(keyOf(view(w, seat, false)));
                 if (at < 0 || table[at].state != Node::Ready) continue;
-                const Node& t = table[at];
+                const Node t = table[at].whole();
                 double c = 0, v = 0;
                 for (int id = 0; id < PLACEMENTS; ++id) c += t.n[id], v += t.w[id];
                 if (c < 50) continue;
@@ -870,8 +1103,9 @@ struct Search::Impl {
         lentFor = now, lentHave = true, extra.lent = &lentNow;
     }
     void guideRoot() { guideRoot(table[own], rootPrior, rootOver); }
-    bool stale() const { return guideLate || (extra.guide && extra.guide->fresher()); } // 根に混ぜた候補が、まだ無いか古い
-    void guideRoot(const Node& n, float (&prior)[PLACEMENTS], float (&over)[PLACEMENTS]) { // n：根の節（か、その写し）。prior・over：書く所
+    // 根に混ぜた候補が、まだ無いか古い。裏で読んでいる間は、新しい答えが出来た時だけ（何も無いのに聞き直さない）。
+    bool stale() const { return extra.guide && (extra.guide->fresher() || (guideLate && !extra.guide->busy())); }
+    void guideRoot(const tree::Head& n, float (&prior)[PLACEMENTS], float (&over)[PLACEMENTS]) { // n：根の節（か、その写し）。prior・over：書く所
         std::copy(std::begin(n.prior), std::end(n.prior), prior);
         if (extra.lent && n.open) {
             float total = 0;
@@ -903,10 +1137,19 @@ struct Search::Impl {
         }
         guideLate = extra.guide->late();
     }
+    // 根で相手が選べる手（n：相手の根の節）。
+    uint32_t rivalMoves(const tree::Head& n) const {
+        const uint32_t mask = n.open && !rivalDone ? n.open : n.legal;
+        return mask & rivalMask ? mask & rivalMask : mask;
+    }
     // 相手の根の方策（rivalPrior）を作る：節の方策の、rivalSlow の置き方だけを 1 /（遅れを測れた組の数 + 1）倍に下げて、合計を1に直す。
     // 何度も読まれて良いと分かった手は、割合が下がっていても選ばれる（下げるのは、方策の項だけ）。
     void rivalRoot(int pairs) {
-        const Node& n = table[rival];
+        const tree::Head& n = table[rival];
+        if (rivalDone) { // （必ず負ける手には、節の方策が無い。等しく配る）
+            for (int id = 0; id < PLACEMENTS; ++id) rivalPrior[id] = rivalMask >> id & 1 ? 1.0f / float(std::popcount(rivalMask)) : 0.0f;
+            return;
+        }
         std::copy(std::begin(n.prior), std::end(n.prior), rivalPrior);
         const uint32_t use = n.open ? n.open : n.legal;
         if (!rivalNow && (!(use & rivalSlow) || pairs <= 0)) return;
@@ -927,7 +1170,7 @@ struct Search::Impl {
     }
     // 自席の節 at の方策に、道筋の次の手を混ぜた物。
     const float* railPrior(int at, const View& v) {
-        const Node& n = table[at];
+        const tree::Head& n = table[at];
         Railed& r = railed[size_t(at)];
         if (r.epoch != extra.rail->epoch || !(r.key == n.key)) {
             r.key = n.key, r.epoch = extra.rail->epoch;
@@ -952,15 +1195,17 @@ struct Search::Impl {
 
     // ---- 根 -----------------------------------------------------------------------------------------------------
 
-    bool prepare(const Root& root, const SearchParams& p) {
+    bool prepare(const Root& root, const SearchParams& p, bool = false) {
         halt();
         if (team) team->claimed = team->done = 0;
-        if (tableBits != p.tableBits) table.resize(tableBits = p.tableBits), any = false;
-        base = root.world;
+        if (team) for (auto& lane : team->lanes) lane->rests = false;
+        if (tableBits != p.tableBits) table.resize(p.tableBits), tableBits = p.tableBits, any = false;
+        if (!any) columns.reset();
+        base = root.world, base.fatalOrder = evaluator.fatalOrder(); // （網の入力の形は、いつも今の重みに合わせる）
         base.d.exchangeTrace = nullptr, base.d.firstDrops = nullptr;
-        seat = root.seat, rootBits = 0, own = rival = -1, rivalBehind = 0, rivalSlow = 0, past.reset(), rivalNow.reset();
+        seat = root.seat, rootBits = 0, own = rival = -1, rivalBehind = 0, rivalSlow = 0, rivalDone = false, past.reset(), rivalNow.reset();
         style.begin(p, base.d, seat);
-        base.held = int8_t(extra.slack ? 1 - seat : -1);
+        base.held = int8_t(extra.slack && base.setup->dropSeat != 1 - seat ? 1 - seat : -1);
         if (!extra.slack || base.d.player[1 - seat].phase == ai::DuelPhase::Control) base.loose = 0;
         base.fanAt = -1, railOn = false;
         if (extra.fan && !base.beyond) { // （先の組が分かっている時は、分けて先に読む物が無い）
@@ -978,12 +1223,23 @@ struct Search::Impl {
             q.field = b.field, q.scoring = b.scoring, q.chain = b.chain, q.moves = b.moves;
             q.phase = ai::DuelPhase::Control, q.spawnFrame = q.at = b.spawn, q.lockFrame = -1;
         }
+        ways.emplace(*base.setup);
+        for (int s = 0; s < 2; ++s) rootBoard[s] = WaysHere::numberOf(base.d.player[s].field);
         if (q.phase == ai::DuelPhase::Control) rootBits |= 1 << other, base.before[other] = {};
         if (base.d.player[seat].phase == ai::DuelPhase::Control) rootBits |= 1 << seat;
         if (!rootBits) return true;
 
         const bool together = q.spawnFrame == base.d.frame - 1;
-        if (rootBits >> other & 1) rivalNow = root.rivalNow;
+        if (rootBits >> other & 1) {
+            rivalNow = root.rivalNow;
+            // Keep off-table path searches on demand.
+            haveRivalWays = rootBoard[other] != WaysHere::NOWHERE && waysFit(*base.setup);
+            if (haveRivalWays)
+                for (int id = 0; id < PLACEMENTS; ++id) {
+                    const Way way = ways->at(q.field, rootBoard[other], id);
+                    rivalWays[size_t(id)] = other == base.setup->dropSeat ? dropWay(q.field, id, *base.setup, way) : way;
+                }
+        }
         if (extra.slack && (rootBits >> other & 1)) {
             if (!together) {
                 rivalBehind = root.rivalBehind;
@@ -1005,7 +1261,7 @@ struct Search::Impl {
         }
         if (rootBits >> other & 1) {
             if (!together && root.rivalInAir && root.rivalKnown) {
-                views[other] = root.rivalView, views[other].held = base.held;
+                views[other] = root.rivalView, views[other].held = base.held, views[other].fatalOrder = base.fatalOrder;
             } else {
                 // 同時に出た（正しい姿）か、出た瞬間の姿を知らない（いま出たとみなす、近い物）。
                 World w = base;
@@ -1021,8 +1277,11 @@ struct Search::Impl {
                 // 遅れがまだ分からない間は、1つも入れない（表の時刻が正確でない時計では、遅れは測れない）。
                 if (!together && root.rivalPairs > 0 && root.rivalDelay >= 0) {
                     const int64_t held = base.d.frame - 1 - rivalBehind; // 相手の組が最後に手元に見えていたフレーム
-                    for (int id = 0; id < PLACEMENTS; ++id)
-                        if (const Way way = wayOf(q.field, id, *base.setup); way.check > 0 && q.spawnFrame + env::lastLock(way) + root.rivalDelay < held) rivalSlow |= 1u << id;
+                    for (int id = 0; id < PLACEMENTS; ++id) {
+                        const Way way = rivalWay(id);
+                        if (way.check > 0 && q.spawnFrame + env::lastLock(way) + root.rivalDelay < held)
+                            rivalSlow |= 1u << id;
+                    }
                     // （ぞろ目：遅れは、同じ盤になる2つの向きの早い方で測ってある）
                     if (twins) rivalSlow |= rivalSlow >> 11 | (rivalSlow << 11 & all);
                 }
@@ -1031,7 +1290,7 @@ struct Search::Impl {
                 World t = base;
                 uint32_t air = 0;
                 for (int id = 0; id < PLACEMENTS; ++id)
-                    if (const Way way = wayOf(q.field, id, *base.setup); way.check > 0) {
+                    if (const Way way = rivalWay(id); way.check > 0) {
                         t.before[other].on = true, t.before[other].lock = q.spawnFrame + way.lock;
                         t.d.player[other].phase = ai::DuelPhase::Check, t.d.player[other].at = q.spawnFrame + way.check;
                         if (env::unseen(t, other)) air |= 1u << id;
@@ -1055,6 +1314,7 @@ struct Search::Impl {
                 int& at = s == seat ? own : rival;
                 if (at = table.find(key[s]); at < 0) at = table.make(key[s]), fresh[s] = int(feats.size());
                 ++table[at].pins;
+                if (fresh[s] >= 0) table[at].board = WaysHere::numberOf(views[s].pub.player[s].field);
                 if (fresh[s] < 0) continue;
                 feats.emplace_back();
                 input(views[s], feats.back()), style.mark(feats.back(), s == seat), sure[s] = sureOf(views[s], feats.back());
@@ -1070,15 +1330,29 @@ struct Search::Impl {
         }
         feats.clear();
         if (rival >= 0) {
-            if (rivalNow && rivalNow->gone) {
-                const Node& rn = table[rival];
-                const uint32_t use = rn.open ? rn.open : rn.legal;
-                if (use & rivalMask & ~rivalNow->gone) rivalMask &= ~rivalNow->gone;
+            applyRival(root.rivalPairs);
+            if (extra.slack) {
+                const auto& op = base.d.player[other];
+                // Keep the predicted own root while only the opponent can move.
+                const bool same = columns && columns->seat == seat && columns->pair == op.nextPair &&
+                                  columns->spawn == op.spawnFrame;
+                if (!same || (own >= 0 && (columns->node != own || !table[own].grouped ||
+                                           columns->key != table[own].key))) {
+                    columns = std::make_unique<Columns>();
+                    columns->seat = seat;
+                    columns->pair = op.nextPair;
+                    columns->spawn = op.spawnFrame;
+                    if (own >= 0) {
+                        columns->node = own;
+                        columns->key = table[own].key;
+                        table[own].grouped = true;
+                    }
+                }
+                filterColumns(rivalNow ? &*rivalNow : nullptr);
             }
-            rivalRoot(root.rivalPairs);
         }
         if (own >= 0) {
-            const Node& n = table[own];
+            const tree::Head& n = table[own];
             if (extra.guide || extra.rail) rootView = views[seat];
             if (extra.rail && style.builds()) planRail(p);
             gatherLent();
@@ -1095,8 +1369,84 @@ struct Search::Impl {
         }
         return true;
     }
+    void applyRival(int pairs) {
+        if (rivalNow && rivalNow->gone) {
+            const tree::Head& n = table[rival];
+            const uint32_t use = n.open ? n.open : n.legal;
+            if (use & rivalMask & ~rivalNow->gone) rivalMask &= ~rivalNow->gone;
+            else if (const uint32_t left = n.legal & rivalMask & ~rivalNow->gone)
+                rivalMask = left, rivalDone = true;
+        }
+        rivalRoot(pairs);
+    }
+    // Own cells and accepted versions use the own root lock. Publish new versions under the rival lock.
+    int filterColumns(const RivalNow* now, int pairs = -1) {
+        auto& c = *columns;
+        const uint32_t gone = now ? now->gone : 0;
+        uint32_t discard = gone & ~c.gone;
+        c.gone = gone;
+        const int s = 1 - seat;
+        const int64_t spawn = base.d.player[s].spawnFrame;
+        const int64_t held = base.d.frame - 1 - rivalBehind;
+        for (int j = 0; j < PLACEMENTS; ++j) {
+            const int64_t lower = now ? now->check[j] : 0;
+            if (!haveRivalWays && !lower && !c.check[j]) continue;
+            const Way route = rivalWay(j);
+            if (route.check <= 0) continue;
+            const auto at = [&](int64_t bound) {
+                const auto way = timedWay(route, spawn, held, bound, base.held, s);
+                const int64_t frame = spawn + way.check;
+                return past || s == base.setup->dropSeat ? frame : std::max(frame, base.d.frame);
+            };
+            const int64_t check = at(lower);
+            if (!c.check[j]) c.check[j] = c.started ? at(0) : check;
+            if (std::abs(check - c.check[j]) >= extra.slack) discard |= 1u << j;
+            if (discard >> j & 1) c.check[j] = check;
+        }
+        c.started = true;
+        int carried = 0;
+        if (c.node >= 0) {
+            const tree::Hold lock(table, c.node);
+            auto& n = table[c.node];
+            const bool live = table.live(c.node) && n.grouped && n.key == c.key;
+            for (unsigned left = live ? discard : 0; left; left &= left - 1) {
+                const int j = std::countr_zero(left);
+                ++c.accepted[j];
+                for (int i = 0; i < PLACEMENTS; ++i) {
+                    auto& old = c.cell[j][i];
+                    if (!old.n) continue;
+                    auto& t = n.of(i);
+                    t.n -= old.n, t.w -= old.w, t.w2 -= old.w2;
+                    n.visits -= old.n, n.sum -= old.w;
+                    old = {};
+                }
+            }
+            if (own >= 0) carried = n.visits;
+        }
+        const tree::Hold lock(table, rival);
+        auto& n = table[rival];
+        for (unsigned left = discard; left; left &= left - 1) {
+            const int j = std::countr_zero(left);
+            ++c.version[j];
+            if (!(n.tried >> j & 1)) continue;
+            auto& t = n.of(j);
+            n.visits -= t.n, n.sum -= t.w;
+            t.n = 0, t.w = t.w2 = 0;
+        }
+        if (pairs >= 0) {
+            if (now) rivalNow = *now;
+            else rivalNow.reset();
+            rivalMask = (1u << PLACEMENTS) - 1, rivalDone = false;
+            applyRival(pairs);
+        }
+        return carried;
+    }
+    int revise(const std::optional<RivalNow>& now, int pairs) {
+        return filterColumns(now ? &*now : nullptr, pairs);
+    }
     void leave() {
         halt();
+        if (extra.guide && own >= 0) extra.guide->leave();
         for (int* at : {&own, &rival}) {
             if (*at >= 0 && table[*at].pins > 0) --table[*at].pins;
             *at = -1;
@@ -1116,21 +1466,39 @@ struct Search::Impl {
 
     double seenFrom(int s, double v) const { return s == seat ? v : 1.0 - v; } // 根の席から見た値へ
     void backup(size_t from, size_t to, double x) {
+        const bool tracked = rival >= 0 && extra.slack && to > from;
+        const Step* other = tracked ? &steps[from + (own >= 0 ? 1 - seat : 0)] : nullptr;
         for (size_t i = from; i < to; ++i) {
             const Step& s = steps[i];
             const tree::Hold g(table, s.node);
-            Node& n = table[s.node];
+            tree::Kept& n = table[s.node];
+            tree::Tally& t = n.of(s.move);
             const double v = seenFrom(s.seat, x);
-            ++n.n[s.move], n.w[s.move] += v, n.w2[s.move] += v * v;
+            const bool predicted = other && own < 0 && s.seat == seat && s.node == top->columns->node &&
+                                   n.grouped && n.key == top->columns->key;
+            if (other && (i < from + (own >= 0 ? 2 : 1) || predicted)) {
+                auto& c = *top->columns;
+                const int j = other->move;
+                const bool mine = s.seat == seat;
+                if (other->revision != (mine ? c.accepted[j] : c.version[j])) {
+                    --t.loss, --n.pins;
+                    continue;
+                }
+                if (mine) {
+                    auto& cell = c.cell[j][s.move];
+                    ++cell.n, cell.w += v, cell.w2 += v * v;
+                }
+            }
+            ++t.n, t.w += v, t.w2 += v * v;
             ++n.visits, n.sum += v;
-            --n.loss[s.move], --n.pins;
+            --t.loss, --n.pins;
         }
         count.depthSum += int64_t(to - from);
     }
     void undo(size_t from) {
         for (size_t i = from; i < steps.size(); ++i) {
             const tree::Hold g(table, steps[i].node);
-            --table[steps[i].node].loss[steps[i].move], --table[steps[i].node].pins;
+            --table[steps[i].node].of(steps[i].move).loss, --table[steps[i].node].pins;
         }
         steps.resize(from);
     }
@@ -1182,13 +1550,16 @@ struct Search::Impl {
                 bool fresh = false;
                 for (int s = 0; s < 2; ++s) {
                     if (!(bits >> s & 1)) continue;
-                    views[s] = view(w, s, false), key[s] = keyOf(views[s]);
+                    key[s] = keyOf(w, s);
                     tree::Hold g(table, key[s]);
                     node[s] = table.find(key[s]);
                     if (node[s] < 0) fresh = true;
-                    else if (table[node[s]].state == Node::Waiting) return g.release(), undo(from), ++count.collisions, Went::Collided;
+                    else if (table[node[s]].state == Node::Waiting) return g.release(), met = key[s], undo(from), ++count.collisions, Went::Collided;
                     else lost[s] = table[node[s]].lost, value[s] = table[node[s]].mean();
                 }
+                if (fresh || railOn) // （節がもうある時は、鍵のほかに要る物は無い）
+                    for (int s = 0; s < 2; ++s)
+                        if (bits >> s & 1) views[s] = view(w, s, false);
                 if (fresh && walking) {
                     bool fire;
                     if (!(bits >> seat & 1) || extra.rail->next(w, seat, future, aim, fire) >= 0) {
@@ -1213,7 +1584,7 @@ struct Search::Impl {
                                     g.move(leaf.node[0]), table.drop(leaf.node[0]), --count.nodes, g.release();
                                     if (top->team) Team::signal(top->team->ticks);
                                 }
-                                return leaves.pop_back(), undo(from), ++count.collisions, Went::Collided;
+                                return leaves.pop_back(), met = key[s], undo(from), ++count.collisions, Went::Collided;
                             }
                         if (leaf.node[s] = table.make(key[s]); leaf.node[s] >= 0) ++table[leaf.node[s]].pins, ++count.nodes;
                     }
@@ -1223,7 +1594,7 @@ struct Search::Impl {
                             leaf.ready[s] = value[s], leaf.lost[s] = lost[s];
                             continue;
                         }
-                        leaf.feat[s] = int(feats.size());
+                        leaf.feat[s] = int(feats.size()), leaf.board[s] = WaysHere::numberOf(views[s].pub.player[s].field);
                         feats.emplace_back();
                         if (pool) {
                             if (later.size() < feats.size()) later.resize(feats.size());
@@ -1253,11 +1624,10 @@ struct Search::Impl {
             for (int s = 0; s < 2; ++s) {
                 if (!(bits >> s & 1)) continue;
                 tree::Hold g(table, node[s]);
-                Node& n = table[node[s]];
+                tree::Kept& n = table[node[s]];
                 // （引いてからここまでに、ほかの1本がこの場所を別の節に使った）
-                if (table.shared && !atRoot && !(n.state == Node::Ready && n.key == key[s])) return g.release(), undo(from), ++count.collisions, Went::Collided;
-                uint32_t mask = n.open ? n.open : n.legal;
-                if (atRoot && s != seat && (mask & rivalMask)) mask &= rivalMask;
+                if (table.shared && !atRoot && !(n.state == Node::Ready && n.key == key[s])) return g.release(), met = key[s], undo(from), ++count.collisions, Went::Collided;
+                const uint32_t mask = atRoot && s != seat ? top->rivalMoves(n) : n.open ? n.open : n.legal;
                 int id = -1;
                 bool fire = false;
                 if (walking && s == seat && !atRoot) {
@@ -1271,10 +1641,16 @@ struct Search::Impl {
                                       mix + uint64_t(ply * 2 + (s == seat)) * 0xA24BAED4963EE407ull, extra.shrink, atRoot && s == seat && extra.over > 0 ? top->rootOver : nullptr, extra.over, extra.calmCost);
                 if (walking && atRoot && s == seat && extra.rail->ends(future, id)) walking = false;
                 if (id < 0) throw std::runtime_error("木：選べる手の無い節");
-                steps.push_back({node[s], id, s});
-                ++n.loss[id], ++n.pins;
+                tree::Tally& t = table.of(node[s], id); // （メモリーが足りなければ、道に足す前に例外が出る）
+                const auto version = atRoot && s != seat && extra.slack ? top->columns->version[id] : 0u;
+                steps.push_back({node[s], id, s, version});
+                ++t.loss, ++n.pins;
+                const uint32_t board = atRoot ? top->rootBoard[s] : n.board;
+                const int64_t check = atRoot && s != seat && top->rivalNow ? top->rivalNow->check[id] : 0;
                 g.release();
-                place(w, s, id, mix, atRoot ? rivalBehind : int(w.d.frame - 1 - w.d.player[s].spawnFrame), atRoot && s != seat && top->rivalNow ? &*top->rivalNow : nullptr);
+                const bool atRivalRoot = atRoot && s != seat;
+                const int behind = atRoot ? rivalBehind : int(w.d.frame - 1 - w.d.player[s].spawnFrame);
+                placeAt(w, s, id, mix, behind, check, board, atRivalRoot);
             }
             atRoot = false, bits = 0;
             // （相手の時計が長く遅れている根：今までに確かめが終わり、次の組まで手に持っている事がある。その組も、ここで選ぶ）
@@ -1295,11 +1671,11 @@ struct Search::Impl {
             bool lost[2] = {leaf.lost[0], leaf.lost[1]};
             for (int s = 0; s < 2; ++s) {
                 if (!(leaf.bits >> s & 1) || leaf.feat[s] < 0) continue;
-                Node none;
+                tree::Head none;
                 const tree::Hold g(table, leaf.node[s]);
-                Node& n = leaf.node[s] >= 0 ? table[leaf.node[s]] : none;
+                tree::Head& n = leaf.node[s] >= 0 ? table[leaf.node[s]] : none;
                 count.deadMoves += tree::expand(n, feats[size_t(leaf.feat[s])], evals[size_t(leaf.feat[s])], leaf.sure[s], extra.temp, s == seat && style.builds() ? extra.eye : 0.0f, extra.calmTemp, extra.calmCost != 0);
-                value[s] = double(n.value), lost[s] = n.lost;
+                value[s] = double(n.value), lost[s] = n.lost, n.board = leaf.board[s];
             }
             backup(leaf.from, leaf.to, tree::joint(leaf.bits, seat, lost, value));
             for (const int at : leaf.node)
@@ -1314,7 +1690,7 @@ struct Search::Impl {
     void abandon() {
         undo(settled ? leaves[settled - 1].to : 0);
         for (const std::vector<Step>& t : trails)
-            for (const Step& s : t) --table[s.node].loss[s.move], --table[s.node].pins;
+            for (const Step& s : t) --table[s.node].of(s.move).loss, --table[s.node].pins;
         walks.clear(), trails.clear();
         for (; settled < leaves.size(); ++settled)
             for (const int at : leaves[settled].node) {
@@ -1330,7 +1706,7 @@ struct Search::Impl {
     int run(const SearchParams& p, int simulations, const std::chrono::steady_clock::time_point* until = nullptr) {
         if (p.threads > 1) { // 何本かで読む
             const int64_t before = finished();
-            while (drive(p, simulations, until)) {}
+            while (drive(p, simulations - (finished() - before), until)) {}
             return int(finished() - before);
         }
         const size_t batch = size_t(std::max(1, p.batch));
@@ -1368,7 +1744,7 @@ struct Search::Impl {
     // 道筋の値を木の平均に混ぜず、根で比べる：候補の手ごとに、全部の未来・ねらいで道筋を最後まで歩かせた平均が、木の値を上回れば、その手にする。
     // pick：木が選んだ手。戻り値：打つ手。
     int judge(const SearchParams& p, int pick) {
-        const Node& n = table[own];
+        const Node n = table[own].whole();
         tree::Rail& rail = *extra.rail;
         if (!railOn || rail.judge <= 0 || pick < 0 || !n.open) return pick;
         std::vector<int> moves;
@@ -1389,9 +1765,8 @@ struct Search::Impl {
             World w = base;
             draw(w, futureSeed(p, uint64_t(k)));
             if (rootBits >> (1 - seat) & 1) { // 相手の置き先は、相手の節の訪問の割合から、未来ごとに1つ引く（手どうしで同じ物）
-                const Node& r = table[rival];
-                uint32_t mask = r.open ? r.open : r.legal;
-                if (mask & rivalMask) mask &= rivalMask;
+                const Node r = table[rival].whole();
+                const uint32_t mask = rivalMoves(r);
                 double total = 0;
                 for (int id = 0; id < PLACEMENTS; ++id) if (mask >> id & 1) total += r.n[id] + rivalPrior[id];
                 uint64_t s = futureSeed(p, uint64_t(k)) ^ 0x72697661;
@@ -1399,7 +1774,8 @@ struct Search::Impl {
                 int id = -1;
                 for (int j = 0; j < PLACEMENTS; ++j)
                     if (mask >> j & 1) { id = j; if ((x -= r.n[j] + rivalPrior[j]) < 0) break; }
-                place(w, 1 - seat, id, futureSeed(p, uint64_t(k)), rivalBehind);
+                place(w, 1 - seat, id, futureSeed(p, uint64_t(k)), rivalBehind, nullptr,
+                      rootBoard[1 - seat], true);
             }
             for (const int id : moves)
                 for (const int aim : rail.aims) {
@@ -1500,6 +1876,7 @@ struct Search::Impl {
 
 inline Search::Search(Evaluator& evaluator, const SearchParams& p) : params(p), impl(std::make_unique<Impl>(evaluator)) {
     impl->table.resize(impl->tableBits = p.tableBits);
+    if (p.threads > 1) impl->shareParts();
 }
 inline Search::~Search() = default;
 
@@ -1530,7 +1907,7 @@ inline Decision Search::decide(const Root& root) {
         m.leave();
         throw;
     }
-    const tree::Node& n = m.table[m.own];
+    const tree::Node n = m.table[m.own].whole();
     int id = Impl::pick(n, m.extra, m.rootLift, m.rootPromise, m.rootOver);
     if (m.extra.rail && !n.lost) {
         try {

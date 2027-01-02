@@ -38,7 +38,7 @@ inline bool sameSetup(const Plan& a, const Plan& b) {
     return a.fireDepth == b.fireDepth && std::equal(a.id, a.id + a.fireDepth - 1, b.id);
 }
 
-template<class Stop>
+template<bool early = true, class Stop>
 int prefer(const Observation& o, const PlanSet& mine, const PlanSet& rival, const BuildResult& beam,
            int ordinary, unsigned allowed, const Params& p, uint64_t seed, Stop stop) {
     metrics::Scope scope(metrics::Part::Foundation);
@@ -55,14 +55,23 @@ int prefer(const Observation& o, const PlanSet& mine, const PlanSet& rival, cons
     for (const Plan& plan : mine.plans)
         if (!plan.fireDepth && plan.id[0] == ordinary) standing = std::max(standing, plan.mainAfter);
 
+    const auto candidate = [&](const Plan& plan) {
+        return plan.fireDepth >= 2 && plan.fireDepth <= 3 && plan.fireDepth == plan.count &&
+               (quiet >> plan.id[0] & 1) && plan.chains >= 1 && plan.chains <= 3 &&
+               plan.points >= W * rate && plan.sent >= W && !plan.allClear &&
+               beam.sum[plan.id[0]] * 100 >= beam.sum[ordinary] * 82;
+    };
+    // Nothing can be earlier than an ordinary setup that fires on pair two.
+    if constexpr (early)
+        for (const auto* list : {&mine.plans, &mine.keeping, &mine.tactical})
+            for (const auto& plan : *list)
+                if (plan.fireDepth == 2 && plan.id[0] == ordinary && candidate(plan)) return ordinary;
+
     std::array<Options, PLACEMENTS> options;
     const auto collect = [&](const std::vector<Plan>& plans) {
         for (const Plan& plan : plans) {
-            if (plan.fireDepth < 2 || plan.fireDepth > 3 || plan.fireDepth != plan.count ||
-                !(quiet >> plan.id[0] & 1) || plan.chains < 1 || plan.chains > 3 ||
-                plan.points < W * rate || plan.sent < W || plan.allClear) continue;
+            if (!candidate(plan) || stop()) continue;
             const int id = plan.id[0];
-            if (beam.sum[id] * 100 < beam.sum[ordinary] * 82 || stop()) continue;
             Options& root = options[id];
             if (!root.quickest || plan.fireDepth < root.quickest->fireDepth ||
                 (plan.fireDepth == root.quickest->fireDepth && plan.endFrame < root.quickest->endFrame))

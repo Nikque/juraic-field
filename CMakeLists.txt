@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(juraic_field VERSION 1.2 LANGUAGES CXX)
+project(juraic_field VERSION 1.3 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED YES)
@@ -8,10 +8,6 @@ if(MSVC)
     add_compile_options(/utf-8)
     # Do not embed checkout paths in C++/WinRT error information.
     add_compile_definitions(WINRT_NO_SOURCE_LOCATION)
-    option(JURAIC_REALGAME_1P "Reserved option; keep OFF" OFF)
-    if(JURAIC_REALGAME_1P)
-        message(FATAL_ERROR "JURAIC_REALGAME_1P must be OFF")
-    endif()
     # Static runtime: the distributed executables need no extra DLL.
     set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|amd64")
@@ -22,6 +18,46 @@ if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_L
     # GCC 11 makes a loop of ai/fastest.h (setUp) that runs past its end.
     add_compile_options(-fno-aggressive-loop-optimizations)
 endif()
+
+# The value of a field of the beam search (ai/build.h) once more, with the AVX-512 instructions; the programs that hold it
+# choose as they start. MSVC and GCC for x64; elsewhere, and in the other programs, the plain way alone.
+if(NOT CMAKE_CXX_FLAGS MATCHES "JURAIC_FORCE_PORTABLE" AND
+   ((CMAKE_CXX_COMPILER_ID STREQUAL "MSVC" AND CMAKE_CXX_COMPILER_ARCHITECTURE_ID STREQUAL "x64") OR
+    (CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND NOT WIN32 AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|amd64")))
+    add_library(juraic_wide_boards OBJECT ai/build_wide.cpp ai/build.h ai/detect.h core/bit_field.h core/field_bits.h)
+    # Left out of the profile of a PGO build, which is trained on the plain way (JURAIC_BOARDS in ai/build.h): what the
+    # training has not run would be compiled for size.
+    if(MSVC)
+        # (only where functions are made part of their callers: see the head of the file)
+        target_compile_options(juraic_wide_boards PRIVATE /GL- /Zc:inline $<$<CONFIG:Release>:/arch:AVX512>)
+    else()
+        # (optimized in every build: otherwise small functions of the library stay in its object file under their own names)
+        target_compile_options(juraic_wide_boards PRIVATE -fno-profile-generate -fno-profile-use -fno-branch-probabilities -Wno-missing-profile
+            $<$<NOT:$<OR:$<CONFIG:Release>,$<CONFIG:RelWithDebInfo>,$<CONFIG:MinSizeRel>>>:-O2>)
+    endif()
+    add_library(juraic_avx2_boards OBJECT ai/build_wide.cpp)
+    target_compile_definitions(juraic_avx2_boards PRIVATE JURAIC_WIDE2=1)
+    if(MSVC)
+        target_compile_options(juraic_avx2_boards PRIVATE /GL- /Zc:inline $<$<CONFIG:Release>:/arch:AVX2>)
+    else()
+        target_compile_options(juraic_avx2_boards PRIVATE -O2 -fno-profile-generate -fno-profile-use
+            -fno-branch-probabilities -Wno-missing-profile)
+    endif()
+endif()
+function(juraic_use_wide_boards target)
+    if(TARGET juraic_wide_boards)
+        target_sources(${target} PRIVATE $<TARGET_OBJECTS:juraic_wide_boards>)
+        target_sources(${target} PRIVATE $<TARGET_OBJECTS:juraic_avx2_boards>)
+        target_compile_definitions(${target} PRIVATE JURAIC_BUILD_WIDE=1)
+    endif()
+endfunction()
+# A test once more by the plain way (ai/build.h, JURAIC_BOARDS), on a processor that would take the other.
+function(juraic_test_plain_boards name)
+    if(TARGET juraic_wide_boards)
+        add_test(NAME ${name}_plain_boards COMMAND ${ARGN})
+        set_tests_properties(${name}_plain_boards PROPERTIES ENVIRONMENT "JURAIC_BOARDS=plain")
+    endif()
+endfunction()
 
 # The engine: bitboard core (header only) and the generator.
 add_library(juraic_engine STATIC
@@ -95,11 +131,6 @@ if(MSVC)
     else()
         message(WARNING "SDL3 was not found: the game reads the pads of Sony and Nintendo as raw controllers of Windows")
     endif()
-    # The pictures and the music of the package (media/): next to the game, in the folders it looks into.
-    add_custom_command(TARGET juraic_field_game POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_CURRENT_SOURCE_DIR}/media/background" "$<TARGET_FILE_DIR:juraic_field_game>/background"
-        COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_CURRENT_SOURCE_DIR}/media/bgm" "$<TARGET_FILE_DIR:juraic_field_game>/bgm"
-        VERBATIM)
 elseif(ANDROID)
     # The game for Android: the shared library "main" that the activity of SDL loads (android/), and SDL 3 built from
     # its sources (JURAIC_SDL_SOURCE: an unpacked release of SDL). The pictures, the music and the font are assets of
@@ -133,33 +164,21 @@ else()
         else()
             set(game_files "$<TARGET_FILE_DIR:juraic_field_game>")
         endif()
-        add_custom_command(TARGET juraic_field_game POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_CURRENT_SOURCE_DIR}/media/background" "${game_files}/background"
-            COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_CURRENT_SOURCE_DIR}/media/bgm" "${game_files}/bgm"
-            COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_CURRENT_SOURCE_DIR}/media/fonts" "${game_files}/fonts"
-            VERBATIM)
     else()
         message(STATUS "SDL3 was not found: the game is not built (the engine, the tools and the tests are)")
     endif()
 endif()
 
-# The tables of the ways the AI looks up (ai/route_table.h), next to the game (Android: an asset of the APK,
-# android/app/build.gradle).
-if(TARGET juraic_field_game AND NOT ANDROID)
-    if(NOT DEFINED game_files)
-        set(game_files "$<TARGET_FILE_DIR:juraic_field_game>")
-    endif()
-    add_custom_command(TARGET juraic_field_game POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E make_directory "${game_files}/route-tables"
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/route-tables/routes.bin" "${game_files}/route-tables"
-        VERBATIM)
+if(TARGET juraic_field_game)
+    target_sources(juraic_field_game PRIVATE ai/picture_proof.h ai/picture_search.h)
+    juraic_use_wide_boards(juraic_field_game)
 endif()
 
 # Lv50 (lv50/): the AI of a neural network and a tree search, in the matches of the game on every system, and in the mode
 # of the real game on Windows. x64 (the fastest instructions the processor has, chosen as it starts) or arm64.
 option(JURAIC_NET_SEAT "Build Lv50 into the game" ON)
 if(JURAIC_NET_SEAT AND TARGET juraic_field_game)
-    target_sources(juraic_field_game PRIVATE play/lv50.h play/lv50_engine.h play/lv50_engine.cpp play/lv50_gate.h play/lv50_lend.h)
+    target_sources(juraic_field_game PRIVATE play/lv50.h play/lv50_engine.h play/lv50_engine.cpp play/lv50_gate.h play/lv50_lend.h play/free_memory.h)
     target_compile_definitions(juraic_field_game PRIVATE JURAIC_NET_SEAT=1 LV50_INT8=1)
     target_include_directories(juraic_field_game PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/lv50")
     if(WIN32 AND JURAIC_REALGAME_MEMORY)
@@ -184,10 +203,6 @@ if(JURAIC_NET_SEAT AND TARGET juraic_field_game)
         if(NOT DEFINED game_files)
             set(game_files "$<TARGET_FILE_DIR:juraic_field_game>")
         endif()
-        add_custom_command(TARGET juraic_field_game POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E make_directory "${game_files}/lv50"
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/lv50/net.lbin" "${CMAKE_CURRENT_SOURCE_DIR}/lv50/net51.lbin" "${CMAKE_CURRENT_SOURCE_DIR}/lv50/net51ex.lbin" "${CMAKE_CURRENT_SOURCE_DIR}/lv50/ways.bin" "${game_files}/lv50"
-            VERBATIM)
         # The headless check may run outside the source tree.
         file(GLOB lv51_sample CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/lv51-match.txt")
         if(lv51_sample)
@@ -199,15 +214,27 @@ if(JURAIC_NET_SEAT AND TARGET juraic_field_game)
     endif()
 endif()
 
+if(TARGET juraic_field_game AND NOT ANDROID)
+    if(NOT DEFINED game_files)
+        set(game_files "$<TARGET_FILE_DIR:juraic_field_game>")
+    endif()
+    add_custom_command(TARGET juraic_field_game POST_BUILD
+        COMMAND ${CMAKE_COMMAND} "-Ddestination=${game_files}" "-Dnet=${JURAIC_NET_SEAT}" "-Dbundle=${APPLE}"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/tools/game_assets.cmake"
+        VERBATIM)
+endif()
+
 # Matches between AIs without a screen (ai/, play/replay.h).
 add_executable(ai_match tools/ai_match.cpp ai/agents.h ai/level.h ai/tactics.h ai/pace.h ai/exchange.h ai/gaze.h ai/value.h ai/agent.h ai/build.h ai/duel.h ai/observe.h ai/input.h play/replay.h play/settings.h)
 target_link_libraries(ai_match PRIVATE Threads::Threads)
+juraic_use_wide_boards(ai_match)
 add_executable(ai_match_audit EXCLUDE_FROM_ALL tools/ai_match.cpp)
 target_compile_definitions(ai_match_audit PRIVATE JURAIC_COUNT_COMPONENTS)
 target_link_libraries(ai_match_audit PRIVATE Threads::Threads)
 # One player by the beam search: how large a chain, how fast.
 add_executable(ai_toko tools/ai_toko.cpp tools/toko_game.h ai/build.h ai/detect.h ai/params.h)
 target_link_libraries(ai_toko PRIVATE Threads::Threads)
+juraic_use_wide_boards(ai_toko)
 # A saved picture of the real game's window read with a table (play/realgame_read.h).
 add_executable(realgame_read tools/realgame_read.cpp play/realgame_read.h)
 # Speed and success rate of the search on the 10 x 19 field.
@@ -216,8 +243,16 @@ target_link_libraries(grid_bench PRIVATE juraic_engine)
 # Tuning of the weights with one player.
 add_executable(ai_tune tools/ai_tune.cpp tools/toko_game.h ai/build.h ai/detect.h ai/params.h)
 target_link_libraries(ai_tune PRIVATE Threads::Threads)
+juraic_use_wide_boards(ai_tune)
 # The tables of the ways from the spawn (ai/route_table.h).
 add_executable(route_table_gen tools/route_table_gen.cpp tools/route_table_whole.h ai/route_table.h ai/route_tables.h)
+add_executable(route_tree_gen tools/route_tree_gen.cpp tools/route_tree.h)
+target_link_libraries(route_tree_gen PRIVATE Threads::Threads)
+add_executable(route_compare tools/route_compare.cpp)
+target_include_directories(route_compare PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(route_compare PRIVATE Threads::Threads)
+add_executable(route_float tools/route_float.cpp)
+target_link_libraries(route_float PRIVATE Threads::Threads)
 # The table of the ways of Lv50 (lv50/net/way_table.h).
 add_executable(lv50_ways_gen tools/lv50_ways_gen.cpp lv50/net/way_search.h lv50/net/way_table.h ai/fastest.h ai/route_table.h)
 target_include_directories(lv50_ways_gen PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/lv50")
@@ -229,7 +264,7 @@ include(CTest)
 if(BUILD_TESTING)
     # Lv50 in the list of the levels and the curve of its win chance (play/lv50.h). (Its play: --check-lv50 of the game.)
     if(JURAIC_NET_SEAT)
-        add_executable(lv50_level_tests tests/lv50_level_tests.cpp play/lv50.h play/settings.h play/level_ex.h)
+        add_executable(lv50_level_tests tests/lv50_level_tests.cpp play/lv50.h play/lv50_threads.h play/free_memory.h play/settings.h play/level_ex.h)
         target_include_directories(lv50_level_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
         target_compile_definitions(lv50_level_tests PRIVATE JURAIC_NET_SEAT=1)
         add_test(NAME lv50_level COMMAND lv50_level_tests)
@@ -237,10 +272,18 @@ if(BUILD_TESTING)
         target_include_directories(lv50_match_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/lv50)
         target_compile_definitions(lv50_match_tests PRIVATE JURAIC_NET_SEAT=1 LV50_INT8=1 JURAIC_MIXED_TEST=1)
         target_link_libraries(lv50_match_tests PRIVATE Threads::Threads)
+        juraic_use_wide_boards(lv50_match_tests)
         if(MSVC)
             target_link_options(lv50_match_tests PRIVATE /STACK:8388608)
         endif()
         add_test(NAME lv50_match COMMAND lv50_match_tests "${CMAKE_CURRENT_SOURCE_DIR}")
+        juraic_test_plain_boards(lv50_match lv50_match_tests "${CMAKE_CURRENT_SOURCE_DIR}")
+        # What a thread remembers, large or small, and the sizes of a seat: the answers stay the same.
+        add_test(NAME lv50_remember COMMAND lv50_match_tests --weights "${CMAKE_CURRENT_SOURCE_DIR}")
+        # Lv51Ex and how it goes over to Lv51 and back, in rounds that are the same on every machine.
+        add_test(NAME lv50_ex COMMAND lv50_match_tests --ex "${CMAKE_CURRENT_SOURCE_DIR}")
+        # The files of the weights: the right ones, and named wherever the files of the game are (tests/lv50_weights.cmake).
+        add_test(NAME lv50_weights COMMAND ${CMAKE_COMMAND} "-DGAME=${game_files}" -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/lv50_weights.cmake")
         # The weights for every pair to come, when they or their memory cannot be had (lv50/real/think_room.h).
         add_executable(lv50_far_tests tests/lv50_far_tests.cpp lv50/real/think_room.h lv50/real/net_seat.h)
         target_include_directories(lv50_far_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/lv50)
@@ -254,16 +297,33 @@ if(BUILD_TESTING)
                 "-ffp-contract=off;$<$<AND:$<CXX_COMPILER_ID:GNU>,$<NOT:$<CONFIG:Debug>>>:-O2>")
         endif()
         add_test(NAME lv50_far COMMAND lv50_far_tests "${CMAKE_CURRENT_SOURCE_DIR}/lv50")
+        # The mark "dies wherever it is placed", told by the columns known to come to the weights that were taught so (lv50/net/feat_impl.h).
+        add_executable(lv50_fatal_tests tests/lv50_fatal_tests.cpp lv50/net/feat_impl.h lv50/net/lnet.h lv50/real/think_room.h)
+        target_include_directories(lv50_fatal_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/lv50)
+        target_compile_definitions(lv50_fatal_tests PRIVATE JURAIC_NET_SEAT=1)
+        target_link_libraries(lv50_fatal_tests PRIVATE Threads::Threads)
+        if(MSVC)
+            target_link_options(lv50_fatal_tests PRIVATE /STACK:8388608)
+        else() # (as play/lv50_engine.cpp)
+            set_source_files_properties(tests/lv50_fatal_tests.cpp PROPERTIES COMPILE_OPTIONS
+                "-ffp-contract=off;$<$<AND:$<CXX_COMPILER_ID:GNU>,$<NOT:$<CONFIG:Debug>>>:-O2>")
+        endif()
+        add_test(NAME lv50_fatal COMMAND lv50_fatal_tests "${CMAKE_CURRENT_SOURCE_DIR}/lv50")
         # When its large memory is given back (play/lv50_lend.h). (With its network: --check-lv50-match of the game.)
         add_executable(lv50_lend_tests tests/lv50_lend_tests.cpp play/lv50_lend.h)
         target_include_directories(lv50_lend_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/lv50)
         target_link_libraries(lv50_lend_tests PRIVATE Threads::Threads)
+        if(NOT MSVC) # (as play/lv50_engine.cpp)
+            set_source_files_properties(tests/lv50_lend_tests.cpp PROPERTIES COMPILE_OPTIONS
+                "-ffp-contract=off;$<$<AND:$<CXX_COMPILER_ID:GNU>,$<NOT:$<CONFIG:Debug>>>:-O2>")
+        endif()
         add_test(NAME lv50_lend COMMAND lv50_lend_tests "${CMAKE_CURRENT_SOURCE_DIR}/lv50")
         # Its reading of an answer to a chain against the rounds of the engine (lv50/net/reply.h).
         add_executable(lv50_reply_tests tests/lv50_reply_tests.cpp lv50/net/reply.h lv50/net/reply_beam.h lv50/net/beam.h)
         target_include_directories(lv50_reply_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/lv50)
         target_compile_definitions(lv50_reply_tests PRIVATE JURAIC_NET_SEAT=1)
         target_link_libraries(lv50_reply_tests PRIVATE Threads::Threads)
+        juraic_use_wide_boards(lv50_reply_tests)
         if(MSVC)
             target_link_options(lv50_reply_tests PRIVATE /STACK:8388608)
         else()
@@ -272,6 +332,10 @@ if(BUILD_TESTING)
         endif()
         add_test(NAME lv50_reply COMMAND lv50_reply_tests ${CMAKE_CURRENT_SOURCE_DIR}/lv50)
         set_tests_properties(lv50_reply PROPERTIES SKIP_RETURN_CODE 77)
+        juraic_test_plain_boards(lv50_reply lv50_reply_tests ${CMAKE_CURRENT_SOURCE_DIR}/lv50)
+        if(TEST lv50_reply_plain_boards)
+            set_tests_properties(lv50_reply_plain_boards PROPERTIES SKIP_RETURN_CODE 77)
+        endif()
         # The other player's pair in the air as Lv50 reads it, against games of the engine.
         add_executable(lv50_rival_tests tests/lv50_rival_tests.cpp lv50/net/world_impl.h lv50/net/feat_impl.h lv50/net/search_impl.h lv50/real/net_seat.h)
         target_include_directories(lv50_rival_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/lv50")
@@ -299,6 +363,12 @@ if(BUILD_TESTING)
             target_compile_definitions(lv50_anew_tests PRIVATE JURAIC_NET_SEAT=1 JURAIC_REALGAME_MEMORY=1)
             target_link_libraries(lv50_anew_tests PRIVATE Threads::Threads)
             add_test(NAME lv50_anew COMMAND lv50_anew_tests)
+            # The seat in the mode of the real game: a round joined on its way, the opening (play/memory/primary_net_seat14.h).
+            add_executable(lv50_realgame_tests tests/lv50_realgame_tests.cpp lv50/real/net_seat.h lv50/real/real_world.h lv50/real/real_source.h play/memory/primary_net_seat14.h play/lv50_check_game.h)
+            target_include_directories(lv50_realgame_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/lv50")
+            target_compile_definitions(lv50_realgame_tests PRIVATE JURAIC_NET_SEAT=1 JURAIC_REALGAME_MEMORY=1)
+            target_link_libraries(lv50_realgame_tests PRIVATE Threads::Threads)
+            add_test(NAME lv50_realgame COMMAND lv50_realgame_tests "${CMAKE_CURRENT_SOURCE_DIR}/lv50")
         endif()
         # Whether the other player is lost whatever is played, and the placements that clear nothing (lv50/real/last_moves.h).
         add_executable(lv50_last_moves_tests tests/lv50_last_moves_tests.cpp lv50/real/last_moves.h lv50/real/net_seat.h play/lv50_engine.h play/lv50_gate.h)
@@ -311,8 +381,19 @@ if(BUILD_TESTING)
         endif()
         add_test(NAME lv50_last_moves COMMAND lv50_last_moves_tests "${CMAKE_CURRENT_SOURCE_DIR}/lv50")
         set_tests_properties(lv50_last_moves PROPERTIES SKIP_RETURN_CODE 77)
+        # Whether the own seat is lost whatever it plays: every way of the positions said to be is played out.
+        add_executable(lv50_own_loss_tests tests/lv50_own_loss_tests.cpp lv50/real/last_moves.h)
+        target_include_directories(lv50_own_loss_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/lv50")
+        target_compile_definitions(lv50_own_loss_tests PRIVATE JURAIC_NET_SEAT=1)
+        target_link_libraries(lv50_own_loss_tests PRIVATE Threads::Threads)
+        if(NOT MSVC)
+            set_source_files_properties(tests/lv50_own_loss_tests.cpp PROPERTIES COMPILE_OPTIONS
+                "-ffp-contract=off;$<$<AND:$<CXX_COMPILER_ID:GNU>,$<NOT:$<CONFIG:Debug>>>:-O2>")
+        endif()
+        add_test(NAME lv50_own_loss COMMAND lv50_own_loss_tests "${CMAKE_CURRENT_SOURCE_DIR}/lv50")
+        set_tests_properties(lv50_own_loss PROPERTIES SKIP_RETURN_CODE 77)
         # The other player's pair in the air, read from where it is.
-        add_executable(lv50_rival_now_tests tests/lv50_rival_now_tests.cpp lv50/net/rival_reach.h lv50/net/search_impl.h)
+        add_executable(lv50_rival_now_tests tests/lv50_rival_now_tests.cpp lv50/net/rival_reach.h lv50/net/search_impl.h lv50/real/button_plan.h)
         target_include_directories(lv50_rival_now_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/lv50")
         target_compile_definitions(lv50_rival_now_tests PRIVATE JURAIC_NET_SEAT=1)
         target_link_libraries(lv50_rival_now_tests PRIVATE Threads::Threads)
@@ -321,7 +402,19 @@ if(BUILD_TESTING)
                 "-ffp-contract=off;$<$<AND:$<CXX_COMPILER_ID:GNU>,$<NOT:$<CONFIG:Debug>>>:-O2>")
         endif()
         add_test(NAME lv50_rival_now COMMAND lv50_rival_now_tests "${CMAKE_CURRENT_SOURCE_DIR}/lv50")
-        # The tool that makes the table of the ways: two runs beside each other, and its check.
+        # The tree: what its nodes count adds up after every search, by one thread and by several, in tables that are soon full.
+        add_executable(lv50_tree_tests tests/lv50_tree_tests.cpp lv50/net/search_impl.h lv50/net/crew.h)
+        target_include_directories(lv50_tree_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/lv50")
+        target_compile_definitions(lv50_tree_tests PRIVATE JURAIC_NET_SEAT=1)
+        target_link_libraries(lv50_tree_tests PRIVATE Threads::Threads)
+        if(MSVC)
+            target_link_options(lv50_tree_tests PRIVATE /STACK:8388608)
+        else() # (as play/lv50_engine.cpp)
+            set_source_files_properties(tests/lv50_tree_tests.cpp PROPERTIES COMPILE_OPTIONS
+                "-ffp-contract=off;$<$<AND:$<CXX_COMPILER_ID:GNU>,$<NOT:$<CONFIG:Debug>>>:-O2>")
+        endif()
+        add_test(NAME lv50_tree COMMAND lv50_tree_tests "${CMAKE_CURRENT_SOURCE_DIR}/lv50")
+        # The tool that makes the table of the ways: how it plays a way again, and its check.
         add_executable(lv50_ways_gen_tests tests/lv50_ways_gen_tests.cpp)
         target_compile_definitions(lv50_ways_gen_tests PRIVATE JURAIC_NET_SEAT=1)
         target_include_directories(lv50_ways_gen_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/lv50)
@@ -330,8 +423,10 @@ if(BUILD_TESTING)
             target_link_options(lv50_ways_gen_tests PRIVATE /STACK:8388608)
         endif()
         add_test(NAME lv50_ways_gen COMMAND lv50_ways_gen_tests "${CMAKE_CURRENT_SOURCE_DIR}/lv50")
-        # lv50/ways.bin is a table of this source: ways drawn at random are searched again.
+        # lv50/ways.bin is a table of this source: ways drawn at random are searched again, and such of pairs in the 13th row under
+        # pieces of the 14th.
         add_test(NAME lv50_ways COMMAND lv50_ways_gen check "${CMAKE_CURRENT_SOURCE_DIR}/lv50/ways.bin" 2 6000 1)
+        add_test(NAME lv50_ways_floats COMMAND lv50_ways_gen check "${CMAKE_CURRENT_SOURCE_DIR}/lv50/ways.bin" 2 3000 1 floats)
     endif()
     # Bitboard core and generator against cell-by-cell references, once with
     # the SSE implementation and once with the portable 64-bit one.
@@ -356,8 +451,13 @@ if(BUILD_TESTING)
     # and what the controller can reach.
     add_executable(frame_tests tests/frame_tests.cpp play/start_beat.h)
     add_test(NAME game_frames COMMAND frame_tests)
+    add_executable(pair_rules_tests tests/pair_rules_tests.cpp)
+    add_test(NAME pair_rules COMMAND pair_rules_tests)
     add_executable(link_tests tests/link_tests.cpp game/link.h)
     add_test(NAME game_linked_rounds COMMAND link_tests)
+    # The drawing engine of the systems without Direct2D: a filled shape painted a row at a time and pixel by pixel.
+    add_executable(raster_tests tests/raster_tests.cpp play/raster.h play/canvas.h)
+    add_test(NAME game_raster COMMAND raster_tests)
     add_executable(net_tests tests/net_tests.cpp play/net.h play/netplay.h game/link.h)
     add_test(NAME net_match_over_a_line COMMAND net_tests)
     add_executable(replay_tests tests/replay_tests.cpp play/replay.h play/settings.h)
@@ -401,6 +501,7 @@ if(BUILD_TESTING)
     # Versus AI (ai/).
     add_executable(ai_tests tests/ai_tests.cpp ai/observe.h ai/duel.h ai/input.h ai/detect.h ai/params.h ai/build.h ai/gaze.h ai/value.h ai/exchange.h ai/pace.h ai/tactics.h ai/level.h)
 target_link_libraries(ai_tests PRIVATE Threads::Threads)
+    juraic_use_wide_boards(ai_tests)
     # (the tests keep many agents in one function: more than the megabyte a thread has on Windows; as much as elsewhere)
     if(MSVC)
         target_link_options(ai_tests PRIVATE /STACK:8388608)
@@ -408,8 +509,47 @@ target_link_libraries(ai_tests PRIVATE Threads::Threads)
     add_test(NAME ai COMMAND ai_tests)
     add_executable(crew_tests tests/crew_tests.cpp ai/build.h)
     target_link_libraries(crew_tests PRIVATE Threads::Threads)
+    juraic_use_wide_boards(crew_tests)
     add_test(NAME ai_crew_threads COMMAND crew_tests)
+    # The value of a field with the AVX-512 instructions against the plain way (ai/build_wide.cpp).
+    add_executable(wide_tests tests/wide_tests.cpp ai/build.h)
+    target_link_libraries(wide_tests PRIVATE Threads::Threads)
+    juraic_use_wide_boards(wide_tests)
+    add_test(NAME ai_wide_boards COMMAND wide_tests)
+    if(TARGET juraic_wide_boards)
+        # (its object file holds nothing another file or the start of the program could come to use)
+        if(MSVC)
+            add_test(NAME ai_wide_names COMMAND ${CMAKE_COMMAND} "-DOBJECT=$<TARGET_OBJECTS:juraic_wide_boards>" "-DLINKER=${CMAKE_LINKER}"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/wide_names.cmake" CONFIGURATIONS Release)
+        else()
+            add_test(NAME ai_wide_names COMMAND ${CMAKE_COMMAND} "-DOBJECT=$<TARGET_OBJECTS:juraic_wide_boards>" "-DNM=${CMAKE_NM}"
+                "-DOBJDUMP=${CMAKE_OBJDUMP}" -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/wide_names.cmake")
+        endif()
+        if(MSVC)
+            add_test(NAME ai_avx2_names COMMAND ${CMAKE_COMMAND}
+                "-DOBJECT=$<TARGET_OBJECTS:juraic_avx2_boards>"
+                "-DLINKER=${CMAKE_LINKER}"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/wide_names.cmake" CONFIGURATIONS Release)
+        else()
+            add_test(NAME ai_avx2_names COMMAND ${CMAKE_COMMAND}
+                "-DOBJECT=$<TARGET_OBJECTS:juraic_avx2_boards>"
+                "-DNM=${CMAKE_NM}"
+                "-DOBJDUMP=${CMAKE_OBJDUMP}" -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/wide_names.cmake")
+        endif()
+    endif()
     # The ways over soonest among the buttons of every frame (ai/fastest.h).
+    add_executable(airborne_route_tests tests/airborne_route_tests.cpp)
+    add_test(NAME ai_airborne_routes COMMAND airborne_route_tests)
+    add_executable(picture_delay_tests tests/picture_delay_tests.cpp)
+    target_link_libraries(picture_delay_tests PRIVATE Threads::Threads)
+    add_test(NAME realgame_picture_delay COMMAND picture_delay_tests)
+
+    add_executable(pad_history_tests tests/pad_history_tests.cpp)
+    target_include_directories(pad_history_tests PRIVATE tests/pad_stub)
+    add_test(NAME pad_history COMMAND pad_history_tests)
+    add_executable(picture_routes_tests tests/picture_routes_tests.cpp)
+    target_link_libraries(picture_routes_tests PRIVATE Threads::Threads)
+    add_test(NAME picture_routes COMMAND picture_routes_tests)
     add_executable(fastest_tests tests/fastest_tests.cpp ai/fastest.h ai/input.h)
     add_test(NAME ai_fastest_ways COMMAND fastest_tests)
     # The tables of the ways from the spawn, looked up instead of searched (ai/route_table.h).
@@ -427,6 +567,16 @@ target_link_libraries(ai_tests PRIVATE Threads::Threads)
     add_test(NAME realgame_screen_read COMMAND realgame_tests "${CMAKE_CURRENT_BINARY_DIR}")
     # (13 minutes on Windows run alone, longer on slower machines: more than the default 25)
     set_tests_properties(realgame_screen_read PROPERTIES TIMEOUT 3600)
+    foreach(screen_test IN ITEMS screen_reveal screen_time screen_transport)
+        add_executable(${screen_test}_tests tests/${screen_test}_tests.cpp)
+        target_link_libraries(${screen_test}_tests PRIVATE Threads::Threads)
+        if(MSVC)
+            target_link_options(${screen_test}_tests PRIVATE /STACK:8388608)
+        endif()
+    endforeach()
+    add_test(NAME realgame_screen_reveal COMMAND screen_reveal_tests)
+    add_test(NAME realgame_screen_time COMMAND screen_time_tests)
+    add_test(NAME realgame_screen_prepare COMMAND screen_transport_tests --prepare)
     add_executable(realgame_replay tools/realgame_replay.cpp tools/realgame_replay_drive.h)
     target_link_libraries(realgame_replay PRIVATE Threads::Threads)
     add_executable(realgame_fall_check tools/realgame_fall_check.cpp tools/realgame_fall_check.h)
@@ -435,6 +585,8 @@ target_link_libraries(ai_tests PRIVATE Threads::Threads)
     add_test(NAME realgame_tools COMMAND realgame_tools_tests)
     # The pairs put unseen under a light, numbered as the next pair appears.
     add_test(NAME realgame_put_unseen COMMAND realgame_tests --put-unseen)
+    # The frames of presses a pair seen last is counted from each placement: as the game's controller has them.
+    add_test(NAME realgame_presses COMMAND realgame_tests --presses)
     # Parts of the mode of the real game that are plain C++ (no window, no pad).
     add_executable(realgame_parts_tests tests/realgame_parts_tests.cpp tests/character_screen.h play/realgame_character.h)
     target_link_libraries(realgame_parts_tests PRIVATE Threads::Threads)
@@ -449,6 +601,9 @@ target_link_libraries(ai_tests PRIVATE Threads::Threads)
     add_test(NAME ai_toko_same_result COMMAND ai_toko --self-test)
     add_test(NAME ai_toko_replay_lines COMMAND ai_toko --replay-self-test)
     add_test(NAME ai_tune_same_result COMMAND ai_tune --self-test)
+    foreach(tool match toko tune)
+        juraic_test_plain_boards(ai_${tool}_same_result ai_${tool} --self-test)
+    endforeach()
     # Replays saved by the game on Windows (tests/fixtures/replays), played by the game of this system without a window:
     # every round must end as it ended there (<name>.expected, which must be there). They are copied first:
     # --check-replay-expected writes <name>.result next to the replay.
@@ -522,7 +677,7 @@ target_link_libraries(ai_tests PRIVATE Threads::Threads)
                 target_link_libraries(realgame_memory_round_tests PRIVATE Threads::Threads)
                 add_test(NAME realgame_memory_simulated_pad COMMAND realgame_memory_round_tests)
                 set_tests_properties(realgame_memory_simulated_pad PROPERTIES TIMEOUT 300)
-                foreach(part follow lifecycle data driver pagequery owner owned_pose owned_pose_gate motion published_next primary)
+                foreach(part follow lifecycle data driver pagequery owner owned_pose owned_pose_gate motion published_next primary runtime)
                     add_executable(realgame_memory_${part}_tests tests/realgame_memory_${part}_tests.cpp)
                     target_compile_definitions(realgame_memory_${part}_tests PRIVATE JURAIC_REALGAME_MEMORY=1)
                     target_link_libraries(realgame_memory_${part}_tests PRIVATE Threads::Threads)
@@ -560,6 +715,7 @@ target_link_libraries(ai_tests PRIVATE Threads::Threads)
         endif()
     endif()
     if(Python3_Interpreter_FOUND)
+    add_test(NAME game_language COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_language.py")
         if(WIN32)
             add_test(NAME editor_independent_simulation
                 COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_editor.py" "${CMAKE_CURRENT_BINARY_DIR}/editor-test")

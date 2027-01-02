@@ -18,11 +18,12 @@ inline int fastestToCheck(const FastestWay& way, const PlaceResult& placed, cons
 inline void reachFirstFrames(const GameField& field, Pair pair, const Timing& timing, int speed, int states,
                              std::array<int, PLACEMENTS>& frames) {
     frames.fill(0);
+    route::BoardIndex index;
     const unsigned legal = legalPlacements(field);
     for (int id = 0; id < PLACEMENTS; ++id) {
         if (!(legal >> id & 1)) continue;
         const Placement target = placement(id);
-        const FastestWay way = fastestEnd(field, spawnPair(timing), 0, target, timing, speed, states);
+        const FastestWay way = fastestEnd(field, spawnPair(timing), 0, target, timing, speed, states, &index);
         GameField g = field;
         const PlaceResult placed = juraic::place(g, target, pair);
         if (way.end > 0) {
@@ -36,6 +37,10 @@ inline void reachFirstFrames(const GameField& field, Pair pair, const Timing& ti
 // (Observation::FASTEST_OWN), with Rules::cancel. From the pair as it appears, also when it is in mid-air already, as
 // the search counts the straight way. False: the straight way.
 inline bool reachFirstFrames(const Observation& o, Pair pair, std::array<int, PLACEMENTS>& frames) {
+    if (o.quietWays.seat == o.me && samePair(pair, o.quietWays.pair)) {
+        o.quietWays.durations(o.self().field, o.timing, frames);
+        return true;
+    }
     if (o.fastestRead[o.me] != Observation::FASTEST_OWN || !o.rules.cancel) return false;
     reachFirstFrames(o.self().field, pair, o.timing, o.rules.speedPercent, o.fastestReadStates[o.me], frames);
     return true;
@@ -50,11 +55,14 @@ inline int quietSetupFrames(const Observation& o, const PlanSet& mine, int id, I
     InputPath path;
     const Placement target = placement(id);
     Duel turn(o, 0);
-    if (turn.hasRecordedWay(o.me, target)) {
+    if (!air && o.quietWays.seat == o.me && o.quietWays.input[id].frames) {
+        turn.player[o.me].spawnFrame = o.frame;
+        turn.placeFast(o.me, target, mine.pair[0]);
+    } else if (turn.hasRecordedWay(o.me, target)) {
         const auto& hand = turn.inHand[o.me];
         turn.place(o.me, target, mine.pair[0], hand.wayLock, hand.waySoft);
     } else {
-        if (!planner.plan(self.field, control, target, o.timing, o.rules.speedPercent, path)) return -1;
+        if (!planner.trace(self.field, control, target, o.timing, o.rules.speedPercent, path)) return -1;
         for (const uint8_t buttons : path.buttons) stepPair(control, self.field, buttons, o.timing, o.rules.speedPercent);
         turn.place(o.me, target, mine.pair[0], o.frame + path.frames() - 1, path.softDropRows, restedFrames(control, o.timing));
     }

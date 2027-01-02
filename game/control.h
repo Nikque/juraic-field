@@ -40,7 +40,7 @@ struct PairControl {
     bool locked = false;
     int16_t gain = 0;         // 1/256 cells fallen since the last step
     uint8_t moveWait = 0;     // frames a horizontal move still holds the pair
-    uint8_t landings = 0;     // landings so far; with Timing::floorKickLimit, floor kicks so far
+    uint8_t landings = 0;     // landings so far; with floorKickLimit, supported turns and full falls
     uint8_t groundFrames = 0; // frames on the ground since the last landing
     uint8_t quickWindow = 0;  // frames left for the second press of a quick turn
     uint8_t quickLock = 0;    // frames during which rotation is not accepted
@@ -55,11 +55,15 @@ struct PairControl {
     bool owned = false;    // the pair has lain with its axis's own column under it (Timing::firstOwnLanding)
     uint8_t ownFrames = 0; // frames since it first did, counted as groundFrames is
     // What records of the real game show (Timing::liftWaits, quickRise): both 0 with those rules off.
-    bool lifted = false;   // kicked up from the floor and still to make its next half step by itself: the down button does nothing
+    bool lifted = false;   // waiting after a floor kick
     uint8_t rise = 0;      // frames left in the lower half of the cell a quick turn took the axis up to (it neither falls nor lies)
     bool restless = false; // kicked up from the floor as it lay and neither turned nor moved since: no clock of the landing animation (Timing::liftEndsRest)
 
-    uint8_t liftFall = 0; // the fall counted before a floor kick; a turn that ends the wait of the lift goes on from it
+    enum Motion : uint8_t { NONE, CEILING, OVERLAP, WALL_PUSH, LOW_FLIP };
+    Motion motion : 3 = NONE;
+    uint8_t rises : 3 = 0;
+    bool full : 1 = false;
+    uint8_t history() const { return uint8_t(motion | rises << 3 | full << 6); }
     bool locking = false; // the lock is decided: only the wait of the last turn is left
     // The frames of groundFrames in which the landing animation did not run (restedFrames): that of a landing made by a move
     // or a turn onto what the pair lies on, with no step down, and those lain while `restless`. 0 with
@@ -92,12 +96,19 @@ struct Asked {
 };
 inline thread_local Asked asked{};
 #endif
-struct Cells {
+template<bool Track> struct CellReads {};
+template<> struct CellReads<true> {
+    mutable unsigned consulted = 0;
+};
+template<bool Track> struct PairCells : CellReads<Track> {
     uint16_t occ[W];
     const GameField& g;
-    explicit Cells(const GameField& field) : g(field) { field.f.occupied().columns(occ); }
+    explicit PairCells(const GameField& field) : g(field) { field.f.occupied().columns(occ); }
     bool free(int x, int y) const {
         if (x < 0 || x >= W || y < 0 || y > ROW_14) return false;
+        if constexpr (Track) {
+            if (y >= ROW_14 - 1) this->consulted |= 1u << (x + (y == ROW_14 ? W : 0));
+        }
         const bool open = y == ROW_14 ? !g.row14[size_t(x)] : !(occ[x] >> y & 1);
 #ifdef JURAIC_WAYS_GEN
         if (y == ROW_14) (open ? asked.open : asked.shut) |= 1u << x;
@@ -107,10 +118,14 @@ struct Cells {
         return open;
     }
     bool canStepDown(const PairControl& p) const {
-        if (p.upper) return true;
+        return p.upper || belowFree(p);
+    }
+    bool belowFree(const PairControl& p) const {
         return p.dir == DOWN ? free(p.x, p.y - 2) : free(p.x, p.y - 1) && (p.dir == UP || free(p.childX(), p.y - 1));
     }
 };
+
+using Cells = PairCells<false>;
 
 // The count of the fall of a pair that lay, with Timing::fallOnGround (it went on while the pair lay, `fall` a frame), as
 // the pair loses its ground by a move or a turn: a step that came due while it lay is made in that frame (the
@@ -132,7 +147,9 @@ constexpr int QUEUED_MARK = 11;
 inline bool queuedFirst(const PairControl& p, const Timing& t) { return p.quickWindow > t.quickTurnWindow; }
 
 // `queued`: the turn was asked for before the pair appeared and is done in its first frame.
-inline void rotate(PairControl& p, const Cells& c, bool clockwise, const Timing& t, int fall, bool queued, ControlEvents& e) {
+template<bool Track>
+inline void rotate(PairControl& p, const PairCells<Track>& c, bool clockwise, const Timing& t, int fall,
+                   bool queued, ControlEvents& e) {
     const uint8_t next = uint8_t((p.dir + (clockwise ? 1 : 3)) & 3);
     if (p.dir == UP || p.dir == DOWN) {
         // The child goes to the side; pushed away from a wall or a stack; with
@@ -147,6 +164,11 @@ inline void rotate(PairControl& p, const Cells& c, bool clockwise, const Timing&
         } else if (!p.quickWindow) {
             p.quickWindow = uint8_t(t.quickTurnWindow + (queued && t.queuedTurnBelow ? QUEUED_MARK : 0));
             return;
+        } else if (p.dir == UP && p.rises == 7 && c.free(p.x, p.y - 1)) {
+            p.dir = DOWN;
+            p.motion = PairControl::LOW_FLIP;
+            p.rise = 0;
+            e.quickTurned = true;
         } else if (p.dir == UP && queuedFirst(p, t) && c.free(p.x, p.y - 1)) {
             // Timing::queuedTurnBelow, the first press asked for before the pair appeared: the child goes below
             // the axis, which stays where it is.
@@ -159,6 +181,7 @@ inline void rotate(PairControl& p, const Cells& c, bool clockwise, const Timing&
             // the pair ends half a cell higher than the two cells it had.
             p.y = int8_t(p.y + 1);
             p.dir = DOWN;
+            if (t.floorKickLimit && p.rises < 7) ++p.rises;
             if (t.quickRise > 0) p.upper = false, p.rise = uint8_t(t.quickRise); // (held in the lower half first)
             else if (!t.quickTurnFlip) p.upper = true; // (Timing::quickTurnFlip: up one cell in the same half)
             p.gain = int16_t(t.quickTurnGain);
@@ -189,25 +212,51 @@ inline void rotate(PairControl& p, const Cells& c, bool clockwise, const Timing&
         if (!c.free(p.x, p.y - 1)) {
             // Floor kick: the axis is lifted exactly one cell (a pair that was
             // still half a cell above stays half a cell above) and the child
-            // goes below it. The fall restarts from Timing::liftGain (Timing::fallOnGround: of a
-            // pair that lay, the count goes on as it was, a step that came due meanwhile kept: dueOn).
+            // goes below it. Recorded turns keep the clock, including the time spent lying.
             if (p.y + 1 >= ROW_14) return;
             p.y = int8_t(p.y + 1);
-            if (t.groundDropReady) p.liftFall = uint8_t(p.grounded ? dueOn(p, fall) : p.gain);
-            if (t.floorKickLimit && ++p.landings >= t.maxLandings) p.locking = true;
-            // (Timing::liftHolds: a pair that lay makes its next half step in the eighth frame after the kick too - the frame
-            //  of the kick, in which it stands on its child, is counted as a frame on the ground)
-            p.gain = t.liftHolds && p.grounded ? int16_t(t.liftGain - fall) : t.fallOnGround && p.grounded ? dueOn(p, fall) : int16_t(t.liftGain);
+            if (t.floorKickLimit) {
+                if (p.grounded) p.gain = dueOn(p, fall);
+                p.groundFrames = 0;
+            } else if (t.liftHolds && p.grounded) {
+                p.gain = int16_t(t.liftGain - fall);
+            } else {
+                p.gain = t.fallOnGround && p.grounded ? dueOn(p, fall) : int16_t(t.liftGain);
+            }
             if (t.liftEndsRest && p.grounded) p.restless = true;
             p.grounded = false; // standing on the child afterwards counts as a new landing
             p.lifted = t.liftWaits;
             e.kicked = true;
         }
     } else if (!c.free(p.x, p.y + 1)) {
-        return; // a piece in the 14th row is in the way
+        if (!t.floorKickLimit || p.y != ROW_14 - 1 || !c.free(p.x, p.y - 1)) return;
+        p.motion = PairControl::CEILING;
+        if (p.grounded) p.gain = dueOn(p, fall);
+        p.grounded = false;
     }
     p.dir = next;
     e.rotated = true;
+}
+
+// Resolve the turn before testing a simultaneous move. Return true if the kick blocks the move.
+template<bool Track>
+inline bool afterTurn(PairControl& p, const PairCells<Track>& c, PairControl::Motion before,
+                      const ControlEvents& e) {
+    if (before == PairControl::CEILING && p.dir != DOWN) {
+        if (c.free(p.x, p.y - 1)) {
+            --p.y;
+            if (!c.free(p.childX(), p.childY())) p.motion = PairControl::OVERLAP;
+            return false;
+        }
+    }
+    if (e.kicked && p.y == ROW_14 - 1 && p.dir != DOWN) p.motion = PairControl::WALL_PUSH;
+    return e.kicked && before == PairControl::CEILING;
+}
+
+template<bool Track>
+inline bool canMove(const PairControl& p, const PairCells<Track>& c, int want, bool standing) {
+    const int shift = standing && p.motion == PairControl::CEILING ? 1 : 0;
+    return c.free(p.x + want, p.y - shift) && c.free(p.childX() + want, p.childY() - shift);
 }
 
 inline void land(PairControl& p, bool down, const Timing& t, ControlEvents& e) {
@@ -225,9 +274,31 @@ inline void land(PairControl& p, bool down, const Timing& t, ControlEvents& e) {
 
 // Advances the pair by one frame with the buttons held in that frame. (`c`: the cells of the field, made once by whoever
 // plays many frames on the same field.)
-inline ControlEvents stepPair(PairControl& p, const detail::Cells& c, uint8_t buttons, const Timing& t, int speedPercent = 100) {
+template<bool Track>
+inline ControlEvents stepPair(PairControl& p, const detail::PairCells<Track>& c, uint8_t buttons, const Timing& t,
+                              int speedPercent = 100) {
     ControlEvents e;
     const int fall = t.fallPerFrame * speedPercent / 100; // (the pair's own fall in a frame, at the speed of the round)
+    // A straight fall in open air needs no collision test until it reaches a lower half.
+    if (!(buttons & ~BTN_DOWN) && !p.queued && !p.moveWait && !p.grounded && !p.owned &&
+        !p.quickLock && !p.quickWindow && !p.quickFast && !p.rise && !p.lifted && !p.motion &&
+        !p.locking && !p.full && !p.restless && !p.locked) {
+        const int gain = p.gain + (buttons ? t.softDropPerFrame : fall);
+        if (gain < 2 * HALF_STEP && ((p.upper && gain < HALF_STEP) || c.belowFree(p))) {
+            if (gain >= HALF_STEP) {
+                if (!p.upper) {
+                    --p.y;
+                    if (buttons) e.dropBonus = 1;
+                }
+                p.upper = !p.upper;
+            }
+            p.gain = int16_t(gain % HALF_STEP);
+            p.repeat = p.unrested = 0;
+            p.held = buttons;
+            if (p.turnWait) --p.turnWait;
+            return e;
+        }
+    }
     uint8_t pressed = uint8_t(buttons & ~p.held);
     p.held = buttons;
     // The first frame of a pair with pre-input: what was asked for before it
@@ -237,6 +308,8 @@ inline ControlEvents stepPair(PairControl& p, const detail::Cells& c, uint8_t bu
     if (queuedTurn) pressed |= uint8_t(p.queued & (BTN_CW | BTN_CCW));
     p.queued = 0;
 
+    const auto beforeTurn = p.motion;
+    bool stopMove = false, counted = false;
     if (p.owned && p.ownFrames < 255) ++p.ownFrames;
     const bool wasLifted = p.lifted, wasRestless = p.restless;
     const bool layBefore = p.grounded && !p.upper && !c.canStepDown(p);
@@ -260,14 +333,24 @@ inline ControlEvents stepPair(PairControl& p, const detail::Cells& c, uint8_t bu
             const bool before = p.restless;
             const int quickBefore = p.quickWindow;
             p.restless = false;
+            if (beforeTurn) p.motion = PairControl::NONE;
             detail::rotate(p, c, cw, t, fall, queuedTurn, e);
-            if (!e.rotated) p.restless = before;
-            if (t.quickFirstEndsTurn && !quickBefore && p.quickWindow && !e.rotated) p.turnWait = 0;
+            if (!e.rotated) {
+                p.restless = before;
+                if (beforeTurn) p.motion = beforeTurn;
+            } else if (t.floorKickLimit && (beforeTurn == PairControl::CEILING || e.kicked))
+                stopMove = detail::afterTurn(p, c, beforeTurn, e);
+            if (t.quickFirstEndsTurn && !quickBefore && p.quickWindow && !e.rotated && !p.lifted && !p.motion)
+                p.turnWait = 0;
         }
     }
     // (the rules of the other model: a turn keeps the down button from locking the pair for a while, a quick turn
     //  makes it fall faster for a while)
     if (e.rotated || e.kicked) {
+        if (t.floorKickLimit && p.dir == DOWN && (!e.quickTurned || p.rise) && !c.free(p.x, p.y - 2)) {
+            counted = true;
+            if (++p.landings >= t.maxLandings) p.locking = true;
+        }
         if (t.turnLockFrames > 0) p.turnWait = uint8_t(t.turnLockFrames);
         if (e.quickTurned && t.quickFallFrames > 0 && (!t.quickFallUpOnly || p.dir == UP)) p.quickFast = uint8_t(t.quickFallFrames);
         // (Timing::firstOwnLanding: a turn - not a quick one - that leaves the pair no longer lying over its axis's own
@@ -288,19 +371,13 @@ inline ControlEvents stepPair(PairControl& p, const detail::Cells& c, uint8_t bu
     }
     // (the move asked for before the pair appeared; the direction may have been let go since)
     if (queuedSide) want = queuedSide & BTN_LEFT ? -1 : 1, fire = true;
-    if (fire && !p.locking && !p.moveWait && c.free(p.x + want, p.y)) {
-        if (c.free(p.childX() + want, p.childY())) {
-            p.x = int8_t(p.x + want);
-            p.moveWait = uint8_t(t.moveFrames);
-            e.moved = true;
-        } else if (p.dir == UP && p.childY() == ROW_14) {
-            // A piece left in the 14th row is a wall for the child only: the
-            // child is pushed to the side and the pair moves on.
-            p.x = int8_t(p.x + want);
-            p.dir = want > 0 ? LEFT : RIGHT;
-            p.moveWait = uint8_t(t.moveFrames);
-            e.moved = e.rotated = true;
-        }
+    // (a piece left in the 14th row stops a child up there as any other piece does: in the records of the real game the pair
+    //  never moved then)
+    if (fire && !p.locking && !p.moveWait && !stopMove && detail::canMove(p, c, want, e.rotated)) {
+        if (p.motion == PairControl::OVERLAP) p.motion = PairControl::NONE;
+        p.x = int8_t(p.x + want);
+        p.moveWait = uint8_t(t.moveFrames);
+        e.moved = true;
     }
 
     if ((t.groundDropReady || !t.firstOwnLanding) && e.moved && !e.kicked) p.restless = false;
@@ -314,10 +391,15 @@ inline ControlEvents stepPair(PairControl& p, const detail::Cells& c, uint8_t bu
     }
     // (Timing::quickRise: held in the lower half of the cell a quick turn took the axis up to; when that is over the
     //  pair is in the upper half and falls on from there in this frame)
+    if (p.y == ROW_14 - 1 && p.motion == PairControl::CEILING && p.turnWait) {
+        --p.turnWait;
+        return e;
+    }
     bool held = false;
     // (Timing::riseAgain: a pair turned away from child-below is no longer held - it lies or falls as any pair)
     if (t.riseAgain && p.rise && e.rotated && !e.quickTurned && p.dir != DOWN) p.rise = 0;
-    if (t.riseYields && down && (p.rise || (e.quickTurned && t.quickRise > 0 && p.dir == DOWN)) && c.canStepDown(p)) {
+    const bool rising = e.quickTurned && t.quickRise > 0 && p.dir == DOWN && p.motion != PairControl::LOW_FLIP;
+    if (t.riseYields && down && (p.rise || rising) && c.canStepDown(p)) {
         // 子が下になる反転で軸が1段上がった後、落下できる場合。実機はこのフレームから
         // 落下の端数を1/8マスずつ戻す。開始時の端数は持ち上がった軸と元の高さの差。
         if (t.quickDownDrag && e.quickTurned && p.rise) {
@@ -325,7 +407,7 @@ inline ControlEvents stepPair(PairControl& p, const detail::Cells& c, uint8_t bu
             p.gain = HALF_STEP;
         }
         p.rise = 0; // (Timing::riseYields: the down button takes the pair down from where the quick turn left it)
-    } else if (e.quickTurned && t.quickRise > 0 && p.dir == DOWN) {
+    } else if (rising) {
         held = true; // (the frame of the turn: the pair does not fall in it, and it is not one of the frames held)
     } else if (p.rise && t.riseStays && down && !c.canStepDown(p)) {
         // (Timing::riseStays: it lies where it is, in the lower half; riseAgain: the hold begins anew when the button is let go)
@@ -339,11 +421,14 @@ inline ControlEvents stepPair(PairControl& p, const detail::Cells& c, uint8_t bu
         const int counted = p.gain + fall;
         p.gain = int16_t(counted < HALF_STEP ? counted : HALF_STEP - 1);
     }
-    // (Timing::liftWaits: kicked up from the floor into the air, the pair makes its next half step by itself - the
-    //  down button does nothing until then, and the frame of the kick adds nothing to that step. A turn made while it
-    //  waits ends the wait: the down button works again, and the fall of the pair's own starts anew.)
-    if (wasLifted && e.rotated) p.lifted = false, p.gain = int16_t(t.groundDropReady ? p.liftFall : 0);
-    if (p.lifted && c.canStepDown(p)) {
+    // The first seven frames of a recorded lift freeze the clock unless another turn ends the wait.
+    const bool resumed = wasLifted && (e.rotated || !p.turnWait);
+    if (p.lifted && t.floorKickLimit) {
+        if (resumed) p.lifted = false;
+        else held = true, down = false;
+    } else if (wasLifted && e.rotated) {
+        p.lifted = false, p.gain = 0;
+    } else if (p.lifted && c.canStepDown(p)) {
         down = false;
         if (!wasLifted) held = true;
     } else if (!t.liftHolds) {
@@ -373,12 +458,23 @@ inline ControlEvents stepPair(PairControl& p, const detail::Cells& c, uint8_t bu
         }
         detail::land(p, true, t, e);
         down = false; // (no points of the down key for it)
+    } else if (p.motion == PairControl::LOW_FLIP && !down) {
+        int clock = (p.upper ? 0 : HALF_STEP) + p.gain + fall - t.quickFall;
+        if (clock < 0) clock = 0;
+        p.upper = clock < HALF_STEP;
+        p.gain = int16_t(clock % HALF_STEP);
+        p.grounded = false;
     } else if (!c.canStepDown(p)) {
         // groundFrames: the frames the pair has lain on the ground since its landing, this one
         // counted (also the frame in which a landing is found here, without a step down).
         const bool lay = p.grounded;
         if (lay && p.groundFrames < 255) ++p.groundFrames;
         detail::land(p, mayLock, t, e);
+        if (t.floorKickLimit && !p.full &&
+            (down || p.gain + (lay ? p.groundFrames : 1) * fall >= HALF_STEP)) {
+            p.full = true;
+            if (!counted && !resumed && ++p.landings >= t.maxLandings) p.locking = true;
+        }
         if (t.groundDropReady && down && !p.lifted) p.gain = HALF_STEP - 1;
         if (!lay && !p.locked) ++p.groundFrames, p.unrested = !t.firstOwnLanding;
         // (Timing::readyOnGround: lying over its axis's own column with the down button held, the pair steps in the
@@ -424,7 +520,8 @@ inline ControlEvents stepPair(PairControl& p, const detail::Cells& c, uint8_t bu
         // (Timing::quickFallUpOnly: the faster fall after a quick turn, which may make two half steps in a frame)
         const bool slowing = t.quickDownDrag && p.quickFast && p.dir == DOWN;
         const int faster = t.quickFallUpOnly && p.quickFast && !slowing ? t.quickFall : 0;
-        const int softDrop = t.softDropPerFrame - (slowing ? t.quickDownDrag : 0);
+        const int drag = p.motion == PairControl::LOW_FLIP ? t.quickFall : slowing ? t.quickDownDrag : 0;
+        const int softDrop = t.softDropPerFrame - drag;
         int gain = p.gain + (down ? softDrop : fall) + faster;
         if (gain < HALF_STEP && turnedOff) gain = HALF_STEP;
         p.gain = int16_t(gain < HALF_STEP ? gain : HALF_STEP - 1);
@@ -454,7 +551,21 @@ inline ControlEvents stepPair(PairControl& p, const detail::Cells& c, uint8_t bu
             }
         }
     }
-    if (!p.lifted) p.liftFall = 0;
+    if (p.full && !p.grounded && (p.upper || p.gain < HALF_STEP - 1)) p.full = false;
+    if (p.motion && !p.turnWait) {
+        if (p.motion == PairControl::OVERLAP) {
+            ++p.y;
+            if (p.grounded && c.canStepDown(p)) {
+                p.gain = detail::dueOn(p, fall);
+                p.grounded = false;
+            }
+        } else if ((p.motion == PairControl::CEILING ||
+                  (p.motion == PairControl::WALL_PUSH && e.moved && p.y == ROW_14 - 1 &&
+                   !c.free(p.x, ROW_14) && c.free(p.childX(), p.y - 1))) && c.free(p.x, p.y - 1)) {
+            --p.y;
+        }
+        p.motion = PairControl::NONE;
+    }
     // (Timing::liftEndsRest: kicked up from the floor, no clock of the landing animation until the pair is turned or moved; that
     //  frame is the first of it, as the frame of a landing is)
     if (!p.grounded) p.unrested = 0;

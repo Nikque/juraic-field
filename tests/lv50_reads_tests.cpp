@@ -50,9 +50,9 @@ template <class Job, auto same> struct CompareJobs {
     static bool run() {
         Job a{}, b{};
         fill(a, 100), fill(b, 101);
-        if (same(a, b)) return false;
+        if (same(a, b, false)) return false;
         a.root.world.before[1].on = b.root.world.before[1].on = false;
-        return same(a, b);
+        return same(a, b, false);
     }
     friend bool compareUnseen(CompareRoots) { return run(); }
 };
@@ -78,6 +78,10 @@ struct SeeMore { using Type = void (seat::NetSeat::*)(const ai::Observation&, st
 struct SeatConfig { using Type = seat::Config seat::NetSeat::*; friend Type member(SeatConfig); };
 template struct Open<SeeMore, &seat::NetSeat::seeMore>;
 template struct Open<SeatConfig, &seat::NetSeat::config_>;
+struct FarShown { using Type = bool seat::NetSeat::*; friend Type member(FarShown); };
+template struct Open<FarShown, &seat::NetSeat::farShown_>;
+struct PairCount { using Type = int real::RealWorld::*; friend Type member(PairCount); };
+template struct Open<PairCount, &real::RealWorld::count_>;
 struct AirStep { using Type = void (seat::NetSeat::*)(const ai::Observation&); friend Type member(AirStep); };
 struct AirSeen { using Type = room::Mark seat::NetSeat::*; friend Type member(AirSeen); };
 struct AirLeft { using Type = int seat::NetSeat::*; friend Type member(AirLeft); };
@@ -95,6 +99,20 @@ template struct Open<PostRoot, &seat::NetSeat::post>;
 template struct Open<NextView, &seat::NetSeat::ahead_>;
 template struct Open<NextValid, &seat::NetSeat::aheadValid_>;
 template struct Open<Answers, &seat::NetSeat::beam_>;
+struct PostedMark { using Type = room::Mark seat::NetSeat::*; friend Type member(PostedMark); };
+struct ReadsOn { using Type = bool seat::NetSeat::*; friend Type member(ReadsOn); };
+struct PendingValid { using Type = bool seat::NetSeat::*; friend Type member(PendingValid); };
+template struct Open<PostedMark, &seat::NetSeat::postedMark_>;
+template struct Open<ReadsOn, &seat::NetSeat::reading_>;
+template struct Open<PendingValid, &seat::NetSeat::pendingValid_>;
+struct Saved { using Type = seat::Held seat::NetSeat::*; friend Type member(Saved); };
+struct Ticket { using Type = uint64_t seat::NetSeat::*; friend Type member(Ticket); };
+struct Chosen { using Type = int seat::NetSeat::*; friend Type member(Chosen); };
+struct BoundPair { using Type = int seat::NetSeat::*; friend Type member(BoundPair); };
+template struct Open<Saved, &seat::NetSeat::held_>;
+template struct Open<Ticket, &seat::NetSeat::ticket_>;
+template struct Open<Chosen, &seat::NetSeat::chosen_>;
+template struct Open<BoundPair, &seat::NetSeat::calmPair_>;
 
 using Order = std::array<uint8_t, W>;
 
@@ -175,7 +193,7 @@ public:
             const View& rv = root.rivalView;
             ++seen_.rivalKnown;
             if (!reads_) {
-                CHECK(!rv.order && !rv.opOrder && !rv.columns[0] && !rv.columns[1]);
+                CHECK(!rv.order && !rv.opOrder && !rv.pub.columns[0] && !rv.pub.columns[1]);
             } else {
                 const int first = rv.pub.player[rv.seat].nextPair - 1;
                 CHECK(rv.bandCount <= std::clamp(windowKnown(rv.pub) - first, 0, BAND));
@@ -224,7 +242,8 @@ GameField loaded(Rng& rng, const std::array<Cell, MAX_COLORS>& palette) {
 }
 
 // off: the frame in which the reads are switched off (-1: they are not); gap: no sample comes in that frame.
-void playRound(uint64_t seed, bool reads, int lag, Seen& seen, int off = -1, bool gap = false) {
+void playRound(uint64_t seed, bool reads, int lag, Seen& seen, int off = -1, bool gap = false,
+               bool inHand = false) {
     Rng rng(seed, 0x7265616473);
     seat::Config config;
     std::string error;
@@ -314,7 +333,7 @@ void playRound(uint64_t seed, bool reads, int lag, Seen& seen, int off = -1, boo
                 auto gapSample = s;
                 gapSample.seat[ME]->garbageRandom.reset();
                 const auto before = probe.forgot();
-                // Single missing random sample must NOT discard the tree; consecutive missing samples must.
+                // Count missing seeds since the last installed order.
                 ++gapSample.seat[ME]->pose.count108;
                 probe.feed(gapSample);
                 CHECK(probe.forgot() == before);
@@ -351,6 +370,7 @@ void playRound(uint64_t seed, bool reads, int lag, Seen& seen, int off = -1, boo
     uint64_t trialsAtOff = 0;
     while (game.r.state == RoundState::Playing && game.r.frame < 1500) {
         const uint64_t clears = agent.room().counts().clears, posts = agent.room().counts().posts;
+        if (inHand && game.r.frame == off && mine.phase != Phase::Control) ++off;
         const bool missed = gap && game.r.frame == off;
         if (missed) switchOff(), reads = false;
         const uint8_t sent = missed ? held14 : frame(game.sample());
@@ -1254,6 +1274,223 @@ void tentativeOpponentPieces() {
 } // namespace
 
 #ifdef _WIN32
+// The thread that holds the tree, alone or with a helper: from a root handed over to its first answer at the usual priority, then
+// back at its own. (Below the usual one all the time, it has no answer for a pair while other programs fill the cores.)
+static void roomPriorities() {
+    struct Told final : Evaluator {
+        DummyEvaluator inner;
+        std::mutex lock;
+        std::thread::id owner;
+        std::vector<int> level;
+        void eval(const Feat* in, int n, Eval* out) override {
+            {
+                std::lock_guard<std::mutex> hold(lock);
+                if (std::this_thread::get_id() == owner) level.push_back(GetThreadPriority(GetCurrentThread()));
+            }
+            inner.eval(in, n, out);
+        }
+        const char* name() const override { return "told"; }
+    };
+    const Setup setup = Setup::make(Physics::Real);
+    Pair pairs[] = {{Cell(1), Cell(2)}, {Cell(3), Cell(4)}, {Cell(2), Cell(1)}};
+    Root root{};
+    root.world = startWorld(setup, pairs, 3, 1);
+    root.seat = 0;
+    CHECK(advance(root.world) & 1);
+    for (const int threads : {1, 2}) {
+        auto told = std::make_shared<Told>();
+        room::Config config;
+        config.evaluator = told;
+        config.params.threads = threads, config.threads = 1, config.params.tableBits = 10, config.params.batch = 4, config.cap = 400, config.idleMillis = 0;
+        config.priority = room::Priority::Lowest; // (one step up from the lowest, a process of one core reads at the usual one)
+        config.testInLoop = [told] {
+            std::lock_guard<std::mutex> hold(told->lock);
+            told->owner = std::this_thread::get_id();
+        };
+        room::ThinkRoom think(config);
+        for (int i = 0; i < 20; ++i) {
+            CHECK(think.waitIdle(20000));
+            {
+                std::lock_guard<std::mutex> hold(told->lock);
+                told->level.clear();
+            }
+            think.seed(uint64_t(i + 1));
+            think.post(root, room::markOf(root, uint32_t(i + 1), 0));
+            CHECK(think.waitIdle(20000));
+            std::lock_guard<std::mutex> hold(told->lock);
+            CHECK(told->level.size() > 2);
+            if (told->level.size() > 2) CHECK(told->level.front() == THREAD_PRIORITY_NORMAL && told->level.back() == THREAD_PRIORITY_LOWEST);
+        }
+    }
+}
+// The thread that holds the tree asleep on a lock of a helper as the next root comes: the helper, at a priority that gets no turn while other
+// programs fill the cores, is raised with it, and is back at its own once that root has an answer.
+static void blockedByHelper() {
+    struct Held final : Evaluator {
+        DummyEvaluator inner;
+        crew::Latch latch; // (as the locks of the tree and of what the threads share)
+        std::thread::id owner;
+        std::atomic<HANDLE> helper{nullptr};
+        std::atomic<bool> meet{false}, asleep{false};
+        ~Held() override { CloseHandle(helper); }
+        void eval(const Feat* in, int n, Eval* out) override {
+            if (std::this_thread::get_id() != owner) {
+                if (HANDLE own = nullptr; !helper && DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &own, 0, FALSE, DUPLICATE_SAME_ACCESS)) helper = own;
+            } else if (helper && meet.exchange(false)) {
+                asleep = true;
+                latch.lock(), latch.unlock();
+            }
+            inner.eval(in, n, out);
+        }
+        const char* name() const override { return "held"; }
+    };
+    const Setup setup = Setup::make(Physics::Real);
+    Pair pairs[] = {{Cell(1), Cell(2)}, {Cell(3), Cell(4)}, {Cell(2), Cell(1)}};
+    Root root{};
+    root.world = startWorld(setup, pairs, 3, 1);
+    root.seat = 0;
+    CHECK(advance(root.world) & 1);
+    auto held = std::make_shared<Held>();
+    room::Config config;
+    config.evaluator = held;
+    config.params.threads = 2, config.threads = 1, config.params.tableBits = 14, config.params.maxPlies = 8, config.idleMillis = 0;
+    config.testInLoop = [held] { held->owner = std::this_thread::get_id(); };
+    room::ThinkRoom think(config);
+    const auto until = [](const auto& so) {
+        for (int k = 0; k < 20000 && !so(); ++k) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        return so();
+    };
+    const auto level = [&] { return GetThreadPriority(held->helper.load()); };
+    for (uint32_t i = 1; i <= 5; ++i) {
+        think.seed(i);
+        held->latch.lock();
+        held->meet = true, held->asleep = false;
+        think.post(root, room::markOf(root, i, 0));
+        CHECK(until([&] { return held->asleep.load(); }));
+        std::this_thread::sleep_for(std::chrono::milliseconds(20)); // (past the spins, and the helper at the step of the one that waits)
+        if (i == 1) CHECK(until([&] { return level() == THREAD_PRIORITY_BELOW_NORMAL || level() == THREAD_PRIORITY_NORMAL; }));
+        think.seed(i + 100);
+        think.post(root, room::markOf(root, i + 100, 0));
+        CHECK(level() == THREAD_PRIORITY_NORMAL);
+        held->latch.unlock();
+        room::Answer answer;
+        CHECK(until([&] { return think.latest(answer) == room::Match::Current; }));
+        CHECK(until([&] { return level() == THREAD_PRIORITY_LOWEST; }));
+    }
+    think.stop();
+    CHECK(think.waitIdle(20000));
+}
+// The next root handed over just as the thread that takes it lowers itself after an answer, or as a helper it waits for lowers itself: each is
+// below the usual priority with nobody to raise it, and where other programs fill the cores neither runs again. keep(), called every frame, raises them.
+static void raisedAgain() {
+    struct Parked final : Evaluator {
+        DummyEvaluator inner;
+        std::atomic<HANDLE> owner{nullptr}, helper{nullptr};
+        std::thread::id first;
+        std::atomic<bool> hold{false}, parked{false};
+        ~Parked() override { CloseHandle(owner), CloseHandle(helper); }
+        static void keepHandle(std::atomic<HANDLE>& to) {
+            if (HANDLE own = nullptr; !to && DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &own, 0, FALSE, DUPLICATE_SAME_ACCESS)) to = own;
+        }
+        void park() {
+            if (!hold) return;
+            parked = true;
+            while (hold) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        void eval(const Feat* in, int n, Eval* out) override {
+            if (std::this_thread::get_id() != first) keepHandle(helper), park(); // (the helper, in the middle of a trial)
+            inner.eval(in, n, out);
+        }
+        const char* name() const override { return "parked"; }
+    };
+    const auto until = [](const auto& so) {
+        for (int k = 0; k < 20000 && !so(); ++k) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        return so();
+    };
+    const Setup setup = Setup::make(Physics::Real);
+    Pair pairs[] = {{Cell(1), Cell(2)}, {Cell(3), Cell(4)}, {Cell(2), Cell(1)}};
+    Root root{};
+    root.world = startWorld(setup, pairs, 3, 1);
+    root.seat = 0;
+    CHECK(advance(root.world) & 1);
+    for (const int threads : {1, 2}) {
+        auto parked = std::make_shared<Parked>();
+        std::atomic<bool> hold{false}, held{false};
+        room::Config config;
+        config.evaluator = parked;
+        config.params.threads = threads, config.threads = 1, config.params.tableBits = 14, config.params.maxPlies = 8, config.params.batch = 1, config.idleMillis = 0;
+        config.priority = room::Priority::Lowest; // (as in roomPriorities)
+        config.testInLoop = [&, parked] {
+            parked->first = std::this_thread::get_id(), Parked::keepHandle(parked->owner);
+            if (!hold) return;
+            held = true;
+            while (hold) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        };
+        room::ThinkRoom think(config);
+        room::Answer answer;
+        think.seed(1), think.post(root, room::markOf(root, 1, 0));
+        CHECK(until([&] { return think.latest(answer) == room::Match::Current && (threads == 1 || parked->helper); }));
+        // The one that takes the roots, lowered with the next root in the box.
+        hold = true;
+        CHECK(until([&] { return held.load(); }));
+        think.seed(2), think.post(root, room::markOf(root, 2, 0));
+        SetThreadPriority(parked->owner, THREAD_PRIORITY_LOWEST);
+        think.keep();
+        CHECK(GetThreadPriority(parked->owner) == THREAD_PRIORITY_NORMAL);
+        hold = false;
+        CHECK(until([&] { return think.latest(answer) == room::Match::Current; }));
+        CHECK(until([&] { return think.keep(), GetThreadPriority(parked->owner) == THREAD_PRIORITY_LOWEST; })); // (and after the answer no more)
+        if (threads == 1) continue;
+        // The helper it waits for while it stops the tree.
+        parked->hold = true;
+        CHECK(until([&] { return parked->parked.load(); }));
+        think.seed(3), think.post(root, room::markOf(root, 3, 0));
+        CHECK(until([&] { return GetThreadPriority(parked->helper) == THREAD_PRIORITY_NORMAL; }));
+        SetThreadPriority(parked->helper, THREAD_PRIORITY_LOWEST);
+        think.keep();
+        CHECK(GetThreadPriority(parked->helper) == THREAD_PRIORITY_NORMAL && think.latest(answer) != room::Match::Current);
+        parked->hold = false;
+        CHECK(until([&] { return think.latest(answer) == room::Match::Current; }));
+        CHECK(until([&] { return think.keep(), GetThreadPriority(parked->helper) == THREAD_PRIORITY_LOWEST; }));
+    }
+}
+static void stopPriority() {
+    room::Config config;
+    config.evaluator = std::make_shared<DummyEvaluator>();
+    config.params.threads = config.threads = 1;
+    config.params.tableBits = 10;
+    config.priority = room::Priority::Lowest;
+    std::atomic<int> level{THREAD_PRIORITY_ERROR_RETURN};
+    HANDLE owner = nullptr;
+    config.testInLoop = [&] {
+        if (!owner) DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &owner,
+                                    0, FALSE, DUPLICATE_SAME_ACCESS);
+        level = GetThreadPriority(GetCurrentThread());
+    };
+    {
+        room::ThinkRoom think(config);
+        CHECK(think.waitIdle(5000) && !think.failed());
+        for (int i = 0; i < 5; ++i) {
+            think.stop();
+            CHECK(think.waitIdle(5000) && level == THREAD_PRIORITY_NORMAL);
+            CHECK(GetThreadPriority(owner) == THREAD_PRIORITY_LOWEST);
+            if (!i) {
+                const Setup setup = Setup::make(Physics::Real);
+                Pair pairs[] = {{1, 2}, {3, 4}, {2, 1}};
+                Root root{};
+                root.world = startWorld(setup, pairs, 3, 1);
+                CHECK(advance(root.world) & 1);
+                think.post(root, room::markOf(root, 1, 0));
+                CHECK(think.waitIdle(5000) && GetThreadPriority(owner) == THREAD_PRIORITY_LOWEST);
+                think.clear();
+            }
+            think.resume();
+            CHECK(think.waitIdle(5000) && !think.failed());
+        }
+    }
+    CloseHandle(owner);
+}
+
 static int oneCore() {
     DWORD_PTR mask = 0, system = 0;
     if (!GetProcessAffinityMask(GetCurrentProcess(), &mask, &system) || mask != (DWORD_PTR(1) << 14)) return 2;
@@ -1407,7 +1644,7 @@ static void listedGaps() {
         o.player[ME].phase = Phase::Control;
         o.player[ME].nextPair = 123;
         CHECK(source.farReady() && source.showFar(o));
-        CHECK(source.realWorld().knownPairs() >= 122 + BAND);
+        CHECK(source.realWorld().knownPairs() >= 122 + TSUMO_PAIRS);
         const Pair wrapped = source.realWorld().pairs()[TSUMO_PAIRS];
         const Pair expected = game.r.tsumo.pair(TSUMO_PAIRS);
         CHECK(wrapped.axis == expected.axis && wrapped.child == expected.child);
@@ -1738,7 +1975,8 @@ void rivalRestedReads() {
     const Setup setup = Setup::of(rules, timing);
     env::RivalReach reach;
     bool checkedTurn = false, checkedKick = false, checkedOneSide = false;
-    int checkedGapped = 0;
+    int checkedGapped = 0, followed[2]{}; // (followed: every frame sampled, some left out)
+    primaryInputSeat14 = 1 - ME; // (env::Unseen is kept with the reading of his input only)
 
     // Helper: run a scripted button callback for opponent (seat 0) with sample step `stride` (1 = every frame, 2..4 = gapped).
     const auto runScript = [&](const GameField& startField, int stride, auto&& buttonFor, auto&& onHand) {
@@ -1750,6 +1988,7 @@ void rivalRestedReads() {
         real::RealWorld rw(ME, true, true);
         for (int i = 0; i < 3; ++i) rw.feed(game.ready());
         std::vector<env::InHand> hands;
+        std::vector<std::vector<PairControl>> may; // (InHand::may as it was then)
         int64_t spawnAt = -1;
         int pairNum = -1;
         GameField beforeField;
@@ -1768,7 +2007,12 @@ void rivalRestedReads() {
                     env::InHand h;
                     if (const GameField* fld = rw.rivalHand(pairNum, h)) {
                         CHECK(*fld == beforeField);
-                        hands.push_back(h);
+                        hands.push_back(h), may.push_back(h.may ? *h.may : std::vector<PairControl>{});
+                        followed[stride > 1] += !may.back().empty();
+                        CHECK(stride > 1 || !may.back().empty());
+                        CHECK(may.back().empty() || std::any_of(may.back().begin(), may.back().end(), [&](const PairControl& k) {
+                            return k.x == q.pair.x && k.y == q.pair.y && k.upper == q.pair.upper && k.dir == q.pair.dir && k.moveWait == q.pair.moveWait && k.ownFrames == q.pair.ownFrames && k.gain == q.pair.gain;
+                        }));
                         onHand(q.pair, h, int(game.r.frame - 1 - spawnAt));
                     }
                 }
@@ -1788,7 +2032,9 @@ void rivalRestedReads() {
             }
         }
         if (locked && overFrame >= 0 && lockedIds && reach.board(beforeField, setup)) {
-            for (const env::InHand& h : hands) {
+            for (size_t n = 0; n < hands.size(); ++n) {
+                env::InHand h = hands[n];
+                h.may = &may[n];
                 int64_t best = INT64_MAX;
                 for (uint32_t k = lockedIds; k; k &= k - 1) {
                     const int64_t c = reach.check(h, std::countr_zero(k));
@@ -1880,7 +2126,9 @@ void rivalRestedReads() {
                 });
         }
     }
-    CHECK(checkedTurn && checkedKick && checkedOneSide && checkedGapped > 100);
+    primaryInputSeat14 = -1;
+    std::printf("the places of his pair seen one after another: followed in %d samples, with frames between them in %d\n", followed[0], followed[1]);
+    CHECK(checkedTurn && checkedKick && checkedOneSide && checkedGapped > 100 && followed[0] > 20 && followed[1] > 20);
 }
 
 void watchMultipleGarbageOrder() {
@@ -2058,6 +2306,13 @@ void rivalGoneAndOrderSign() {
                 ++s.seat[0]->pose.count108, ++s.seat[1]->pose.count108;
                 src.feed(s);
                 CHECK(src.rivalNow(rn2) && (rn2.gone >> farRight & 1) != 0);
+                // Joined on the way: the colours of the pair in his hands are not known, and may be the same.
+                src.realWorld().*member(PairCount{}) = 0;
+                RivalNow unknown{};
+                CHECK(src.rivalNow(unknown));
+                for (int k = 0; k < PLACEMENTS / 2; ++k)
+                    if (unknown.check[k] && unknown.check[k + PLACEMENTS / 2])
+                        CHECK(unknown.check[k] == unknown.check[k + PLACEMENTS / 2]);
                 tested2 = true;
                 break;
             }
@@ -2139,11 +2394,23 @@ void rivalGoneAndOrderSign() {
         cfg.source = src;
         seat::NetSeat agent(cfg);
         auto player = makePrimaryPlayer14(agent, ME, 0, true);
+        // Another world of the same samples, in which the numbers of the field follow its phase two samples late.
+        real::RealWorld slow(ME), skipped(ME), misses(ME);
+        const auto feedCopies = [&](const PrimarySample14& sample) {
+            slow.feed(sample), skipped.feed(sample), misses.feed(sample);
+        };
+        PrimarySeat14 before;
+        const auto late = [&before](PrimarySample14 s) {
+            PrimarySeat14 seat = before;
+            seat.pose = s.seat[ME]->pose, seat.garbageRandom = s.seat[ME]->garbageRandom, seat.garbageCursor = s.seat[ME]->garbageCursor;
+            s.seat[ME] = seat;
+            return s;
+        };
         Columns cols[2] = {{0x2222222u, 1}, {0x3333333u, 3}};
         Columns shown[2] = {cols[0], cols[1]};
         for (int i = 0; i < 3; ++i) {
             PrimarySample14 s = game.ready();
-            src->feed(s);
+            src->feed(s), feedCopies(s);
             player->frame(s, {0, 0});
         }
         bool checkedMidOn = false, checkedFallMiss = false;
@@ -2160,7 +2427,7 @@ void rivalGoneAndOrderSign() {
             // Mid-round: turn on random reads while both seats are holding (no board/phase/incoming change).
             if (!turnedOn && game.r.player[ME].phase == Phase::Control && game.r.player[0].phase == Phase::Control && f > 20) {
                 // Feed one frame with random off first, record posts, then turn on with identical observation.
-                src->feed(s);
+                src->feed(s), feedCopies(s);
                 player->frame(s, {0, 0});
                 postsBeforeOn = agent.room().counts().posts;
                 primaryGarbageRandom14 = true;
@@ -2171,7 +2438,7 @@ void rivalGoneAndOrderSign() {
                 game.step(z, ev);
                 PrimarySample14 s2 = game.sample();
                 for (int i = 0; i < 2; ++i) s2.seat[size_t(i)]->garbageRandom = shown[i].state, s2.seat[size_t(i)]->garbageCursor = shown[i].cursor;
-                src->feed(s2);
+                src->feed(s2), feedCopies(s2);
                 player->frame(s2, {0, 0});
                 CHECK(agent.room().counts().posts > postsBeforeOn);
                 checkedMidOn = true;
@@ -2179,10 +2446,51 @@ void rivalGoneAndOrderSign() {
             }
             const auto forgotBefore = src->realWorld().forgot();
             src->feed(s);
+            if (!fallStart) feedCopies(s), before = *s.seat[ME];
             const uint8_t sent = player->frame(s, {game.r.player[0].incoming.shown(), game.r.player[1].incoming.shown()});
             if (fallStart) {
                 // Random sample was dropped right on the fall-start sample: must not increment forgot!
                 CHECK(src->realWorld().forgot() == forgotBefore);
+                // The world begun anew in the fall: the columns of this fall are not those of the next one.
+                auto& rw = src->realWorld();
+                CHECK(rw.rebuild());
+                World rebuilt = rw.now().w;
+                const int locked = int(s.seat[ME]->pose.lockedPairs);
+                const auto* fact = rw.fact(ME, locked - 1);
+                CHECK(fact && fact->fellAt >= 0 && fact->coming);
+                auto& own = rebuilt.d.player[ME];
+                own.phase = ai::DuelPhase::Spawn;
+                own.nextPair = locked;
+                own.dropped = 0;
+                CHECK(!rw.comingOrder(rebuilt, ME));
+                auto gap = late(s);
+                auto& pose = gap.seat[ME]->pose;
+                pose.count108 += 80;
+                pose.phase = 0;
+                pose.fieldActive = false;
+                gap.seat[ME]->trayKnown = false;
+                gap.seat[ME]->counted = false;
+                CHECK(skipped.comingOrder(rebuilt, ME));
+                skipped.feed(gap);
+                CHECK(skipped.rebuild());
+                CHECK(skipped.fact(ME, locked - 1) && skipped.fact(ME, locked - 1)->fellAt < 0);
+                CHECK(!skipped.comingOrder(rebuilt, ME));
+
+                // A readable seed in phase 10 cannot reset the count until its fall is identified.
+                auto missing = late(s);
+                const auto prior = misses.forgot();
+                misses.feed(missing);
+                ++missing.seat[ME]->pose.count108;
+                misses.feed(missing);
+                auto readable = missing;
+                ++readable.seat[ME]->pose.count108;
+                readable.seat[ME]->garbageRandom = shown[ME].state;
+                readable.seat[ME]->garbageCursor = shown[ME].cursor;
+                misses.feed(readable);
+                CHECK(misses.forgot() == prior);
+                missing.seat[ME]->pose.count108 += 2;
+                misses.feed(missing);
+                CHECK(misses.forgot() == prior + 1);
                 // Next frame: random is readable again and must switch to the NEW order after the fall.
                 const uint8_t b[2] = {0, sent};
                 PlayerEvents ev[2];
@@ -2198,6 +2506,17 @@ void rivalGoneAndOrderSign() {
                 const real::Sim sim = src->realWorld().now();
                 const auto ord = src->realWorld().comingOrder(sim.w, ME);
                 CHECK(ord && *ord == cols[ME].order());
+                // The random was missed once and is read again before the fall shows in the numbers: the columns of the next fall are
+                // new to the tree all the same.
+                const auto found = slow.orderFound();
+                slow.feed(late(s)), slow.feed(late(sNext));
+                CHECK(slow.orderFound() == found);
+                game.step(b, ev);
+                PrimarySample14 sThen = game.sample();
+                CHECK(sThen.seat[ME]->pose.phase == 10);
+                for (int i = 0; i < 2; ++i) sThen.seat[size_t(i)]->garbageRandom = shown[i].state, sThen.seat[size_t(i)]->garbageCursor = shown[i].cursor;
+                slow.feed(sThen);
+                CHECK(slow.orderFound() == found + 1);
                 checkedFallMiss = true;
                 break;
             }
@@ -2217,12 +2536,461 @@ void rivalGoneAndOrderSign() {
     }
 }
 
+// The pairs beyond the window and the columns go to the network of Lv51Ex alone: that of Lv51 has learned without them.
+static void farBoundary() {
+    seat::Config cfg;
+    std::string error;
+    CHECK(seat::configFrom("dummy,knownorder=1,air=0", cfg, error));
+    cfg.room.evaluator = std::make_shared<DummyEvaluator>();
+    cfg.room.threads = 0, cfg.room.params.threads = 1, cfg.room.params.tableBits = 10;
+    cfg.stoppedClock = true;
+    const Setup setup = Setup::make(Physics::Real);
+    seat::NetSeat single(cfg);
+    cfg.room.farEvaluator = std::make_shared<DummyEvaluator>();
+    seat::NetSeat agent(cfg);
+    ai::Observation o{};
+    o.player[0].phase = Phase::Control;
+    o.player[0].nextPair = 1;
+    std::vector<Pair> pairs(BAND, Pair{Cell(1), Cell(2)});
+    World w = startWorld(setup, pairs.data(), BAND, 1);
+    CHECK(advance(w) == 3);
+    (single.*member(SeeMore{}))(o, pairs, w);
+    CHECK(!w.farShown && w.knownOrder);
+    (agent.*member(SeeMore{}))(o, pairs, w);
+    CHECK(!w.farShown && !w.knownOrder);
+    agent.*member(FarShown{}) = true;
+    (agent.*member(SeeMore{}))(o, pairs, w);
+    CHECK(w.farShown && w.knownOrder);
+    // With the placement the band begins a pair later: one pair is missing now.
+    Root next{};
+    next.world = w, next.seat = 0;
+    put(next.world, 0, placementId({0, UP}));
+    (agent.*member(PostRoot{}))(next, false);
+    CHECK(!next.world.farShown && !next.world.knownOrder);
+    (agent.*member(SeatConfig{})).see = false;
+    (agent.*member(SeeMore{}))(o, pairs, w);
+    CHECK(!w.farShown && !w.beyond && !w.knownOrder);
+}
+
+// A round ends while the network of Lv51Ex is being loaded, and it fails: the next round asks for it again.
+static void roundBoundary() {
+    room::Config cfg;
+    cfg.evaluator = std::make_shared<DummyEvaluator>();
+    cfg.params.threads = 1, cfg.threads = 0, cfg.params.tableBits = 10, cfg.cap = 1, cfg.idleMillis = 0;
+    std::atomic<bool> entered{false}, release{false};
+    cfg.loadFar = [&]() -> std::shared_ptr<Evaluator> {
+        entered = true;
+        while (!release) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        return {};
+    };
+    const Setup setup = Setup::make(Physics::Real);
+    Pair pairs[BAND];
+    for (auto& pair : pairs) pair = {Cell(1), Cell(2)};
+    Root root{};
+    root.world = startWorld(setup, pairs, BAND, 1);
+    CHECK(advance(root.world) == 3);
+    root.world.farShown = root.world.beyond = true;
+    room::ThinkRoom think(cfg);
+    think.post(root, room::markOf(root, 1, 0));
+    for (int k = 0; k < 5000 && !entered; ++k) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    CHECK(entered);
+    think.clear();
+    think.askFar();
+    release = true;
+    root.world.farShown = false;
+    think.post(root, room::markOf(root, 2, 0));
+    CHECK(think.waitIdle(5000) && !think.failed());
+    CHECK(!think.farMissing());
+    root.world.farShown = true;
+    think.post(root, room::markOf(root, 2, 0));
+    CHECK(think.waitIdle(5000) && think.farMissing());
+}
+
+// Both pairs are to appear in this frame. With the other field dead the round ends in it, and there is nothing to choose.
+static void simultaneousSpawn() {
+    for (int me : {0, 1}) for (bool dead : {false, true}) {
+        Round r;
+        Rules rules;
+        rules.cancel = true;
+        r.start(rules, 42, 2);
+        for (auto& p : r.player) p.phase = Phase::Next, p.wait = 1;
+        if (dead) for (int y = 0; y < 12; ++y) detail::putCell(r.player[1-me].field, DEATH_X, y, GARBAGE);
+        ai::Observation o;
+        ai::observe(r, me, o);
+        seat::Config cfg;
+        std::string error;
+        CHECK(seat::configFrom("dummy,air=0", cfg, error));
+        cfg.room.evaluator = std::make_shared<DummyEvaluator>();
+        cfg.room.threads = 0, cfg.room.params.threads = 1, cfg.room.params.tableBits = 10;
+        cfg.stoppedClock = true;
+        seat::NetSeat agent(cfg);
+        agent.startRound(me, 42);
+        const uint8_t button = agent.frame(o);
+        uint8_t buttons[2]{};
+        buttons[me] = button;
+        PlayerEvents events[2];
+        r.step(buttons, events);
+        CHECK((r.state != RoundState::Playing) == dead);
+        CHECK(agent.stats()->choices == int(!dead));
+        CHECK(agent.stats()->rootless == 0);
+    }
+}
+
+// A seat that reads the same however busy the machine is: four ways a frame.
+struct Steady {
+    std::shared_ptr<fake::Gate> gate = std::make_shared<fake::Gate>();
+    seat::Config config;
+    explicit Steady(const char* settings) {
+        std::string error;
+        config.stoppedClock = true;
+        CHECK(seat::configFrom(settings, config, error));
+        config.room.evaluator = std::make_shared<DummyEvaluator>();
+        config.room.threads = 0, config.room.params.threads = 1, config.room.idleMillis = 0, config.room.params.simulations = 8, config.room.priority = net::room::Priority::Normal;
+        config.slowLimit = 1 << 30;
+        config.room.testInLoop = [gate = gate] { gate->atLoop(); };
+        config.beforeChoose = [gate = gate](net::room::ThinkRoom& room, const ai::Observation&) { gate->grant(room, 4); };
+    }
+};
+
+// Buttons that take some frames to reach the game: once the own pair is down in what the seat is shown, no root has it in
+// the hands, though the samples still have; and the landing is over in the frame it was in the roots before.
+// ... also where one of the buttons never reaches the game (lost), so that the same placement is steered to anew, later than
+// at first. And no root stops short of the frame shown because a pair appears on the way there, nor has anything of the
+// round before.
+void delayedLocks() {
+    for (const auto& [delay, lost] : {std::pair{0, false}, {1, false}, {3, false}, {12, false}, {0, true}, {1, true}, {3, true}, {6, true}}) {
+        struct Watched final : real::RealSource {
+            using RealSource::RealSource;
+            Phase phase = Phase::Next;
+            int nextPair = 0, ahead = 0;
+            struct Check { int pair; int64_t at, shown; bool over; }; // the frame of the check of a pair in a root, the sample it is from, and whether the pair was shown down
+            std::vector<Check> landed;
+            int64_t sample = 0;
+            const seat::NetSeat* agent = nullptr;
+            int later = 0; // frames in which a pair decided on is two frames away or more again
+            int crossed = 0, known = 0, exact = 0; // his pair appears between the sample and the frame shown: what he saw then is there, and is that
+            std::optional<Key> his;
+            int began = 0, started = 0; // rounds: of the samples, of the seat
+            int worlds = 0, shortBefore = 0, shortNow = 0, early = 0, earlyPut = 0;
+            void startRound(int seat, uint64_t seed) override { RealSource::startRound(seat, seed), started = began; }
+            bool world(const ai::Observation& o, const Setup& setup, std::vector<Pair>& pairs, World& out) override {
+                const Placed put = placed;
+                placed = {};
+                std::vector<Pair> others;
+                World without;
+                if (RealSource::world(o, setup, others, without) && without.d.state == RoundState::Playing) shortBefore += without.d.frame < o.frame;
+                placed = put, early += began != started, earlyPut += began != started && put.pair >= 0;
+                if (!RealSource::world(o, setup, pairs, out)) return false;
+                if (out.d.state == RoundState::Playing) ++worlds, shortNow += out.d.frame < o.frame;
+                his.reset();
+                const ai::DuelPlayer& q = out.d.player[1 - ME];
+                if (out.d.state == RoundState::Playing && q.phase == ai::DuelPhase::Control && q.spawnFrame > realWorld().tick(ME) && q.spawnFrame < out.d.frame - 1) {
+                    ai::Observation then = o;
+                    then.frame = q.spawnFrame + 1;
+                    World as;
+                    std::vector<Pair> own;
+                    if (RealSource::world(then, setup, own, as) && as.d.player[1 - ME].phase == ai::DuelPhase::Control && as.d.player[1 - ME].spawnFrame == as.d.frame - 1) his = viewKey(view(as, 1 - ME), true, 8);
+                }
+                return true;
+            }
+            void watch(const ai::Observation& o, const Setup& setup) override {
+                RealSource::watch(o, setup);
+                phase = o.self().phase, nextPair = o.self().nextPair;
+                later += phase == Phase::Next && o.self().wait > 1 && agent->hasChoiceFor(nextPair);
+                ahead += (phase == Phase::Land || phase == Phase::Split) && realWorld().holding(ME);
+            }
+            void rival(Root& root) override {
+                RealSource::rival(root);
+                const ai::DuelPlayer& p = root.world.d.player[ME];
+                if (his && root.rivalInAir) ++crossed, known += root.rivalKnown, exact += root.rivalKnown && viewKey(root.rivalView, true, 8) == *his;
+                if (p.phase == ai::DuelPhase::Check && !p.chain.chains) landed.push_back({p.nextPair - 1, p.at, sample, phase == Phase::Land || phase == Phase::Split});
+            }
+        };
+        Steady steady("dummy,c=1.0,draws=4,keep=1,fan=2,slack=8,air=0");
+        auto source = std::make_shared<Watched>(ME);
+        steady.config.source = source;
+        seat::NetSeat agent(steady.config);
+        source->agent = &agent;
+        auto player = makePrimaryPlayer14(agent, ME, delay, true);
+        int after = 0, after2 = 0, wrong = 0, apart = 0, over = 0, overApart = 0;
+        for (uint64_t seed = 1; seed <= 5; ++seed) {
+            fake::Game game;
+            game.generation = int64_t(seed);
+            game.start(seed, fake::Options{});
+            source->landed.clear();
+            std::map<int, int64_t> checks, dropped; // (of the engine; the frame a button was lost in)
+            std::deque<uint8_t> onTheWay(size_t(delay), uint8_t(0));
+            for (int i = 0; i < 3 && seed != 3; ++i) { // (the third round is there without the samples before it)
+                const PrimarySample14 s = game.ready();
+                source->began += source->feed(s).began, player->frame(s, {0, 0});
+            }
+            int held = 0;
+            while (game.r.state == RoundState::Playing && game.r.frame < 900) {
+                if (seed == 2 && game.r.player[ME].moves == 1) break; // (the second round is over as its first pair is down)
+                const PrimarySample14 s = game.sample();
+                const uint64_t posts = agent.room().counts().posts;
+                source->sample = game.r.frame;
+                source->began += source->feed(s).began;
+                onTheWay.push_back(player->frame(s, {game.r.player[0].incoming.shown(), game.r.player[1].incoming.shown()}));
+                if (agent.room().counts().posts > posts && (source->phase == Phase::Land || source->phase == Phase::Split))
+                    ++after, wrong += (agent.*member(PostedMark{})).pair != uint32_t(source->nextPair);
+                held = game.r.player[ME].phase == Phase::Control ? held + 1 : 0;
+                if (lost && held == 5) dropped[game.r.player[ME].moves] = game.r.frame;
+                const uint8_t buttons[2] = {game.scripted(0), lost && held == 5 ? uint8_t(0) : onTheWay.front()};
+                onTheWay.pop_front();
+                const Phase was = game.r.player[ME].phase;
+                PlayerEvents events[2];
+                game.step(buttons, events);
+                if (was == Phase::Land && game.r.player[ME].phase != Phase::Land) checks.try_emplace(game.r.player[ME].moves - 1, game.r.frame - 1);
+            }
+            for (const auto& c : source->landed) {
+                if (!c.pair && delay > 3) continue; // (the first pair is there before the first buttons can be)
+                const auto it = checks.find(c.pair), lose = dropped.find(c.pair);
+                if (it == checks.end() || (lose != dropped.end() && c.shown <= lose->second)) continue; // (not seen yet)
+                ++(c.over ? over : after2), (c.over ? overApart : apart) += c.at != it->second;
+            }
+        }
+        std::printf("lost %d: worlds %d, short of the frame shown %d (without the pair put %d), before the seat knows of the round %d (with a pair put %d); decided and not near any more %d\n", int(lost), source->worlds, source->shortNow, source->shortBefore, source->early, source->earlyPut, source->later);
+        std::printf("buttons %d frames late: frames shown ahead of the lock %d, roots after it %d, of the pair again %d; checks in the air %d, not in the frame of the engine %d; once down %d, %d; his pair on the way %d, as he saw it %d, %d\n", delay, source->ahead, after, wrong, after2, apart, over, overApart, source->crossed, source->known, source->exact);
+        CHECK(!wrong && !apart && !overApart && !source->shortNow && !source->early && (delay ? after > 30 && source->ahead > 30 && over > 30 : !source->ahead));
+        steady.gate->close(), agent.suspend();
+    }
+}
+
+void unknownBurial() {
+    auto setup = Setup::make(Physics::Real);
+    const Pair pairs[] = {{1, 2}, {3, 4}, {1, 2}, {3, 4}};
+    World w = startWorld(setup, pairs, 4, 1);
+    advance(w);
+    auto& op = w.d.player[1];
+    for (int y = 0; y < 11; ++y) detail::putCell(op.field, DEATH_X, y, GARBAGE);
+    op.phase = ai::DuelPhase::Settle;
+    op.at = w.d.frame;
+    op.incoming.confirmed = 1;
+    w.d.player[0].phase = ai::DuelPhase::Spawn;
+    w.d.player[0].at = w.d.frame + 100;
+    w.d.garbageRng[1] = Rng(9 * 123456789ULL, 79);
+    World guess = w;
+    CHECK(!advance(guess) && guess.d.player[1].field.dead());
+    World live = w;
+    CHECK(advanceObserved(live, 0, live.d.frame + 200) && !live.d.player[1].field.dead());
+    CHECK(!live.order[1] && !live.d.nextGarbageOrder[1]);
+    w.d.nextGarbageOrder[1] = Order{2, 1, 0, 3, 4, 5};
+    CHECK(!advanceObserved(w, 0, w.d.frame + 200) && w.d.player[1].field.dead());
+}
+
+void lateThird() {
+    Steady steady("dummy,c=1.0,draws=4,keep=1,fan=2,slack=8,air=6,airline=1000000");
+    seat::NetSeat agent(steady.config);
+    for (int delay : {2, 3, 4}) {
+        Round r;
+        Rules rules;
+        rules.cancel = true;
+        r.start(rules, 7, 2);
+        agent.startRound(ME, 7);
+        int frames = 0;
+        for (int f = 0; f < 200 && frames < delay; ++f) {
+            ai::Observation o;
+            ai::observe(r, ME, o);
+            if (o.self().phase == Phase::Control) ++frames;
+            if (frames < delay && o.tsumo.count() > 2) o.tsumo.pairs.resize(2);
+            const uint8_t buttons[2] = {BTN_DOWN, agent.frame(o)};
+            if (frames == delay) {
+                const auto& mark = agent.*member(PostedMark{});
+                CHECK(o.mine().known(2));
+                CHECK(mark.pair == 0 && (mark.seen & 0xffff) == room::pairDigest(o.mine().pair(2)));
+                CHECK(agent.*member(ReadsOn{}));
+            }
+            PlayerEvents events[2];
+            r.step(buttons, events);
+        }
+        CHECK(frames == delay);
+    }
+    steady.gate->close(), agent.suspend();
+}
+
+// A colour seen for the first time while the answer for the pair in the air is still read on: the root made by the rules as
+// they are now is the last one of the frame, and the one foreseen by the rules before is not handed over after it.
+void colourWhileReading() {
+    Steady steady("dummy,c=1.0,draws=4,keep=1,fan=2,slack=8,air=6,airline=1000000");
+    seat::NetSeat agent(steady.config);
+    int turned = 0;
+    for (uint64_t seed = 1; seed <= 8; ++seed) {
+        Round r;
+        Rules rules;
+        rules.cancel = true;
+        r.start(rules, seed, 2);
+        agent.startRound(ME, seed);
+        ai::Observation o;
+        bool other = false;
+        for (int f = 0; f < 400 && r.state == RoundState::Playing && !other; ++f) {
+            ai::observe(r, ME, o);
+            const bool waits = agent.*member(ReadsOn{}) && agent.*member(PendingValid{}) && o.self().phase == Phase::Control;
+            if (waits) std::swap(o.rules.palette[3], o.rules.palette[4]), other = true;
+            const uint64_t posts = agent.room().counts().posts;
+            const uint8_t buttons[2] = {BTN_DOWN, agent.frame(o)};
+            if (waits) {
+                ++turned;
+                CHECK(!(agent.*member(PendingValid{})) && agent.room().counts().posts == posts + 1);
+            }
+            PlayerEvents events[2];
+            r.step(buttons, events);
+        }
+    }
+    CHECK(turned >= 6);
+    steady.gate->close(), agent.suspend();
+}
+
+// ... and where it is seen in a frame the pair already decided on is still to appear in (it is later than was reckoned): the
+// root after that pair is handed over in that frame as well, by the rules as they are now.
+void colourBeforeItAppears() {
+    Steady steady("dummy,c=1.0,draws=4,keep=1,fan=2,slack=8,air=0");
+    seat::NetSeat agent(steady.config);
+    int late = 0;
+    for (uint64_t seed = 1; seed <= 4; ++seed) {
+        Round r;
+        Rules rules;
+        rules.cancel = true;
+        r.start(rules, seed, 2);
+        agent.startRound(ME, seed);
+        ai::Observation o;
+        int64_t shift = 0;
+        for (int f = 0; f < 300 && r.state == RoundState::Playing; ++f) {
+            ai::observe(r, ME, o);
+            uint8_t sent = agent.frame(o);
+            const Player& p = o.self();
+            if (!shift && p.phase == Phase::Next && p.wait == 1 && p.nextPair == int(1 + seed % 3) && agent.hasChoiceFor(p.nextPair)) {
+                const room::Mark before = agent.*member(PostedMark{});
+                CHECK(before.pair == uint32_t(p.nextPair + 1));
+                for (int again = 0; again < 3; ++again) { // (the same frame again; the colours are others from the second time on)
+                    if (again == 1) std::swap(o.rules.palette[3], o.rules.palette[4]);
+                    const uint64_t posts = agent.room().counts().posts;
+                    sent = agent.frame(o);
+                    CHECK(agent.room().counts().posts == posts + 1 && (agent.*member(PostedMark{})).pair == before.pair);
+                }
+                shift = 1, ++late;
+                const uint8_t buttons[2] = {BTN_DOWN, sent};
+                PlayerEvents events[2];
+                r.step(buttons, events);
+                ai::observe(r, ME, o), std::swap(o.rules.palette[3], o.rules.palette[4]);
+                agent.frame(o);
+                CHECK((agent.*member(PostedMark{})).pair == before.pair);
+                break;
+            }
+            const uint8_t buttons[2] = {BTN_DOWN, sent};
+            PlayerEvents events[2];
+            r.step(buttons, events);
+        }
+    }
+    CHECK(late == 4);
+    steady.gate->close(), agent.suspend();
+}
+
+static void previousRivalAnswer() {
+    seat::Held held;
+    room::Answer a;
+    a.ticket = 1, a.count = 1, a.trials = 32;
+    held.take(a);
+    held.changedRival();
+    a.ticket = 2, a.trials = 4;
+    held.take(a);
+    seat::From from{};
+    CHECK(seat::pickHeld(held, 2, a.mark, 0, 32, from) == &held.previous && from == seat::From::Held);
+    a.carried = 28;
+    held.take(a);
+    CHECK(seat::pickHeld(held, 2, a.mark, 0, 32, from) == &held.last && from == seat::From::Current);
+    held.changedRival();
+    CHECK(held.previous.ticket == 2);
+    held.changedRival();
+    CHECK(!seat::pickHeld(held, 4, a.mark, 0, 32, from));
+    for (int third : {0, 1}) for (int depth : {4, 64}) for (int next : {-1, 0, 4, 64}) {
+        held.drop();
+        a = {};
+        a.mark.seen = 0x010203040000ULL;
+        a.ticket = 1, a.count = 1, a.trials = depth;
+        held.take(a);
+        held.changedRival();
+        a.ticket = 2, a.trials = next;
+        if (next >= 0) held.take(a);
+        if (third) a.mark.seen |= 0x0301;
+        const auto* use = seat::pickHeld(held, 2 + third, a.mark, 0, 32, from);
+        const bool current = next >= 32 || (depth < 32 && next > 0);
+        CHECK(use && use->ticket == (current ? 2 : 1) && use->trials == (current ? next : depth));
+        if (third && (depth >= 32 || next >= 32)) CHECK(from == seat::From::Older);
+    }
+    held.drop();
+    a.ticket = 1, a.trials = 64, a.mark.seen &= ~0xffffULL;
+    held.take(a);
+    a.ticket = 2, a.trials = 4, a.mark.seen |= 0x0301;
+    held.take(a);
+    held.changedRival();
+    CHECK(seat::pickHeld(held, 3, a.mark, 0, 32, from) == &held.previousOlder);
+    held.changedRival();
+    CHECK(!seat::pickHeld(held, 4, a.mark, 0, 32, from));
+}
+
+void switchLostFire() {
+    const auto setup = Setup::make(Physics::Real);
+    for (int mode = 0; mode < 4; ++mode) {
+        std::atomic<bool> allow{bool(mode & 1)};
+        seat::Config cfg;
+        std::string why;
+        CHECK(seat::configFrom("dummy,air=0", cfg, why));
+        cfg.lostEnd = true;
+        cfg.fireLost = &allow;
+        cfg.room.evaluator = std::make_shared<DummyEvaluator>();
+        cfg.room.threads = 0, cfg.room.params.threads = 1, cfg.room.params.tableBits = 10;
+        cfg.stoppedClock = true;
+        cfg.stats = std::make_shared<seat::Stats>();
+        cfg.room.testInLoop = [] { std::this_thread::sleep_for(std::chrono::milliseconds(50)); };
+        seat::NetSeat* s = nullptr;
+        cfg.beforeChoose = [&](room::ThinkRoom&, const ai::Observation&) {
+            room::Answer a{};
+            a.mark = s->*member(PostedMark{});
+            a.ticket = s->*member(Ticket{});
+            a.trials = 1000, a.count = 2;
+            a.id = a.move[0].id = placementId({0, UP});
+            a.move[1].id = placementId({5, UP});
+            (s->*member(Saved{})).take(a);
+        };
+        seat::NetSeat agent(cfg);
+        s = &agent;
+        agent.startRound(0, 1);
+        ai::Observation o{};
+        o.rules = setup.rules, o.timing = setup.timing, o.players = 2, o.me = 0, o.state = RoundState::Playing;
+        o.frame = 10;
+        o.tsumo.pairs.assign(3, Pair{1, 2});
+        auto& p = o.player[0];
+        p.phase = Phase::Control, p.nextPair = 1, p.pair = spawnPair(o.timing), p.colors = {1, 2};
+        p.incoming.confirmed = 300;
+        o.player[1].phase = Phase::Next, o.player[1].wait = 32;
+        for (int y = 0; y < 10; ++y) {
+            detail::putCell(p.field, DEATH_X, y, GARBAGE);
+            detail::putCell(p.field, 0, y, y < 7 ? GARBAGE : Cell(1));
+        }
+        for (int i = 0; i < 2; ++i) {
+            allow = bool(mode & (1 << i));
+            auto btn = agent.frame(o);
+            CHECK((agent.*member(BoundPair{}) >= 0) == !allow);
+            CHECK(agent.*member(Chosen{}) == (allow ? placementId({0, UP}) : placementId({5, UP})));
+            stepPair(p.pair, p.field, btn, setup.timing, setup.rules.speedPercent);
+            ++o.frame;
+        }
+        agent.suspend();
+    }
+}
+
 int main(int argc, char** argv) {
     if (argc == 2 && std::string(argv[1]) == "--far") return checkFar(argv[0]);
 #ifdef _WIN32
+    if (argc == 2 && std::string(argv[1]) == "--stop") {
+        stopPriority();
+        return failures ? 1 : 0;
+    }
     if (argc == 2 && std::string(argv[1]) == "--one-core") return oneCore();
 #endif
     if (argc != 2) return std::puts("lv50_reads_tests <the folder lv50>"), 2;
+    previousRivalAnswer();
     CHECK(compareUnseen(CompareRoots{}));
     GameField base;
     base.f.set(0, 0, Cell(1)), base.f.set(1, 0, Cell(1));
@@ -2246,6 +3014,17 @@ int main(int argc, char** argv) {
     seat::tableFolder = argv[1];
     std::string error;
     if (!seat::waysReady(error)) return std::printf("FAILED ways.bin: %s\n", error.c_str()), 1;
+    switchLostFire();
+#ifdef _WIN32
+    stopPriority();
+    roomPriorities();
+    blockedByHelper();
+    raisedAgain();
+#endif
+    roundBoundary();
+    farBoundary();
+    simultaneousSpawn();
+    listedGaps();
     {
         seat::Config cfg;
         CHECK(seat::configFrom("dummy,knownorder=1", cfg, error) && cfg.knownOrder);
@@ -2262,8 +3041,13 @@ int main(int argc, char** argv) {
         a.order = Order{2,0,5,1,4,3}, b.order = Order{0,5,1,4,3,2};
         Feat normal{}, left{}, right{};
         makeFeat(plain, normal), makeFeat(a, left), makeFeat(b, right);
-        CHECK(viewKey(plain) == viewKey(a) && viewKey(a) == viewKey(b) && !std::memcmp(&normal, &left, sizeof left) && !std::memcmp(&normal, &right, sizeof right));
+        // Only the tree sees the drop order until the evaluator is told.
+        CHECK(plain.orderKey() == a.orderKey() && a.orderKey() == b.orderKey());
+        CHECK(!std::memcmp(&normal, &left, sizeof left) && !std::memcmp(&normal, &right, sizeof right));
+        CHECK(viewKey(plain) != viewKey(a) && viewKey(plain) != viewKey(b) && viewKey(a) != viewKey(b));
+        const auto hidden = viewKey(a);
         a.knownOrder = b.knownOrder = true;
+        CHECK(hidden != viewKey(a));
         CHECK(viewKey(a) != viewKey(b));
         const int id = placementId({1, UP});
         for (int k = 0; k < 2; ++k) {
@@ -2320,12 +3104,17 @@ int main(int argc, char** argv) {
         CHECK(source.forgot() == before + 2);
     }
     rivalViewReads();
+    unknownBurial();
+    lateThird();
     rivalRestedReads();
     watchMultipleGarbageOrder();
     sureLossesKnownOrder();
     rivalHandRow14();
     rivalGoneAndOrderSign();
     rivalNowRepost();
+    delayedLocks();
+    colourWhileReading();
+    colourBeforeItAppears();
     gapLockTimes();
     tentativeOpponentPieces();
     fallRanges();
@@ -2352,9 +3141,20 @@ int main(int argc, char** argv) {
         for (int k = 0; k < 16; ++k) {
             primaryListedPairs14 = true, primaryGarbageRandom14 = true, primaryInputSeat14 = 1 - ME;
             playRound(uint64_t(100 + k), true, k % 2, seen, 150 + 37 * k, k % 3 == 2);
+            CHECK(seen.off == k + 1 && seen.anew == seen.off);
         }
         std::printf("switched off in %d rounds (%d with a pair in the hands): the tree begun anew, %d first answers after it\n", seen.off, seen.offAir, seen.anew);
-        CHECK(seen.off == 16 && seen.offAir > 2 && seen.offAir < 16 && seen.anew == 16);
+        CHECK(seen.off == 16 && seen.anew == 16);
+        // Exercise handover during control independently of the timing of the preceding moves.
+        const int fixedAir = seen.offAir;
+        for (int k = 0; k < 4; ++k) {
+            primaryListedPairs14 = true, primaryGarbageRandom14 = true, primaryInputSeat14 = 1 - ME;
+            playRound(uint64_t(116 + k), true, k % 2, seen, 150 + 37 * k, false, true);
+            CHECK(seen.off == 17 + k && seen.anew == seen.off);
+        }
+        std::printf("switches %d, in control %d, fresh answers %d\n", seen.off, seen.offAir, seen.anew);
+        CHECK(seen.offAir == fixedAir + 4);
+        CHECK(seen.off == 20 && seen.offAir > 2 && seen.offAir < 20 && seen.anew == 20);
     }
     // More pairs over late than a byte counts.
     env::Lates many;

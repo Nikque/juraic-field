@@ -1,8 +1,10 @@
 #pragma once
+#include "english.h"
 // Who plays with what: two keyboard layouts and any number of controllers,
 // each action bound to a key or a controller button that the player can change.
 #include "../game/control.h"
 #include "keyboard.h"
+#include "keys.h"
 #include "pad.h"
 #include <string>
 
@@ -15,8 +17,8 @@ namespace play {
 // never takes the menus away; inside a group no two actions share a button.
 enum Action { ACT_LEFT, ACT_RIGHT, ACT_DOWN, ACT_CCW, ACT_CW, ACT_START, ACT_UNDO, ACT_RETRY, ACT_NEW, ACT_MENU_OK, ACT_MENU_BACK, ACT_COUNT };
 constexpr int GAME_ACTIONS = ACT_MENU_OK;
-inline const wchar_t* const actionNames[ACT_COUNT] = {L"左移動", L"右移動", L"高速落下", L"左回転", L"右回転", L"一時停止",
-                                                       L"1 手戻す（とこ）", L"同じツモでやり直す（とこ）", L"新しいツモ（とこ）",
+inline constexpr ui::Label actionNames[ACT_COUNT] = {L"左移動", L"右移動", L"高速落下", L"左回転", L"右回転", L"一時停止",
+                                                       L"1 手戻す（とこ・リプレイ）", L"同じツモでやり直す（とこ）", L"新しいツモ（とこ）",
                                                        L"メニューの決定", L"メニューの戻る"};
 // The actions that may not share a button with `action`: first and one past the last.
 constexpr int groupBegin(int action) { return action < GAME_ACTIONS ? 0 : GAME_ACTIONS; }
@@ -25,7 +27,7 @@ constexpr int groupEnd(int action) { return action < GAME_ACTIONS ? GAME_ACTIONS
 // Binding tables: two keyboard layouts (virtual key codes), Xbox pads and
 // other pads (bit numbers of Pads::raw).
 enum Layout { LAYOUT_KEYS1, LAYOUT_KEYS2, LAYOUT_XBOX, LAYOUT_PAD, LAYOUT_COUNT };
-inline const wchar_t* const layoutNames[LAYOUT_COUNT] = {L"キーボード 1", L"キーボード 2", L"Xbox 系コントローラー", L"その他のコントローラー"};
+inline constexpr ui::Label layoutNames[LAYOUT_COUNT] = {L"キーボード 1", L"キーボード 2", L"Xbox 系コントローラー", L"その他のコントローラー"};
 inline const char* const layoutKeys[LAYOUT_COUNT] = {"keys1", "keys2", "xbox", "pad"};
 
 struct InputConfig {
@@ -67,10 +69,30 @@ struct InputConfig {
     static constexpr bool fits(int layout, int code) { return code >= 0 && code < (layout < LAYOUT_XBOX ? 256 : 64); }
     // Device of each player: 0 keyboard 1, 1 keyboard 2, 2 + n = controller n. -1 = choose automatically.
     int device[2] = {-1, -1};
+
+    int replayUndo(int layout) const {
+        const auto* keys = bind[layout];
+        const int key = keys[ACT_UNDO];
+        if (layout >= LAYOUT_XBOX) {
+            if (key == keys[ACT_MENU_OK] || key == keys[ACT_MENU_BACK] ||
+                key == PAD_LEFT || key == PAD_RIGHT) return -1;
+            return key;
+        }
+        switch (key) {
+        case VK_SPACE:
+        case VK_RETURN:
+        case VK_ESCAPE:
+        case VK_LEFT:
+        case VK_RIGHT:
+        case 'R':
+        case 'H': return VK_BACK;
+        default: return key;
+        }
+    }
 };
 
 inline std::wstring deviceName(int device) {
-    return device < 2 ? std::wstring(layoutNames[device]) : L"コントローラー " + std::to_wstring(device - 1);
+    return device < 2 ? std::wstring(layoutNames[device].get()) : ui::tr(L"コントローラー ") + std::to_wstring(device - 1);
 }
 inline int layoutOf(int device, const Pads& pads) {
     return device < 2 ? device : pads.isXbox(device - 2) ? LAYOUT_XBOX : LAYOUT_PAD;
@@ -79,12 +101,14 @@ inline int layoutOf(int device, const Pads& pads) {
 // Name of a key or controller button for the binding screen.
 inline std::wstring codeName(int layout, int code) {
     if (layout >= LAYOUT_XBOX) {
-        if (code == PAD_UP) return L"上";
-        if (code == PAD_DOWN) return L"下";
-        if (code == PAD_LEFT) return L"左";
-        if (code == PAD_RIGHT) return L"右";
-        static const wchar_t* const xbox[10] = {L"A", L"B", L"X", L"Y", L"LB", L"RB", L"Back", L"Start", L"L スティック", L"R スティック"};
-        return layout == LAYOUT_XBOX && code < 10 ? std::wstring(xbox[code]) : L"ボタン " + std::to_wstring(code + 1);
+        if (code == PAD_UP) return ui::tr(L"上");
+        if (code == PAD_DOWN) return ui::tr(L"下");
+        if (code == PAD_LEFT) return ui::tr(L"左");
+        if (code == PAD_RIGHT) return ui::tr(L"右");
+        const wchar_t* const xbox[10] = {
+            L"A", L"B", L"X", L"Y", L"LB", L"RB", L"Back", L"Start", ui::tr(L"L スティック"), ui::tr(L"R スティック")};
+        return layout == LAYOUT_XBOX && code < 10 ? std::wstring(xbox[code])
+                                                  : ui::tr(L"ボタン ") + std::to_wstring(code + 1);
     }
     switch (code) {
     case VK_LEFT: return L"←";
@@ -97,12 +121,16 @@ inline std::wstring codeName(int layout, int code) {
     case VK_CONTROL: return L"Ctrl";
     }
 #ifdef _WIN32
+    if (ui::inEnglish()) {
+        if (auto label = keyName(code); !label.empty()) return label;
+        return ui::tr(L"キー ") + std::to_wstring(code);
+    }
     wchar_t name[32] = L"";
     if (GetKeyNameTextW(LONG(MapVirtualKeyW(UINT(code), MAPVK_VK_TO_VSC) << 16), name, 32) > 0) return name;
 #else
     if (const std::wstring name = keyName(code); !name.empty()) return name;
 #endif
-    return L"キー " + std::to_wstring(code);
+    return ui::tr(L"キー ") + std::to_wstring(code);
 }
 
 // Is the button of bit `bit` held in a word of Pads::raw (false for a bit beyond its 64).

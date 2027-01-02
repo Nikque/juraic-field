@@ -51,13 +51,29 @@ template <class V, int M, int NV> void mulF(const float* a, ptrdiff_t as, ptrdif
 #undef LV50_X
 }
 
+template <class V, bool byte = false> struct Adding {
+    static constexpr bool SPLIT = !byte && requires(typename V::I a) { V::begin(a); };
+    static LV50_INLINE auto start(typename V::I a) {
+        if constexpr (SPLIT) return V::begin(a);
+        else return a;
+    }
+    static LV50_INLINE typename V::I end(auto s) {
+        if constexpr (SPLIT) return V::end(s);
+        else return s;
+    }
+};
+template <class V> constexpr int lift() {
+    if constexpr (requires { V::LIFT; }) return V::LIFT;
+    else return 128;
+}
+
 // 16ビットの整数。入力は2個ずつ組にして掛け、32ビットの和を c に書く。
 template <class V, int M, int NV> void mulI(const int16_t* a, ptrdiff_t as, const int16_t* w, int pairs, int32_t* c, ptrdiff_t cs) {
     using I = typename V::I;
     constexpr int N = V::N;
 #define LV50_X(i)                                                                                                     \
     const int16_t* const a##i = a + as * (i < M ? i : 0);                                                              \
-    I r##i##0 = V::zeroI(), r##i##1 = V::zeroI(), r##i##2 = V::zeroI(), r##i##3 = V::zeroI();
+    auto r##i##0 = Adding<V>::start(V::zeroI()), r##i##1 = r##i##0, r##i##2 = r##i##0, r##i##3 = r##i##0;
     LV50_ROWS(LV50_X)
 #undef LV50_X
     for (ptrdiff_t j = 0; j < pairs; ++j, w += ptrdiff_t(2) * N * NV) {
@@ -80,10 +96,10 @@ template <class V, int M, int NV> void mulI(const int16_t* a, ptrdiff_t as, cons
 #define LV50_X(i)                                                                                                     \
     if constexpr (i < M) {                                                                                             \
         int32_t* const c##i = c + cs * i;                                                                              \
-        V::storeI(c##i, r##i##0);                                                                                      \
-        if constexpr (NV > 1) V::storeI(c##i + N, r##i##1);                                                            \
-        if constexpr (NV > 2) V::storeI(c##i + 2 * N, r##i##2);                                                        \
-        if constexpr (NV > 3) V::storeI(c##i + 3 * N, r##i##3);                                                        \
+        V::storeI(c##i, Adding<V>::end(r##i##0)); \
+        if constexpr (NV > 1) V::storeI(c##i + N, Adding<V>::end(r##i##1)); \
+        if constexpr (NV > 2) V::storeI(c##i + 2 * N, Adding<V>::end(r##i##2)); \
+        if constexpr (NV > 3) V::storeI(c##i + 3 * N, Adding<V>::end(r##i##3)); \
     }
     LV50_ROWS(LV50_X)
 #undef LV50_X
@@ -101,7 +117,7 @@ template <class V, int NV> void mulColours(const int16_t* a, int k, const int16_
     if constexpr (NV > 2) s2 = V::loadI(same + 2 * N);
 #define LV50_X(i)                                                                                                     \
     const int16_t* const a##i = a + ptrdiff_t(k) * i;                                                                  \
-    I r##i##0 = s0, r##i##1 = s1, r##i##2 = s2;
+    auto r##i##0 = Adding<V>::start(s0), r##i##1 = Adding<V>::start(s1), r##i##2 = Adding<V>::start(s2);
     LV50_COLOURS(LV50_X)
 #undef LV50_X
     for (ptrdiff_t j = 0; j < k; j += 2, w += ptrdiff_t(2) * N * NV) {
@@ -118,9 +134,9 @@ template <class V, int NV> void mulColours(const int16_t* a, int k, const int16_
 #undef LV50_X
     }
 #define LV50_X(i)                                                                                                     \
-    V::storeI(c + ptrdiff_t(k) * i, r##i##0);                                                                          \
-    if constexpr (NV > 1) V::storeI(c + ptrdiff_t(k) * i + N, r##i##1);                                                \
-    if constexpr (NV > 2) V::storeI(c + ptrdiff_t(k) * i + 2 * N, r##i##2);
+    V::storeI(c + ptrdiff_t(k) * i, Adding<V>::end(r##i##0)); \
+    if constexpr (NV > 1) V::storeI(c + ptrdiff_t(k) * i + N, Adding<V>::end(r##i##1)); \
+    if constexpr (NV > 2) V::storeI(c + ptrdiff_t(k) * i + 2 * N, Adding<V>::end(r##i##2));
     LV50_COLOURS(LV50_X)
 #undef LV50_X
 #undef LV50_COLOURS
@@ -253,8 +269,7 @@ template <class V, class A, class Wt> void gemm1(const A* a, int groups, const W
     for (int o = 0; o < n; o += 8 * N, w += band * (8 / NV), c += 8 * N) {
 #define LV50_X(i)                                                                                                     \
     const Wt* const w##i = w + band * (i / NV) + ptrdiff_t(step) * N * (i % NV);                                       \
-    I r##i = V::zeroI();                                                                                               \
-    if constexpr (byte) r##i = V::loadI(off + o + N * i);
+    auto r##i = Adding<V, byte>::start(byte ? V::loadI(off + o + N * i) : V::zeroI());
         LV50_EIGHT(LV50_X)
 #undef LV50_X
         for (ptrdiff_t j = 0; j < groups; ++j) {
@@ -268,7 +283,7 @@ template <class V, class A, class Wt> void gemm1(const A* a, int groups, const W
             LV50_EIGHT(LV50_X)
 #undef LV50_X
         }
-#define LV50_X(i) V::storeI(c + N * i, r##i);
+#define LV50_X(i) V::storeI(c + N * i, Adding<V, byte>::end(r##i));
         LV50_EIGHT(LV50_X)
 #undef LV50_X
     }
@@ -404,9 +419,13 @@ template <class V, class Get, class Bias> Lin pack8(int n, int k, Get&& get, Bia
             if constexpr (V::BYTES) l.w8[size_t(j) * size_t(k) + size_t(i / 4) * size_t(4 * width) + size_t((o - j) * 4 + i % 4)] = int8_t(v);
             else l.w[size_t(j) * size_t(k) + size_t(i / 2) * size_t(2 * width) + size_t((o - j) * 2 + i % 2)] = int16_t(v);
         }
-        if constexpr (V::BYTES) l.off[size_t(o)] = -128 * sum;
+        if constexpr (V::BYTES) l.off[size_t(o)] = -lift<V>() * sum;
     }
     return l;
+}
+// 8ビットの層の、整数の内積 y（m×n）。bytes：128 を足したバイトの入力（行の間隔は入力の数）
+template <class V> void productBytes(const Lin& l, int m, const uint8_t* bytes, int32_t* y) {
+    gemmB<V>(m, bytes, ptrdiff_t(l.quads) * 4, l.quads, l.w8.data(), l.off.data(), l.n, y, l.n);
 }
 // 整数の内積 y（m×n）。8ビットの層では q（±127 の16ビット、行の間隔は入力の数）をその場でバイトに詰め直すので、q は壊れる。
 template <class V> void product(const Lin& l, int m, int16_t* q, ptrdiff_t qs, int32_t* y) {
@@ -415,7 +434,7 @@ template <class V> void product(const Lin& l, int m, int16_t* q, ptrdiff_t qs, i
             const int k = l.quads * 4;
             uint8_t* const bytes = reinterpret_cast<uint8_t*>(q);
             for (int r = 0; r < m; ++r) V::narrow(q + qs * r, bytes + ptrdiff_t(k) * r, k);
-            return gemmB<V>(m, bytes, k, l.quads, l.w8.data(), l.off.data(), l.n, y, l.n);
+            return productBytes<V>(l, m, bytes, y);
         }
     gemmI<V>(m, q, qs, l.pairs, l.w.data(), l.n, y, l.n);
 }
@@ -767,6 +786,8 @@ template <class V, class R, class C> struct Wino {
     }
 };
 
+#include "net/lnet_blocks.h"
+
 // ---- 本体 ---------------------------------------------------------------------------------------------------------
 
 template <class V> class Body final : public Engine {
@@ -783,8 +804,122 @@ private:
         Norm n1, n2;
         Lin qkv, out, wide, back;
     };
+    // 手の口が8ビットの時の、置き先を読む面の1個：dpbusd のある組では、積に入れる形（128 を足したバイト）のまま持つ
+    using Face8 = std::conditional_t<V::BYTES, uint8_t, int16_t>;
+    static constexpr int SHARED_BOARDS = 8192, SHARED_SIDES = 8192;
+    struct SideKey {
+        uint64_t board[KEY];
+        int8_t col[W][COLN];
+        uint8_t seat;
+    };
+    struct ColumnPool {
+        struct alignas(64) Slot {
+            std::atomic<unsigned> pins{0};
+            std::atomic<bool> building{false};
+            SideKey key{};
+            uint64_t age = 0;
+            float* data = nullptr;
+            uint8_t lane = 0;
+        };
+        struct Release {
+            void operator()(Slot* s) const { s->pins.fetch_sub(1, std::memory_order_release); }
+        };
+        using Owner = std::unique_ptr<Slot, Release>;
+        struct alignas(64) Set {
+            std::mutex lock;
+            Slot* slots = nullptr;
+            uint64_t clock = 0;
+            crew::SharedStore::Counts count{};
+        };
+        static constexpr int sets = SHARED_SIDES / 4;
+        std::unique_ptr<Set[]> index = std::make_unique<Set[]>(sets);
+        std::unique_ptr<Slot[]> slots;
+        Buf<float> data;
+        size_t stride, ways;
+
+        ColumnPool(size_t width, size_t count)
+            : slots(std::make_unique<Slot[]>(sets * count)), data(sets * count * width, false),
+              stride(width), ways(count) {
+            for (size_t i = 0; i < sets; ++i)
+                index[i].slots = slots.get() + i * ways;
+            for (size_t i = 0; i < sets * ways; ++i)
+                slots[i].data = data.data() + i * stride;
+        }
+
+        Slot* acquire(const SideKey& key, uint64_t hash, bool& hit) {
+            Set& set = index[hash & (sets - 1)];
+            std::unique_lock lock(set.lock);
+            ++set.count.asked;
+            Slot* free = nullptr;
+            for (size_t j = 0; j < ways; ++j) {
+                Slot& slot = set.slots[j];
+                if (slot.age && !std::memcmp(&slot.key, &key, sizeof key)) {
+                    if (slot.building.load(std::memory_order_acquire)) {
+                        if (!slot.pins.load(std::memory_order_acquire)) {
+                            free = &slot;
+                            break;
+                        }
+                        lock.unlock();
+                        for (int i = 0; i < 4096; ++i) {
+                            if (!slot.building.load(std::memory_order_acquire)) break;
+                            crew::relax();
+                        }
+                        lock.lock();
+                        if (!slot.building.load(std::memory_order_acquire) &&
+                            !std::memcmp(&slot.key, &key, sizeof key)) {
+                            slot.pins.fetch_add(1, std::memory_order_relaxed);
+                            slot.age = ++set.clock;
+                            ++set.count.found;
+                            hit = true;
+                            return &slot;
+                        }
+                        ++set.count.twice;
+                        return nullptr;
+                    }
+                    slot.pins.fetch_add(1, std::memory_order_relaxed);
+                    slot.age = ++set.clock;
+                    ++set.count.found;
+                    lock.unlock();
+                    hit = true;
+                    return &slot;
+                }
+                if (!slot.pins.load(std::memory_order_acquire) && (!free || slot.age < free->age))
+                    free = &slot;
+            }
+            if (!free) return nullptr;
+            std::memcpy(&free->key, &key, sizeof key);
+            free->age = ++set.clock;
+            free->lane = 0;
+            free->pins.store(1, std::memory_order_relaxed);
+            free->building.store(true, std::memory_order_relaxed);
+            return free;
+        }
+
+        crew::SharedStore::Counts counts() const {
+            crew::SharedStore::Counts total{};
+            for (int i = 0; i < sets; ++i) {
+                std::lock_guard lock(index[i].lock);
+                const auto& c = index[i].count;
+                total.asked += c.asked;
+                total.found += c.found;
+                total.twice += c.twice;
+            }
+            return total;
+        }
+
+        int64_t filled() const {
+            int64_t count = 0;
+            for (int i = 0; i < sets; ++i) {
+                std::lock_guard lock(index[i].lock);
+                for (size_t j = 0; j < ways; ++j) count += index[i].slots[j].age != 0;
+            }
+            return count * int64_t(sizeof(SideKey) + stride * sizeof(float) + 1);
+        }
+    };
+
     struct Ctx {
         Scratch s;
+        BlockRoom room; // in place of s, when the trunk is computed by Blocked
         Buf<float> x, y, h, n, a, b, c;
         Buf<int16_t> q, side, flat; // side・flat：盤1枚の面（列ごと・段ごとの並び）
         Buf<int32_t> sum;
@@ -792,18 +927,24 @@ private:
         Buf<uint64_t> key;
         Buf<uint32_t> used;
         Buf<float> cols, unit;
-        Buf<int16_t> face; // 手の口が16ビットの時だけ（8ビットの時は face8 だけを読む）
+        Buf<int16_t> face; // 手の口が16ビットの時だけ（8ビットの時は face8 だけを読む）。4色で同じ重みの幹の時は、どちらも持たない（tone・tone8 から読む）
         Buf<float> unit8; // 手の口が8ビットの時の、置き先を読む面（±127）とその刻み
-        Buf<int16_t> face8;
-        // 4色で同じ重みの幹の時：盤だけで決まる色の番号で計算した幹の答え（面とその刻み）。鍵もその番号の盤
+        Buf<Face8> face8;
+        // 4色で同じ重みの幹の時：盤だけで決まる色の番号で計算した幹の答え（面 [段×W＋列][面] とその刻み）。鍵もその番号の盤
         Buf<uint64_t> toneKey;
         Buf<uint32_t> toneUsed;
         Buf<float> toneUnit, toneUnit8;
-        Buf<int16_t> tone, tone8;
+        Buf<int16_t> tone;
+        std::vector<crew::SharedStore::Face> faces;
+        int16_t* toneAtSlot(size_t i, size_t size) {
+            return faces.empty() ? &tone[i * size] : faces[i].get();
+        }
+        Buf<Face8> tone8;
         // 骨格の欄は、色の番号を入れ替えても同じ値（一番の塊を選ぶ決まりは 点・連鎖数・太い段・上に載っている数 だけで、出す数もその4つと塊の数だけ）。
         // だから盤の分は幹の答えと一緒に、置き方の分は「盤だけの番号の盤と組・置ける手」を鍵に覚える
         Buf<int8_t> toneBone;           // [盤][bone::BONE_SIDE]
         Buf<uint64_t> toneOf;           // 置き場ごとの、盤だけの番号の盤の鍵 [置き場][KEY]
+        Buf<int> toneAt;                // 置き場ごとの、上の鍵の幹の答えがある所（ほかの盤に替わっている事がある）
         Buf<uint8_t> toneMap;           // 置き場ごとの、いまの色 → 盤だけの番号 [置き場][8]
         // 盤だけの番号の盤ごとに、前に列のトークンを作った時の色の番号（[盤][4]。0：まだ）と、その時の面と重みの整数の内積 [盤][列][幅]
         Buf<uint8_t> toneCols;
@@ -835,11 +976,22 @@ private:
         std::vector<Bones> bones;
         // 覚えた列の答え（席ごとの形）：鍵、古さ、中身、手の口の列の分があるか
         Buf<uint8_t> sideKey, sideLane;
-        Buf<uint32_t> sideUsed;
+        Buf<uint32_t> sideUsed, sideTag, knownTag, cellTag, moveTag;
         Buf<float> sideData;
+        struct Projection {
+            int8_t col[W][COLN]{};
+            float unit = 0;
+            bool valid = false;
+        };
+        std::vector<Projection> projected;
+        Buf<int32_t> projection;
+        std::vector<typename ColumnPool::Owner> held;
+        bool compact = false;
         uint32_t sideNow = 0;
         uint32_t now = 0;
         Counts counts;
+        int sets = 0, sideSets = 0; // 盤・列の答えの覚えの、組の数（Body の Memory から、作る時に決める）
+        int knownMost = 0, placedMost = 0; // 下の known と、byCell・byMove の数（同じ）
         // 覚えた答え：入力が1バイトも違わない時だけ使う
         struct Known {
             bool have = false;
@@ -849,41 +1001,43 @@ private:
         std::vector<Known> known;
         int64_t reused = 0;
     };
-    static constexpr size_t KNOWN = 4096;
+    static constexpr int KNOWN = 4096;
     static constexpr size_t TONE_MOVES = 4096; // 盤だけの番号で覚える、置き方の骨格の数
     static constexpr int PLACED = 512;         // 覚える、手の口の内積の数（置き先の分・置き方の欄の分のそれぞれ。幅128で、合わせて約12MB）
     // 列の答えに入る物の全部（重みと命令の組は置き場ごと）：盤（幹に入る 14×W マスを6で切った物）、その席の col の欄、席。
     // 組・予告・時刻・帯・骨格は状況の印の行と手の口の置き方の欄にだけ入る。
-    struct SideKey {
-        uint64_t board[KEY];
-        int8_t col[W][COLN];
-        uint8_t seat;
-    };
     struct Use {
-        float* data = nullptr; // 覚えの中身：[段][列][鍵と値 2d]・[列][d]・[列][2d]
+        float* data = nullptr; // Packed rows and scales precede the column features.
         uint8_t* lane = nullptr;
         int at = -1;
         bool hit = false;
-        bool fresh = false; // 共有の覚えにも無かった：計算の後で入れる
+        typename ColumnPool::Slot* block = nullptr;
+        bool fresh = false;
     };
-    static size_t mixOf(const Feat& f) {
-        constexpr int LANES = 8, WORDS = int(sizeof(Feat) / 8);
+    template <class Input> static uint64_t mixOf(const Input& f) {
+        constexpr int LANES = 8, WORDS = int(sizeof(f) / 8);
         uint64_t w[WORDS + 1]{}, h[LANES]{1, 2, 3, 4, 5, 6, 7, 8};
         std::memcpy(w, &f, sizeof f);
         for (int i = 0; i < WORDS + 1; ++i) h[i % LANES] = (h[i % LANES] ^ w[i]) * 0x9E3779B97F4A7C15ull, h[i % LANES] ^= h[i % LANES] >> 29;
         uint64_t all = 0;
         for (const uint64_t x : h) all = (all ^ x) * 0xD6E8FEB86659FD93ull, all ^= all >> 32;
-        return size_t(all) & (KNOWN - 1);
+        return all;
     }
 
     const int ch, cp, blocks, d, heads, hd, hp, ffn; // cp：面を32の倍数に。hp：頭1つの幅を16の倍数に
-    int sets = 0, sideSets = 0, sideWays = 0;
-    size_t sideSize = 0; // 列の答え1件の float の数
+    struct Memory {
+        int sets = 0, sideSets = 0, known = KNOWN, placed = PLACED;
+    };
+    Memory alone, together; // スレッドごとの覚えの大きさ：ふだんと、全員で共有する覚えもある間
+    int sets = 0, sideSets = 0, sideWays = 0; // sets・sideSets：alone と同じ数（0：覚えない）
+    size_t sideSize = 0, kvSize = 0; // 列の答え1件の float の数、うち鍵と値の分
     const bool byte, bytePolicy; // 8ビットの層：注意の層、手の口の隠れ層
+    const bool kv8; // Use packed column keys and values.
     const float vscale;
     float ph2b, vh2b;
     Buf<float> base, spread; // 入り口の表：何も無い盤の答え（位置の表込み） [マス][面]、隣の色の違い [9][7][面]
-    std::vector<Conv> conv;
+    std::vector<Conv> conv; // none when the trunk is computed by blocked
+    BlockTrunk blocked;
     Lin col, fw0, fw2, st0, st2, vh0;
     Buf<int16_t> colOf[4]; // 4色で同じ重みの幹の時：col の整数の重みのうち、色 a+1 の面の分だけ [帯][入力の組][出力][2]
     std::vector<Layer> layer;
@@ -902,13 +1056,14 @@ private:
     float pbb = 0;
 
     // 全部のスレッドで共有する覚え（share を呼んだ後だけ）。スレッドごとの覚えが外れた時に見る
-    static constexpr int SHARED_BOARDS = 8192, SHARED_SIDES = 8192;
-    std::unique_ptr<crew::SharedStore> boards, columns; // 盤の幹、席ごとの列の答え
-    std::atomic<crew::SharedStore*> lent{nullptr}, lentColumns{nullptr};
+    std::unique_ptr<crew::SharedStore> boards;
+    std::unique_ptr<ColumnPool> columns;
+    std::atomic<crew::SharedStore*> lent{nullptr};
+    std::atomic<ColumnPool*> lentColumns{nullptr};
 
     // スレッドごとの置き場の棚。計算する間（共有の覚えに触る間も）は、自分の番号の棚の錠を持つ。ほかのスレッドは別の棚を使うので、待ち合わない。
     struct alignas(64) Shelf {
-        std::mutex lock;
+        mutable std::mutex lock;
         std::unique_ptr<Ctx> ctx;
         uint64_t user = 0; // 最後に使ったスレッドの通し番号
     };
@@ -936,21 +1091,34 @@ private:
 public:
     Body(const Raw& r, const Options& o)
         : ch(int(r.head.ch)), cp(up(ch, 32)), blocks(int(r.head.blocks)), d(int(r.head.d)), heads(int(r.head.heads)), hd(d / heads), hp(up(hd, 16)), ffn(int(r.head.ffn)),
-          byte(o.int8), bytePolicy(o.int8Policy), vscale(r.head.vscale), ph2b(r.ph2.b[0]), vh2b(r.vh2.b[0]), eye(r.eye), boned(r.bone), side(int(r.side)), planes(colourPlanes(r)) {
+          byte(o.int8), bytePolicy(o.int8Policy), kv8(o.int8 && r.keysFit()), vscale(r.head.vscale), ph2b(r.ph2.b[0]), vh2b(r.vh2.b[0]), eye(r.eye), boned(r.bone), side(int(r.side)), planes(colourPlanes(r)) {
         for (sets = o.remember > 0 ? 1 : 0; sets && sets * 2 * WAYS <= o.remember;) sets *= 2;
+        kvSize = size_t(side) * W * 2 * size_t(d);
+        if (kv8) kvSize = packedSize(side) / sizeof(float) + size_t(up(side * W * 2, 16));
+        sideSize = kvSize + size_t(W) * size_t(d) * (1 + 2);
 #ifndef LV50_SIDE_PROBE
         if (side && sets && o.rememberSide > 0) {
             sideWays = std::min(WAYS, std::max(o.rememberSide, 2)); // 同じ局面の2つの席が同時に入る
             for (sideSets = 1; sideSets * 2 * WAYS <= o.rememberSide;) sideSets *= 2;
-            sideSize = size_t(W) * size_t(d) * size_t(2 * side + 1 + 2);
         }
 #endif
+        alone = together = {sets, sideSets};
+        while (o.rememberShared > 0 && together.sets > 1 && together.sets * WAYS > o.rememberShared) together.sets /= 2;
+        while (o.rememberSideShared > 0 && together.sideSets > 1 && together.sideSets * WAYS > o.rememberSideShared) together.sideSets /= 2;
+        const auto fewer = [](int most, int wanted) { return wanted > 0 ? int(std::bit_floor(unsigned(std::clamp(wanted, WAYS, most)))) : most; };
+        together.known = fewer(KNOWN, o.knownShared), together.placed = fewer(PLACED, o.placedShared);
         entry(r);
         conv.resize(r.body.size());
         for (size_t i = 0; i < conv.size(); ++i) {
             Tile::pack(conv[i], r.body[i].w.data(), r.body[i].b.data(), ch, cp);
             if (planes) Tile::split(conv[i], planes, cp);
         }
+        if constexpr (BLOCKED<V>)
+            if (Blocked<V>::fits(conv, cp)) {
+                blocked = Blocked<V>::pack(conv);
+                conv.clear(), conv.shrink_to_fit();
+                base = Blocked<V>::ordered(base), spread = Blocked<V>::ordered(spread);
+            }
         col = pack<V>(d, H * cp, [&](int out, int in) { return in % cp < ch ? r.col.w[size_t(out) * size_t(ch * H) + size_t(in % cp * H + in / cp)] : 0.0f; },
                       [&](int out) { return r.col.b[size_t(out)]; });
         if (planes % 2 == 0)
@@ -986,30 +1154,75 @@ public:
         const std::lock_guard<std::mutex> g(mine.lock);
         mine.user = me.serial; // （前のスレッドが残した置き場は、そのまま使う）
         if (!mine.ctx) mine.ctx = left(me.number);
-        if (!mine.ctx) mine.ctx = fresh();
+        if (!mine.ctx) mine.ctx = fresh(memoryNow());
+        else if (const Memory now = memoryNow(); mine.ctx->sets > now.sets ||
+                 mine.ctx->sideSets > now.sideSets || mine.ctx->knownMost > now.known ||
+                 mine.ctx->placedMost > now.placed || (planes && mine.ctx->faces.empty() && lent.load())) {
+            const Counts was = mine.ctx->counts;
+            mine.ctx.reset(), mine.ctx = fresh(now), mine.ctx->counts = was;
+        }
         Loan c{mine.ctx};
         for (int i = 0; i < n; ++i) {
             if (sight || !sets) {
                 one(*c, in[i], out[i], sight ? sight + i : nullptr);
                 continue;
             }
-            if (c->known.empty()) c->known.resize(KNOWN);
-            typename Ctx::Known& k = c->known[mixOf(in[i])];
-            if (k.have && !std::memcmp(&k.in, &in[i], sizeof(Feat))) {
+            if (c->known.empty()) {
+                c->knownTag.make(size_t(c->knownMost));
+                c->known.resize(size_t(c->knownMost));
+            }
+            const uint64_t hash = mixOf(in[i]);
+            const size_t slot = size_t(hash) & (c->known.size() - 1);
+            typename Ctx::Known& k = c->known[slot];
+            if (c->knownTag[slot] == uint32_t(hash >> 32) && k.have && !std::memcmp(&k.in, &in[i], sizeof(Feat))) {
                 out[i] = k.out, ++c->counts.evals, ++c->reused;
                 continue;
             }
             one(*c, in[i], out[i], nullptr);
+            c->knownTag[slot] = uint32_t(hash >> 32);
             k.have = true, k.in = in[i], k.out = out[i];
         }
         V::done();
         c.whole = true;
     }
-#ifdef LV50_LEND_PROBE
     int workspaces() const override {
-        return int(std::count_if(shelves.begin(), shelves.end(), [](const Shelf& s) { return s.ctx != nullptr; }));
+        return int(std::count_if(shelves.begin(), shelves.end(), [](const Shelf& s) {
+            const std::unique_lock<std::mutex> g(s.lock, std::try_to_lock);
+            return !g || s.ctx; // （錠が取れない棚は、計算に使っている）
+        }));
     }
-#endif
+    int64_t sharedBytes() const override {
+        std::lock_guard<std::mutex> g(lock);
+        return (boards ? boards->filled() : 0) + (columns ? columns->filled() : 0);
+    }
+    void reclaim() override { releaseIdle(0); }
+    void leave() override { releaseIdle(crew::ThreadNumber::mine().serial); }
+    void releaseIdle(uint64_t leaving) {
+        std::unique_ptr<crew::SharedStore> oldBoards;
+        std::unique_ptr<ColumnPool> oldColumns;
+        std::array<std::unique_ptr<Ctx>, crew::ThreadNumber::MOST> gone;
+        const std::lock_guard<std::mutex> g(lock);
+        std::array<std::unique_lock<std::mutex>, crew::ThreadNumber::MOST> held;
+        bool idle = true;
+        for (size_t i = 0; i < shelves.size(); ++i) {
+            Shelf& s = shelves[i];
+            held[i] = std::unique_lock<std::mutex>(s.lock, std::try_to_lock);
+            if (!held[i] || (s.ctx && s.user != leaving && s.user == crew::ThreadNumber::at(int(i)))) {
+                idle = false;
+                continue;
+            }
+            if (!s.ctx) continue;
+            add(total, s.ctx->counts);
+            s.ctx->held.clear();
+            gone[i] = std::move(s.ctx);
+        }
+        if (idle) {
+            lent.store(nullptr, std::memory_order_release);
+            lentColumns.store(nullptr, std::memory_order_release);
+            oldBoards = std::move(boards);
+            oldColumns = std::move(columns);
+        }
+    }
     Counts counts() override {
         std::lock_guard<std::mutex> g(lock);
         Counts all = total;
@@ -1020,18 +1233,27 @@ public:
         return all;
     }
 
-    void share(int) override {
+    void share(int threads) override {
         std::lock_guard<std::mutex> g(lock);
         if (!sets) return;
         if (!boards) {
-            boards = std::make_unique<crew::SharedStore>(SHARED_BOARDS, KEY * sizeof(uint64_t), (planes && boned ? size_t(bone::BONE_SIDE) : 0) + sizeof(float) * (1 + (planes ? 0 : size_t(W) * size_t(d))) + sizeof(int16_t) * size_t(CELLS) * size_t(cp) + (bytePolicy ? sizeof(float) + sizeof(int16_t) * size_t(CELLS) * size_t(cp) : 0));
+            const size_t cells = size_t(CELLS) * size_t(cp);
+            size_t bytes = sizeof(float) + (planes ? 0 : sizeof(float) * size_t(W) * size_t(d));
+            if (planes && boned) bytes += size_t(bone::BONE_SIDE);
+            if (bytePolicy) bytes += sizeof(float) + sizeof(Face8) * cells;
+            if (!planes && !bytePolicy) bytes += sizeof(int16_t) * cells;
+            boards = std::make_unique<crew::SharedStore>(SHARED_BOARDS, KEY * sizeof(uint64_t), bytes,
+                                                         planes ? sizeof(int16_t) * cells : 0);
             lent.store(boards.get(), std::memory_order_release);
         }
         if (!sideSets || columns) return;
 #ifdef LV50_COLUMNS_PROBE
         LV50_COLUMNS_PROBE();
 #endif
-        columns = std::make_unique<crew::SharedStore>(SHARED_SIDES, sizeof(SideKey), sideSize * sizeof(float) + 1); // 中身と、手の口の列の分があるか
+        const size_t local = size_t(together.sideSets) * size_t(sideWays);
+        const size_t demand = size_t(std::max(1, threads)) * local;
+        const size_t ways = demand > 2 * SHARED_SIDES ? 8 : demand > SHARED_SIDES ? 6 : 4;
+        columns = std::make_unique<ColumnPool>(sideSize, ways);
         lentColumns.store(columns.get(), std::memory_order_release);
     }
     std::optional<crew::SharedStore::Counts> shared() const override {
@@ -1159,8 +1381,9 @@ private:
 
     // ---- スレッドごとの置き場 ----
     struct Big final : Stripped {
+        std::unique_ptr<crew::SharedStore> boards;
+        std::unique_ptr<ColumnPool> columns;
         std::vector<std::unique_ptr<Ctx>> ctx;
-        std::unique_ptr<crew::SharedStore> boards, columns;
     };
     struct Loan { // 使っている置き場。計算が例外で終わった時は、書きかけなので捨てる
         std::unique_ptr<Ctx>& ctx;
@@ -1182,33 +1405,46 @@ private:
         }
         return nullptr;
     }
-    std::unique_ptr<Ctx> fresh() const {
+    Memory memoryNow() const { return lent.load(std::memory_order_acquire) ? together : alone; }
+    std::unique_ptr<Ctx> fresh(const Memory& memory) const {
         auto c = std::make_unique<Ctx>();
-        Tile::size(c->s, cp);
-        const size_t D = size_t(d), board = size_t(CELLS) * size_t(cp), n = size_t(std::max(sets * WAYS, 2));
+        c->sets = memory.sets, c->sideSets = memory.sideSets, c->knownMost = memory.known, c->placedMost = memory.placed;
+        if (!blocked.convs) Tile::size(c->s, cp);
+        else if constexpr (BLOCKED<V>) Blocked<V>::size(c->room);
+        const size_t D = size_t(d), board = size_t(CELLS) * size_t(cp), n = size_t(std::max(memory.sets * WAYS, 2));
         c->x.make(board), c->y.make(board), c->side.make(board), c->flat.make(board);
         c->h.make(T * D), c->n.make(T * D);
         const size_t most = size_t(std::max({3 * d, ffn, 2 * cp, 128})) * PLACEMENTS;
         c->a.make(most), c->b.make(most), c->c.make(most), c->q.make(most), c->sum.make(most);
         c->key.make(n * KEY), c->used.make(n), c->unit.make(n);
         c->cols.make(n * W * D, false);
-        if (bytePolicy) c->unit8.make(n), c->face8.make(n * board, false);
-        else c->face.make(n * board, false);
+        if (bytePolicy) c->unit8.make(n);
+        if (!planes) bytePolicy ? c->face8.make(n * board, false) : c->face.make(n * board, false);
         if (planes) {
-            c->toneKey.make(n * KEY), c->toneUsed.make(n), c->toneUnit.make(n), c->tone.make(n * board, false);
+            c->toneKey.make(n * KEY), c->toneUsed.make(n), c->toneUnit.make(n);
+            if (lent.load(std::memory_order_acquire)) c->faces.resize(n);
+            else c->tone.make(n * board, false);
             if (bytePolicy) c->toneUnit8.make(n), c->tone8.make(n * board, false);
             if (sets && planes % 2 == 0) c->toneCols.make(n * 4), c->toneSum.make(n * W * D, false);
-            if (boned) c->toneBone.make(n * size_t(bone::BONE_SIDE)), c->toneOf.make(n * KEY), c->toneMap.make(n * 8), c->moves.resize(sets ? TONE_MOVES : 0);
+            c->toneOf.make(n * KEY), c->toneAt.make(n), c->toneMap.make(n * 8);
+            if (boned) c->toneBone.make(n * size_t(bone::BONE_SIDE)), c->moves.resize(sets ? TONE_MOVES : 0);
         }
         if (boned) c->bones.resize(n);
         if (sets) {
-            const size_t m = size_t(PLACED) * size_t(PLACEMENTS) * D;
-            c->byCell.resize(size_t(PLACED)), c->byMove.resize(size_t(PLACED)), c->cellSum.make(m, false), c->moveSum.make(m, false);
+            const size_t m = size_t(memory.placed) * size_t(PLACEMENTS) * D;
+            c->cellTag.make(size_t(memory.placed)), c->moveTag.make(size_t(memory.placed));
+            c->byCell.resize(size_t(memory.placed)), c->byMove.resize(size_t(memory.placed)), c->cellSum.make(m, false), c->moveSum.make(m, false);
         }
         if (sideSets) {
-            const size_t m = size_t(sideSets * sideWays);
-            c->sideKey.make(m * sizeof(SideKey)), c->sideUsed.make(m), c->sideLane.make(m), c->sideData.make(m * sideSize, false);
-        }
+            const size_t m = size_t(memory.sideSets * sideWays);
+            c->compact = lentColumns.load(std::memory_order_acquire) != nullptr;
+            c->held.resize(m);
+            c->projected.resize(std::bit_floor(std::min<size_t>(64, m)));
+            c->projection.make(c->projected.size() * W * D, false);
+            c->sideKey.make(m * sizeof(SideKey)), c->sideUsed.make(m), c->sideLane.make(m);
+            c->sideData.make((c->compact ? 2 : m) * sideSize, false);
+            c->sideTag.make(m);
+        } else if (kv8) c->sideData.make(2 * sideSize, false);
         return c;
     }
     static void add(Counts& to, const Counts& x) {
@@ -1226,10 +1462,13 @@ private:
         if (sets) {
             uint64_t h = 0;
             for (const uint64_t k : key) h = (h ^ k) * 0x9E3779B97F4A7C15ull, h ^= h >> 32;
-            const int first = int(h & uint64_t(sets - 1)) * WAYS;
+            const int first = int(h & uint64_t(c.sets - 1)) * WAYS;
             at = -1;
             for (int i = first; i < first + WAYS; ++i) {
-                if (std::memcmp(&c.key[size_t(i) * KEY], key, sizeof key) == 0) return ++c.counts.hits, c.used[size_t(i)] = ++c.now, i;
+                if (std::memcmp(&c.key[size_t(i) * KEY], key, sizeof key) == 0) {
+                    if (planes && toneStays(c, i)) c.toneUsed[size_t(c.toneAt[size_t(i)])] = ++c.now; // （手の口が、また読む事がある）
+                    return ++c.counts.hits, c.used[size_t(i)] = ++c.now, i;
+                }
                 if (i != keep && (at < 0 || c.used[size_t(i)] < c.used[size_t(at)])) at = i;
             }
             std::memcpy(&c.key[size_t(at) * KEY], key, sizeof key);
@@ -1242,52 +1481,58 @@ private:
         }
         if (planes) return repaint(c, b, at), at;
         crew::SharedStore* const store = lent.load(std::memory_order_acquire);
-        const size_t part[3] = {sizeof(float), size_t(W) * size_t(d) * sizeof(float), size_t(CELLS) * size_t(cp) * sizeof(int16_t)}; // 刻み・列の値・面
+        const size_t part[3] = {sizeof(float), size_t(W) * size_t(d) * sizeof(float),
+                                bytePolicy ? 0 : size_t(CELLS) * size_t(cp) * sizeof(int16_t)};
+        const size_t part8 = size_t(CELLS) * size_t(cp) * sizeof(Face8);
         if (store && store->get(key, [&](const unsigned char* p) {
                 std::memcpy(&c.unit[size_t(at)], p, part[0]), std::memcpy(&c.cols[size_t(at) * size_t(W) * size_t(d)], p + part[0], part[1]);
                 if (!bytePolicy) std::memcpy(&c.face[size_t(at) * size_t(CELLS) * size_t(cp)], p + part[0] + part[1], part[2]);
-                else std::memcpy(&c.unit8[size_t(at)], p + part[0] + part[1] + part[2], part[0]), std::memcpy(&c.face8[size_t(at) * size_t(CELLS) * size_t(cp)], p + 2 * part[0] + part[1] + part[2], part[2]);
+                else std::memcpy(&c.unit8[size_t(at)], p + part[0] + part[1] + part[2], part[0]), std::memcpy(&c.face8[size_t(at) * size_t(CELLS) * size_t(cp)], p + 2 * part[0] + part[1] + part[2], part8);
             }))
             return at;
         const float* x = trunk(c, b);
         int16_t* const face = faceOf(c, at);
         const float unit = c.unit[size_t(at)] = quant<V>(x, 0, 1, CELLS * cp, c.flat.data(), 0);
         byColumn(c.flat.data(), face), columnsOf(c, at);
-        if (bytePolicy) c.unit8[size_t(at)] = quant<V>(x, 0, 1, CELLS * cp, c.flat.data(), 0, QBYTE), byColumn(c.flat.data(), &c.face8[size_t(at) * size_t(CELLS) * size_t(cp)]);
+        if (bytePolicy) c.unit8[size_t(at)] = quantFace(c, x, reinterpret_cast<Face8*>(c.flat.data())), byColumn(reinterpret_cast<const Face8*>(c.flat.data()), &c.face8[size_t(at) * size_t(CELLS) * size_t(cp)]);
         if (store)
             store->put(key, [&](unsigned char* p) {
                 std::memcpy(p, &unit, part[0]), std::memcpy(p + part[0], &c.cols[size_t(at) * size_t(W) * size_t(d)], part[1]);
-                std::memcpy(p + part[0] + part[1], face, part[2]);
-                if (bytePolicy) std::memcpy(p + part[0] + part[1] + part[2], &c.unit8[size_t(at)], part[0]), std::memcpy(p + 2 * part[0] + part[1] + part[2], &c.face8[size_t(at) * size_t(CELLS) * size_t(cp)], part[2]);
+                if (!bytePolicy) std::memcpy(p + part[0] + part[1], face, part[2]);
+                if (bytePolicy) std::memcpy(p + part[0] + part[1] + part[2], &c.unit8[size_t(at)], part[0]), std::memcpy(p + 2 * part[0] + part[1] + part[2], &c.face8[size_t(at) * size_t(CELLS) * size_t(cp)], part8);
             });
         return at;
     }
-    // 置き場 at の、16ビットの面（列ごとの並び）を書く所。手の口が8ビットなら、列の値を作る間だけ要る
-    int16_t* faceOf(Ctx& c, int at) const { return bytePolicy ? c.side.data() : &c.face[size_t(at) * size_t(CELLS) * size_t(cp)]; }
-    void byColumn(const int16_t* from, int16_t* into) const { // 段ごとの並び → 列ごとの並び
-        for (int i = 0; i < H; ++i)
-            for (int k = 0; k < W; ++k, from += cp) std::memcpy(into + size_t(k * H + i) * size_t(cp), from, size_t(cp) * sizeof(int16_t));
+    // 置き場 at の、16ビットの面（列ごとの並び）を書く所。手の口が読まない時は、列の値を作る間だけ要る
+    int16_t* faceOf(Ctx& c, int at) const { return bytePolicy || planes ? c.side.data() : &c.face[size_t(at) * size_t(CELLS) * size_t(cp)]; }
+    // 盤1枚の幹の答え x（段ごとの並び）を ±127 にして into に書き、刻みを返す。into は c.flat の上でもよい
+    float quantFace(Ctx& c, const float* x, Face8* into) const {
+        if constexpr (!V::BYTES) return quant<V>(x, 0, 1, CELLS * cp, into, 0, QBYTE);
+        else {
+            const float unit = quant<V>(x, 0, 1, CELLS * cp, c.flat.data(), 0, QBYTE);
+            V::narrow(c.flat.data(), into, CELLS * cp);
+            return unit;
+        }
     }
-    // 並べ替えと byColumn を1回で：色 a の面は、盤だけの番号 to[a] の塊にある
-    void turn(const int16_t* from, int16_t* into, const uint8_t (&to)[7]) const {
-        const int k = planes, rest = cp - 4 * k;
-        const int at[4] = {(to[1] - 1) * k, (to[2] - 1) * k, (to[3] - 1) * k, (to[4] - 1) * k};
+    template <class T> void byColumn(const T* from, T* into) const { // 段ごとの並び → 列ごとの並び
+        for (int i = 0; i < H; ++i)
+            for (int k = 0; k < W; ++k, from += cp) std::memcpy(into + size_t(k * H + i) * size_t(cp), from, size_t(cp) * sizeof(T));
+    }
+    // 4色で同じ重みの幹の、1マスの面を、いまの色の番号の順へ：色 a の面は、盤だけの番号 to[a] の塊にある
+    template <class T> LV50_INLINE void recolour(const T* from, T* into, const uint8_t* to) const {
+        const int k = planes;
         if (k == 12 && cp == 64) { // 普段の幅：16個ずつ写し、はみ出した4個は次の塊で上書きする（読む側も 36＋16 までで、マスの外へ出ない）
-            constexpr size_t PART = 16 * sizeof(int16_t);
-            for (int i = 0; i < H; ++i)
-                for (int x = 0; x < W; ++x, from += 64) {
-                    int16_t* const o = into + size_t(x * H + i) * 64;
-                    std::memcpy(o, from + at[0], PART), std::memcpy(o + 12, from + at[1], PART), std::memcpy(o + 24, from + at[2], PART), std::memcpy(o + 36, from + at[3], PART);
-                    std::memcpy(o + 48, from + 48, PART);
-                }
+            for (int a = 0; a < 4; ++a) std::memcpy(into + a * 12, from + (to[a + 1] - 1) * 12, 16 * sizeof(T));
+            std::memcpy(into + 48, from + 48, 16 * sizeof(T));
             return;
         }
+        for (int a = 0; a < 4; ++a) std::memcpy(into + a * k, from + (to[a + 1] - 1) * k, size_t(k) * sizeof(T));
+        std::memcpy(into + 4 * k, from + 4 * k, size_t(cp - 4 * k) * sizeof(T));
+    }
+    // 上の並べ替えと byColumn を、盤1枚に1回で
+    template <class T> void turn(const T* from, T* into, const uint8_t (&to)[7]) const {
         for (int i = 0; i < H; ++i)
-            for (int x = 0; x < W; ++x, from += cp) {
-                int16_t* const o = into + size_t(x * H + i) * size_t(cp);
-                for (int a = 0; a < 4; ++a) std::memcpy(o + a * k, from + at[a], size_t(k) * sizeof(int16_t));
-                std::memcpy(o + 4 * k, from + 4 * k, size_t(rest) * sizeof(int16_t));
-            }
+            for (int x = 0; x < W; ++x, from += cp) recolour(from, into + size_t(x * H + i) * size_t(cp), to);
     }
     // 置き場 at の面から、列のトークンに足す値を作る。
     void columnsOf(Ctx& c, int at) const {
@@ -1301,7 +1546,7 @@ private:
         int changed = 0;
         for (int a = 0; a < 4; ++a) changed += was[a] != to[a + 1];
         if (!was[0] || changed == 4) {
-            if (bytePolicy) turn(tone, faceOf(c, at), to);
+            turn(tone, faceOf(c, at), to);
             gemmI<V>(W, faceOf(c, at), ptrdiff_t(H) * cp, col.pairs, col.w.data(), d, sum, d);
         } else if (changed) {
             int16_t* const more = c.flat.data(); // [列][段][面]：替わった後の塊 − 前の塊
@@ -1324,67 +1569,75 @@ private:
     // 4色で同じ重みの幹：盤だけで決まる色の番号（下の段から見て、初めて出た順）で幹を計算して覚え、色の面の塊をいまの番号の順へ並べ替えて置き場 at に入れる。
     // いまの番号は手の組に出る順なので、同じ盤でも手が替わると別の番号になる。いつもこの番号で計算するので、覚えの有無で答えは変わらない。
     void repaint(Ctx& c, const uint8_t (&b)[14 * W], int at) const {
-        uint8_t to[7]{0, 0, 0, 0, 0, 5, 6}, plain[14 * W]{};
+        uint8_t to[7]{0, 0, 0, 0, 0, 5, 6};
         int seen = 0;
         for (int i = CELLS; i-- > 0;)
             if (const int v = b[i]; v >= 1 && v <= 4 && !to[v]) to[v] = uint8_t(++seen);
         for (int v = 1; v <= 4; ++v)
             if (!to[v]) to[v] = uint8_t(++seen); // 盤に無い色どうしは、どの順でも面が同じ値になる
         uint64_t key[KEY]{};
-        for (int i = 0; i < CELLS; ++i) plain[i] = to[std::min<int>(b[i], 6)], key[i / 21] |= uint64_t(plain[i]) << (i % 21 * 3);
+        for (int i = 0; i < CELLS; ++i) key[i / 21] |= uint64_t(to[std::min<int>(b[i], 6)]) << (i % 21 * 3);
         key[0] |= 1ull << 63;
+        const int slot_ = toneSlot(c, key, at);
+        std::memcpy(&c.toneOf[size_t(at) * KEY], key, sizeof key), std::memcpy(&c.toneMap[size_t(at) * 8], to, sizeof to), c.toneAt[size_t(at)] = slot_;
+        const int16_t* const tone = c.toneAtSlot(size_t(slot_), size_t(CELLS) * size_t(cp));
+        c.unit[size_t(at)] = c.toneUnit[size_t(slot_)];
+        if (bytePolicy) c.unit8[size_t(at)] = c.toneUnit8[size_t(slot_)];
+        if (boned) std::memcpy(c.bones[size_t(at)].side, &c.toneBone[size_t(slot_) * size_t(bone::BONE_SIDE)], size_t(bone::BONE_SIDE));
+        if (c.toneCols.n) columnsBy(c, at, slot_, tone, to);
+        else turn(tone, faceOf(c, at), to), columnsOf(c, at);
+    }
+    // 置き場 at の盤の、盤だけの番号での幹の答えが、覚えた所にまだあるか
+    bool toneStays(const Ctx& c, int at) const { return !std::memcmp(&c.toneKey[size_t(c.toneAt[size_t(at)]) * KEY], &c.toneOf[size_t(at) * KEY], KEY * sizeof(uint64_t)); }
+    // 盤だけの番号の盤 key の、幹の答えの場所。無ければ計算して覚える。own：何も覚えない時に使う場所
+    int toneSlot(Ctx& c, const uint64_t (&key)[KEY], int own) const {
         const size_t size = size_t(CELLS) * size_t(cp);
-        int slot_ = 0;
+        int slot_ = own;
         bool hit = false;
         if (sets) {
             uint64_t h = 0;
             for (const uint64_t k : key) h = (h ^ k) * 0x9E3779B97F4A7C15ull, h ^= h >> 32;
-            const int first = int(h & uint64_t(sets - 1)) * WAYS;
+            const int first = int(h & uint64_t(c.sets - 1)) * WAYS;
             slot_ = first;
             for (int i = first; i < first + WAYS && !hit; ++i) {
                 hit = std::memcmp(&c.toneKey[size_t(i) * KEY], key, sizeof key) == 0;
                 if (hit || c.toneUsed[size_t(i)] < c.toneUsed[size_t(slot_)]) slot_ = i;
             }
-            std::memcpy(&c.toneKey[size_t(slot_) * KEY], key, sizeof key);
             c.toneUsed[size_t(slot_)] = ++c.now;
         }
-        int16_t *const tone = &c.tone[size_t(slot_) * size], *const tone8 = bytePolicy ? &c.tone8[size_t(slot_) * size] : nullptr;
+        if (hit) return slot_;
+        std::memcpy(&c.toneKey[size_t(slot_) * KEY], key, sizeof key);
+        auto* owner = c.faces.empty() ? nullptr : &c.faces[size_t(slot_)];
+        Face8* const tone8 = bytePolicy ? &c.tone8[size_t(slot_) * size] : nullptr;
         float *const unit = &c.toneUnit[size_t(slot_)], *const unit8 = bytePolicy ? &c.toneUnit8[size_t(slot_)] : nullptr;
         int8_t* const mine = boned ? &c.toneBone[size_t(slot_) * size_t(bone::BONE_SIDE)] : nullptr;
-        const bool keepSum = c.toneCols.n != 0;
-        if (!hit) {
-            if (keepSum) c.toneCols[size_t(slot_) * 4] = 0;
-            crew::SharedStore* const store = lent.load(std::memory_order_acquire);
-            const size_t one = sizeof(float), face = size * sizeof(int16_t), last = (one + face) * (tone8 ? 2 : 1); // last：骨格の始まり
-            if (!store || !store->get(key, [&](const unsigned char* p) {
-                    std::memcpy(unit, p, one), std::memcpy(tone, p + one, face);
-                    if (tone8) std::memcpy(unit8, p + one + face, one), std::memcpy(tone8, p + 2 * one + face, face);
-                    if (mine) std::memcpy(mine, p + last, size_t(bone::BONE_SIDE));
-                })) {
-                const float* x = trunk(c, plain);
-                *unit = quant<V>(x, 0, 1, CELLS * cp, tone, 0);
-                if (tone8) *unit8 = quant<V>(x, 0, 1, CELLS * cp, tone8, 0, QBYTE);
-                if (mine) {
-                    int8_t made[bone::BONE_SIDE];
-                    bone::makeSide(plain, made), std::memcpy(mine, made, sizeof made);
-                }
-                if (store)
-                    store->put(key, [&](unsigned char* p) {
-                        std::memcpy(p, unit, one), std::memcpy(p + one, tone, face);
-                        if (tone8) std::memcpy(p + one + face, unit8, one), std::memcpy(p + 2 * one + face, tone8, face);
-                        if (mine) std::memcpy(p + last, mine, size_t(bone::BONE_SIDE));
-                    });
-            }
-        }
-        if (!keepSum || !bytePolicy) turn(tone, faceOf(c, at), to); // （手の口が8ビットなら、この面は列のトークンにしか要らない）
-        c.unit[size_t(at)] = *unit;
-        if (tone8) turn(tone8, &c.face8[size_t(at) * size], to), c.unit8[size_t(at)] = *unit8;
+        if (c.toneCols.n) c.toneCols[size_t(slot_) * 4] = 0;
+        auto* const store = owner ? lent.load(std::memory_order_acquire) : nullptr;
+        const size_t one = sizeof(float), face8 = size * sizeof(Face8), last = one + (tone8 ? one + face8 : 0);
+        if (store && store->get(key, [&](const unsigned char* p) {
+                std::memcpy(unit, p, one);
+                if (tone8) std::memcpy(unit8, p + one, one), std::memcpy(tone8, p + 2 * one, face8);
+                if (mine) std::memcpy(mine, p + last, size_t(bone::BONE_SIDE));
+            }, owner))
+            return slot_;
+        if (owner) owner->reset(new int16_t[size]);
+        int16_t* const tone = c.toneAtSlot(size_t(slot_), size);
+        uint8_t plain[14 * W]{};
+        for (int i = 0; i < CELLS; ++i) plain[i] = uint8_t(key[i / 21] >> (i % 21 * 3) & 7);
+        const float* x = trunk(c, plain);
+        *unit = quant<V>(x, 0, 1, CELLS * cp, tone, 0);
+        if (tone8) *unit8 = quantFace(c, x, tone8);
         if (mine) {
-            std::memcpy(c.bones[size_t(at)].side, mine, size_t(bone::BONE_SIDE));
-            std::memcpy(&c.toneOf[size_t(at) * KEY], key, sizeof key), std::memcpy(&c.toneMap[size_t(at) * 8], to, sizeof to);
+            int8_t made[bone::BONE_SIDE];
+            bone::makeSide(plain, made), std::memcpy(mine, made, sizeof made);
         }
-        if (keepSum) columnsBy(c, at, slot_, tone, to);
-        else columnsOf(c, at);
+        if (store)
+            store->put(key, [&](unsigned char* p) {
+                std::memcpy(p, unit, one);
+                if (tone8) std::memcpy(p + one, unit8, one), std::memcpy(p + 2 * one, tone8, face8);
+                if (mine) std::memcpy(p + last, mine, size_t(bone::BONE_SIDE));
+            }, owner);
+        return slot_;
     }
     const float* trunk(Ctx& c, const uint8_t (&b)[14 * W]) const {
         ++c.counts.trunks;
@@ -1400,6 +1653,15 @@ private:
             }
         const F zero = V::set(0.0f);
         for (int i = 0; i < CELLS * cp; i += V::N) V::store(x + i, V::max(V::load(x + i), zero));
+        if constexpr (BLOCKED<V>)
+            if (blocked.convs) {
+                float most = Blocked<V>::largest(x);
+                for (int k = 0; k < blocks; ++k) {
+                    most = Blocked<V>::run(blocked, 2 * k, x, most, nullptr, y, c.room);
+                    most = Blocked<V>::run(blocked, 2 * k + 1, y, most, x, x, c.room);
+                }
+                return Blocked<V>::plain(x, y), y;
+            }
         for (int k = 0; k < blocks; ++k) {
             Tile::run(conv[size_t(k) * 2], x, nullptr, y, c.s, cp);
             Tile::run(conv[size_t(k) * 2 + 1], y, x, x, c.s, cp);
@@ -1440,38 +1702,91 @@ private:
         static_assert(sizeof(SideKey) % 8 == 0);
         std::memcpy(word, &k, sizeof k);
         for (const uint64_t w : word) h = (h ^ w) * 0x9E3779B97F4A7C15ull, h ^= h >> 32;
-        const int first = int(h & uint64_t(sideSets - 1)) * sideWays;
+        const int first = int(h & uint64_t(c.sideSets - 1)) * sideWays;
         Use u;
         ++c.counts.sides;
         for (int i = first; i < first + sideWays; ++i) {
-            if (!std::memcmp(&c.sideKey[size_t(i) * sizeof k], &k, sizeof k)) {
+            if (c.sideTag[size_t(i)] == uint32_t(h >> 32) &&
+                !std::memcmp(&c.sideKey[size_t(i) * sizeof k], &k, sizeof k)) {
                 u.at = i, u.hit = true, ++c.counts.sideHits;
                 break;
             }
             if (i != keep && (u.at < 0 || c.sideUsed[size_t(i)] < c.sideUsed[size_t(u.at)])) u.at = i;
         }
+        if (!u.hit) c.sideTag[size_t(u.at)] = uint32_t(h >> 32);
         if (!u.hit) std::memcpy(&c.sideKey[size_t(u.at) * sizeof k], &k, sizeof k), c.sideLane[size_t(u.at)] = 0;
         c.sideUsed[size_t(u.at)] = ++c.sideNow;
-        u.data = &c.sideData[size_t(u.at) * sideSize], u.lane = &c.sideLane[size_t(u.at)];
-        const size_t used = sideUse(s);
-        if (crew::SharedStore* const store = u.hit ? nullptr : lentColumns.load(std::memory_order_acquire)) {
-            u.hit = store->get(&k, [&](const unsigned char* p) { std::memcpy(u.data, p, used * sizeof(float)), *u.lane = p[sideSize * sizeof(float)]; });
-            u.fresh = !u.hit;
+        const size_t at = size_t(u.at), used = sideUse(s);
+        auto& owner = c.held[at];
+        if (!u.hit) {
+            owner.reset();
+            if (auto* store = lentColumns.load(std::memory_order_acquire)) {
+                owner.reset(store->acquire(k, h, u.hit));
+                u.fresh = owner && !u.hit;
+                if (!owner && c.compact) c.sideKey[at * sizeof k + offsetof(SideKey, seat)] = 255;
+            }
         }
+        u.block = owner.get();
+        u.data = owner ? owner->data : &c.sideData[(c.compact ? size_t(s) : at) * sideSize];
+        u.lane = owner ? &owner->lane : &c.sideLane[at];
         if (u.hit)
             for (size_t i = 0; i < used; i += 16) prefetch(u.data + i);
         return u;
     }
     // 席 s の中身のうち使う分。手の口の列の分（最後の [列][2d]）は自分の席だけが使う（席は鍵に入っているので、混ざらない）
     size_t sideUse(int s) const { return sideSize - (s ? size_t(W) * 2 * size_t(d) : 0); }
-    void sideLend(Ctx& c, const Use& u, int s) const { // 計算し終えた列の答えを、共有の覚えへ
-        if (!u.fresh) return;
-        lentColumns.load(std::memory_order_acquire)->put(&c.sideKey[size_t(u.at) * sizeof(SideKey)], [&](unsigned char* p) {
-            std::memcpy(p, u.data, sideUse(s) * sizeof(float)), p[sideSize * sizeof(float)] = *u.lane;
-        });
+    static void publish(const Use& u) {
+        if (u.fresh) u.block->building.store(false, std::memory_order_release);
     }
-    float* sideRows(const Use& u) const { return u.data + size_t(side) * W * 2 * size_t(d); }   // 列の行 [列][d]
+    float* sideRows(const Use& u) const { return u.data + kvSize; }                           // 列の行 [列][d]
     float* sideLanes(const Use& u) const { return sideRows(u) + size_t(W) * size_t(d); }      // 手の口の列の分 [列][2d]
+    // Store the first two layers as signed words and the rest as signed bytes.
+    // Each column has separate key and value scales after the packed rows.
+    size_t packedSize(int layers) const {
+        return (size_t(layers) + size_t(std::min(layers, 2))) * W * 2 * size_t(d);
+    }
+    int8_t* bytesOf(const Use& u, int depth) const {
+        return reinterpret_cast<int8_t*>(u.data) + packedSize(depth);
+    }
+    float* stepsOf(const Use& u, int depth) const {
+        return u.data + packedSize(side) / sizeof(float) + ptrdiff_t(depth) * W * 2;
+    }
+    void keepBytes(const Use& u, int depth, const float* from, ptrdiff_t row, int16_t* q) const {
+        int8_t* to = bytesOf(u, depth);
+        float* step = stepsOf(u, depth);
+        for (int j = 0; j < W; ++j, from += row)
+            for (int part = 0; part < 2; ++part) {
+                if (depth < 2) {
+                    *step++ = quant<V>(from + part * d, 0, 1, d, q, 0, 32767);
+                    std::memcpy(to, q, size_t(d) * sizeof(int16_t));
+                    to += 2 * d;
+                } else {
+                    *step++ = quant<V>(from + part * d, 0, 1, d, q, 0, QBYTE);
+                    for (int i = 0; i < d; i += 2 * V::N) V::storeB(to + i, V::loadI(q + i));
+                    to += d;
+                }
+            }
+    }
+    template <int Width> static LV50_INLINE F readKV(const int8_t* p, int i) {
+        if constexpr (Width == 1) return V::loadB(p + i);
+        p += 2 * i;
+#if LV50_X64
+        if constexpr (V::N == 4) {
+            const auto x = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(p));
+            return V::toFloat(_mm_cvtepi16_epi32(x));
+        } else if constexpr (V::N == 8) {
+            const auto x = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p));
+            return V::toFloat(_mm256_cvtepi16_epi32(x));
+        } else {
+            const auto x = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p));
+            return V::toFloat(_mm512_cvtepi16_epi32(x));
+        }
+#else
+        int16x4_t x;
+        std::memcpy(&x, p, sizeof x);
+        return V::toFloat(vmovl_s16(x));
+#endif
+    }
 
     // ---- 1局面 ----
     static constexpr float RAW = 1.0f / RAW_ONE;
@@ -1483,16 +1798,26 @@ private:
         int16_t* q = c.q.data();
         Use use[2];
         if (sideSets) use[0] = sideFind(c, f, 0, me, -1), use[1] = sideFind(c, f, 1, rival, use[0].at);
+        else if (kv8) use[0].data = c.sideData.data(), use[1].data = use[0].data + sideSize;
         const bool have[2] = {use[0].hit, use[1].hit};
+        Kept kept;
+        if (sets && f.legal) { // their places are far away: they come while the layers are computed
+            kept.cell = placed(c, c.byCell, f, me, false, kept.cells), kept.move = placed(c, c.byMove, f, me, true, kept.moves);
+            const size_t n = size_t(std::popcount(f.legal)) * D;
+            const int32_t *const x = &c.cellSum[kept.cell * size_t(PLACEMENTS) * D], *const y = &c.moveSum[kept.move * size_t(PLACEMENTS) * D];
+            for (size_t i = 0; i < n; i += 16) prefetch(x + i), prefetch(y + i);
+        }
         const bool last = sideSets && side == int(layer.size()); // 全部の段が席ごと：最後の行と手の口の列の分まで覚える
         {
             constexpr int CN = COLN + COLN % 2;
-            for (int i = 0; i < 2 * W; ++i)
-                for (int j = 0; j < COLN; ++j) q[i * CN + j] = f.col[i / W][i % W][j];
-            if constexpr (COLN % 2)
-                for (int i = 0; i < 2 * W; ++i) q[i * CN + COLN] = 0;
-            for (int s = 0; s < 2; ++s)
-                if (!have[s]) apply<V>(fw0, W, q + s * W * CN, CN, RAW, a + s * W * D, d, c.sum.data());
+            const auto project = [&](int seat) {
+                for (int i = 0; i < W; ++i) {
+                    for (int j = 0; j < COLN; ++j) q[i * CN + j] = f.col[seat][i][j];
+                    if constexpr (COLN % 2) q[i * CN + COLN] = 0;
+                }
+                apply<V>(fw0, W, q, CN, RAW, a + seat * W * D, d, c.sum.data());
+                gelu<V>(a + seat * W * D, W * d);
+            };
             for (int s = 0; s < 2; ++s)
                 for (int j = 0; j < SIDEN; ++j) q[s * SIDEN + j] = f.side[s][j];
             for (int j = 0; j < GLOBN; ++j) q[2 * SIDEN + j] = f.glob[j];
@@ -1505,8 +1830,6 @@ private:
                 apply<V, true>(bs, 1, q, 0, RAW, s, 0, c.sum.data());
             }
             for (int i = 0; i < SLOTS; ++i) addTo<V>(s, &slot[size_t(i * 7 + std::min<int>(i < BAND * 2 ? f.band[i / 2][i % 2] : f.opPairs[i / 2 - BAND][i % 2], 6)) * D], d);
-            for (int s = 0; s < 2; ++s)
-                if (!have[s]) gelu<V>(a + s * W * D, W * d);
             gelu<V>(s, d);
             for (int s = 0; s < 2; ++s) // 覚えていた席の列の行は、どの段も読まない（最後に覚えから写す）
                 if (!have[s]) {
@@ -1514,9 +1837,27 @@ private:
                     addTo<V>(h + s * W * D, &c.cols[size_t(s ? rival : me) * W * D], W * d);
                 }
             std::memcpy(h + 2 * W * D, tok.data() + 2 * W * D, D * sizeof(float));
-            for (int from = 0, m = side ? W : 2 * W; from < 2 * W; from += m) // 席ごとの形では、刻みも席ごと
-                if (!side || !have[from / W])
-                    apply<V, true>(fw2, m, q + from * D, d, quant<V>(a + from * D, d, m, d, q + from * D, d), h + from * D, d, c.sum.data());
+            // Only the integer product and its scale precede the seat-specific addition.
+            if (!sideSets) {
+                project(0), project(1);
+                for (int from = 0, m = side ? W : 2 * W; from < 2 * W; from += m) {
+                    const float unit = quant<V>(a + from * D, d, m, d, q, d);
+                    apply<V, true>(fw2, m, q, d, unit, h + from * D, d, c.sum.data());
+                }
+            } else for (int seat = 0; seat < 2; ++seat) {
+                if (have[seat]) continue;
+                const size_t at = size_t(mixOf(f.col[seat])) & (c.projected.size() - 1);
+                auto& item = c.projected[at];
+                int32_t* sum = &c.projection[at * W * D];
+                if (!item.valid || std::memcmp(item.col, f.col[seat], sizeof item.col)) {
+                    project(seat);
+                    item.unit = quant<V>(a + seat * W * D, d, W, d, q, d);
+                    gemmI<V>(W, q, d, fw2.pairs, fw2.w.data(), d, sum, d);
+                    std::memcpy(item.col, f.col[seat], sizeof item.col);
+                    item.valid = true;
+                }
+                finish<V, true>(fw2, W, item.unit, h + seat * W * D, d, sum);
+            }
             apply<V, true>(st2, 1, q, 0, quant<V>(s, 0, 1, d, q, 0), h + 2 * W * D, 0, c.sum.data());
         }
         for (int i = 0; i < int(layer.size()); ++i) {
@@ -1546,23 +1887,44 @@ private:
         }
         value(c, out);
         if (sight) fire(c, *sight);
-        moves(c, f, me, out, last ? &use[0] : nullptr);
-        sideLend(c, use[0], 0), sideLend(c, use[1], 1);
+        moves(c, f, me, out, last ? &use[0] : nullptr, kept);
+        publish(use[0]), publish(use[1]);
     }
     // apart：席ごとの段。自分の列・相手の列は同じ席の列だけを見る。状況の印は全部を見る
     // 状況の行の問いだけの注意の頭（b の状況の行に書く）。鍵と値は、列は2席の覚えから、状況は今の行から読む。
-    // 足す順と丸めは attend の13行の道と同じ（問いが状況の行の列には「見ない組」が無い）。hd は 16 の倍数の時だけ。
-    void stateHeads(Ctx& c, const Use (&sides)[2], int depth) const {
+    // 足す順と丸めは attend の13行の道と同じ（問いが状況の行の列には「見ない組」が無い。kv8 の時はこの道だけを使う）。hd は 16 の倍数の時だけ。
+    template <int Width> void stateHeads(Ctx& c, const Use (&sides)[2], int depth) const {
         static_assert(W == 6 && T == 13);
         constexpr int TN = up(T, V::N);
         const ptrdiff_t row = 3 * ptrdiff_t(d);
         const float* const mine = c.a.data() + size_t(2 * W) * size_t(row);
         float* const b = c.b.data() + size_t(2 * W) * size_t(d);
         const F root = V::set(1.0f / std::sqrt(float(hd)));
-        const float* const kv[2] = {sides[0].data + size_t(depth) * W * 2 * size_t(d), sides[1].data + size_t(depth) * W * 2 * size_t(d)};
+        const float* kv[2]{};
+        const int8_t* bytes[2]{};
+        const float* steps[2]{};
+        for (int s = 0; s < 2; ++s) {
+            if constexpr (Width == 0) kv[s] = sides[s].data + size_t(depth) * W * 2 * size_t(d);
+            else {
+                bytes[s] = bytesOf(sides[s], depth);
+                steps[s] = stepsOf(sides[s], depth);
+            }
+        }
         for (int k = 0; k < heads; ++k) {
             alignas(64) float score[TN];
-            dots13<V>(mine + k * hd, kv[0] + k * hd, kv[1] + k * hd, 2 * ptrdiff_t(d), mine + d + k * hd, hd, score);
+            const float* const query = mine + k * hd;
+            if constexpr (Width == 0)
+                dots13<V>(query, kv[0] + k * hd, kv[1] + k * hd, 2 * ptrdiff_t(d), query + d, hd, score);
+            else {
+                for (int j = 0; j < 2 * W; ++j) {
+                    const int8_t* key = bytes[j / W] + ptrdiff_t(j % W) * 2 * d * Width;
+                    const float dotKey = sum16<V>(hd, [&](int i, F x) {
+                        return V::fma(V::load(query + i), readKV<Width>(key, k * hd + i), x);
+                    });
+                    score[j] = dotKey * steps[j / W][j % W * 2];
+                }
+                score[2 * W] = dot<V>(query, query + d, hd);
+            }
             float top = score[0];
             for (int j = 1; j < T; ++j) top = std::max(top, score[j]);
             for (int j = T; j < TN; ++j) score[j] = top;
@@ -1571,8 +1933,23 @@ private:
             for (int j = 0; j < T; ++j) sum += score[j];
             const float u = 1.0f / sum;
             for (int j = 0; j < T; ++j) score[j] *= u;
-            for (int s = 0; s < 2; ++s) gemmF<V>(1, score + s * W, 1, 1, W, kv[s] + d + k * hd, 2 * d, hd, b + k * hd, d);
-            gemmF<V>(1, score + 2 * W, 1, 1, 1, mine + 2 * d + k * hd, row, hd, b + k * hd, d);
+            if constexpr (Width == 0) {
+                for (int s = 0; s < 2; ++s) gemmF<V>(1, score + s * W, 1, 1, W, kv[s] + d + k * hd, 2 * d, hd, b + k * hd, d);
+                gemmF<V>(1, score + 2 * W, 1, 1, 1, mine + 2 * d + k * hd, row, hd, b + k * hd, d);
+                continue;
+            }
+            F share[2 * W];
+            for (int j = 0; j < 2 * W; ++j) share[j] = V::set(score[j] * steps[j / W][j % W * 2 + 1]);
+            const F own = V::set(score[2 * W]);
+            for (int i = 0; i < hd; i += V::N) {
+                F x = V::mul(own, V::load(query + 2 * d + i));
+                for (int s = 0; s < 2; ++s)
+                    for (int j = 0; j < W; ++j) {
+                        const int8_t* val = bytes[s] + (ptrdiff_t(j) * 2 + 1) * d * Width;
+                        x = V::fma(share[s * W + j], readKV<Width>(val, k * hd + i), x);
+                    }
+                V::store(b + k * hd + i, x);
+            }
         }
     }
     // 席 s の列の問いだけの注意の頭（b のその6行に足す）。見るのは同じ席の6つの鍵だけなので、13×13 の表は作らない。
@@ -1623,6 +2000,10 @@ private:
         if (apart)
             for (int s = 0; s < 2; ++s) {
                 if (!sides[s].data) continue;
+                if (kv8) {
+                    if (!sides[s].hit) keepBytes(sides[s], depth, a + s * W * row + d, row, q);
+                    continue;
+                }
                 float* kv = sides[s].data + size_t(depth) * W * 2 * size_t(d);
                 for (int r = s * W; r < (s + 1) * W; ++r, kv += 2 * d) {
                     if (!sides[s].hit) std::memcpy(kv, a + r * row + d, size_t(2 * d) * sizeof(float));
@@ -1636,11 +2017,15 @@ private:
         constexpr int TP = up(T, 16), P = V::N * V::NV;
         const F root = V::set(1.0f / std::sqrt(float(hd)));
         float *turned = c.c.data(), *score = turned + TP * hp, *seen = score + T * TP, *part = seen + T * hp;
-        std::memset(b, 0, size_t(T) * size_t(d) * sizeof(float));
+        if (hd == hp) each([&](int from, int rows) {
+            std::memset(b + from * d, 0, size_t(rows) * size_t(d) * sizeof(float));
+        });
         if (direct) {
             for (int s = 0; s < 2; ++s)
                 if (!skip[s]) columnHeads(c, s);
-            stateHeads(c, sides, depth);
+            if (!kv8) stateHeads<0>(c, sides, depth);
+            else if (depth < 2) stateHeads<2>(c, sides, depth);
+            else stateHeads<1>(c, sides, depth);
         }
         for (int k = direct ? heads : 0; k < heads; ++k) {
             const float *query = a + k * hd, *key = query + d, *val = key + d;
@@ -1727,6 +2112,10 @@ private:
                     else out.level[s][t] = x;
                 }
     }
+    struct Kept { // where the products of the move head stand, and whether they are known
+        size_t cell = 0, move = 0;
+        bool cells = false, moves = false;
+    };
     // 手の口の内積の覚え list の番号。moves：置き方の欄も比べる。無ければ、いちばん前に使った所を空けて know を偽にする（呼んだ側が計算して入れる）
     size_t placed(Ctx& c, std::vector<typename Ctx::Placed>& list, const Feat& f, int me, bool moves, bool& know) const {
         uint64_t key[KEY + 1], h = 0;
@@ -1742,20 +2131,24 @@ private:
             }
             for (const uint64_t x : g) h = (h ^ x) * 0xD6E8FEB86659FD93ull, h ^= h >> 32;
         }
-        const size_t first = (size_t(h) & size_t(PLACED / WAYS - 1)) * size_t(WAYS);
+        const size_t first = (size_t(h) & (list.size() / size_t(WAYS) - 1)) * size_t(WAYS);
         size_t at = first;
         for (size_t i = first; i < first + size_t(WAYS); ++i) {
             typename Ctx::Placed& x = list[i];
-            if (!std::memcmp(x.key, key, sizeof key) && !std::memcmp(x.cell, f.cell, sizeof x.cell) && (!moves || !std::memcmp(x.move, f.move, sizeof x.move))) return know = true, x.used = ++c.placedNow, i;
+            if ((moves ? c.moveTag : c.cellTag)[i] == uint32_t(h >> 32) &&
+                !std::memcmp(x.key, key, sizeof key) && !std::memcmp(x.cell, f.cell, sizeof x.cell) &&
+                (!moves || !std::memcmp(x.move, f.move, sizeof x.move)))
+                return know = true, x.used = ++c.placedNow, i;
             if (x.used < list[at].used) at = i;
         }
+        (moves ? c.moveTag : c.cellTag)[at] = uint32_t(h >> 32);
         typename Ctx::Placed& x = list[at];
         std::memcpy(x.key, key, sizeof key), std::memcpy(x.cell, f.cell, sizeof x.cell), x.used = ++c.placedNow;
         if (moves) std::memcpy(x.move, f.move, sizeof x.move);
         return at;
     }
     // mine：自分の列の覚え（全部の段が席ごとの時だけ）
-    void moves(Ctx& c, const Feat& f, int me, Eval& out, const Use* mine) const {
+    void moves(Ctx& c, const Feat& f, int me, Eval& out, const Use* mine, const Kept& kept_) const {
         const size_t D = size_t(d);
         out.eye = eye;
         if (eye) std::fill(std::begin(out.build), std::end(out.build), 0.0f);
@@ -1777,10 +2170,11 @@ private:
             if (!kept) unit = quant<V>(c.n.data(), d, W, d, q, d, limit);
             whole_unit = quant<V>(c.n.data() + 2 * W * D, d, 1, d, q + 2 * W * D, d, limit);
         }
-        if (mine) lane = sideLanes(*mine); // 覚えの場所に書き、そこから直に読む
+        const bool writable = mine && (!mine->block || mine->fresh);
+        if (kept || writable) lane = sideLanes(*mine);
         if (!kept) {
             run<V>(own, W, q, d, unit, lane, 2 * ptrdiff_t(d), y);
-            if (mine) *mine->lane = 1;
+            if (writable) *mine->lane = 1;
         }
 #ifdef LV50_SIDE_PROBE
         probeLane.assign(lane, lane + 2 * W * D);
@@ -1790,9 +2184,9 @@ private:
         // 置き方の欄・置き先の2マスの面からの、整数の内積
         int32_t *byMove = y, *byCell = y + size_t(PLACEMENTS) * D;
         float single = 0, *moveUnit = &single;
-        bool cells = false, rows = false; // 覚えている
+        const bool cells = kept_.cells, rows = kept_.moves; // 覚えている
         if (sets) {
-            const size_t at = placed(c, c.byCell, f, me, false, cells), to = placed(c, c.byMove, f, me, true, rows);
+            const size_t at = kept_.cell, to = kept_.move;
             byCell = &c.cellSum[at * size_t(PLACEMENTS) * D], byMove = &c.moveSum[to * size_t(PLACEMENTS) * D], moveUnit = &c.byMove[to].unit;
         }
         if (!rows) {
@@ -1814,13 +2208,35 @@ private:
             product<V>(fm, count, q, d, byMove);
         }
         if (!cells) {
-            const int16_t* face = &(bytePolicy ? c.face8 : c.face)[size_t(me) * size_t(CELLS) * size_t(cp)];
-            for (int i = 0; i < count; ++i)
-                for (int s = 0; s < 2; ++s) {
-                    const uint8_t* p = f.cell[id[i]] + 2 * s;
-                    std::memcpy(q + (2 * i + s) * cp, face + (std::min<int>(p[1], W - 1) * H + 13 - std::min<int>(p[0], 13)) * cp, size_t(cp) * sizeof(int16_t));
+            int from = me;
+            if (planes && (from = c.toneAt[size_t(me)], !toneStays(c, me))) {
+                uint64_t key[KEY];
+                std::memcpy(key, &c.toneOf[size_t(me) * KEY], sizeof key), from = c.toneAt[size_t(me)] = toneSlot(c, key, me);
+            }
+            const size_t size = size_t(CELLS) * size_t(cp);
+            const auto gather = [&](const auto* face, auto* into) {
+                for (int i = 0; i < count; ++i)
+                    for (int s = 0; s < 2; ++s, into += cp) {
+                        const uint8_t* p = f.cell[id[i]] + 2 * s;
+                        const int column = std::min<int>(p[1], W - 1), row = 13 - std::min<int>(p[0], 13);
+                        if (planes) recolour(face + (row * W + column) * cp, into, &c.toneMap[size_t(me) * 8]);
+                        else std::memcpy(into, face + (column * H + row) * cp, size_t(cp) * sizeof *into);
+                    }
+            };
+            if (!bytePolicy) {
+                gather(planes ? c.toneAtSlot(size_t(from), size) : &c.face[size_t(from) * size], q);
+                product<V>(cell, count, q, 2 * ptrdiff_t(cp), byCell);
+            } else {
+                const auto* face = &(planes ? c.tone8 : c.face8)[size_t(from) * size];
+                if constexpr (V::BYTES) {
+                    auto* bytes = reinterpret_cast<uint8_t*>(q);
+                    gather(face, bytes);
+                    productBytes<V>(cell, count, bytes, byCell);
+                } else {
+                    gather(face, q);
+                    product<V>(cell, count, q, 2 * ptrdiff_t(cp), byCell);
                 }
-            product<V>(cell, count, q, 2 * ptrdiff_t(cp), byCell);
+            }
         }
         const float cellUnit = bytePolicy ? c.unit8[size_t(me)] : c.unit[size_t(me)];
         const F u0 = V::set(*moveUnit), u1 = V::set(cellUnit);

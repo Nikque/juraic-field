@@ -30,6 +30,26 @@ constexpr int CLEAR_H = 12; // rows that connect and clear
 constexpr uint16_t COLUMN_12 = 0x0FFF; // visible rows of one column
 constexpr uint16_t COLUMN_13 = 0x1FFF; // rows a piece can rest in
 
+// The bits of a word: how many are set, the place of the lowest (of a word that is not zero), and how many places the
+// word takes. JURAIC_WIDE (the one file made with the AVX-512 instructions, ai/build_wide.cpp): by the instructions
+// themselves, as a function of the library made there could come to be called by the rest of the program.
+namespace detail {
+#ifdef JURAIC_WIDE
+inline int ones(uint64_t v) { return int(_mm_popcnt_u64(v)); }
+inline int lowest(uint64_t v) { return int(_tzcnt_u64(v)); }
+inline int places(unsigned v) { return 32 - int(_lzcnt_u32(v)); }
+#else
+template <class T> inline int ones(T v) { return std::popcount(v); }
+#if defined(_MSC_VER) && defined(_M_X64) && !defined(__clang__) && !defined(_M_ARM64EC) && JURAIC_SSE
+// For nonzero words, TZCNT gives the same index on processors that decode it as BSF.
+template <class T> inline int lowest(T v) { return int(_tzcnt_u64(v)); }
+#else
+template <class T> inline int lowest(T v) { return std::countr_zero(v); }
+#endif
+inline int places(unsigned v) { return int(std::bit_width(v)); }
+#endif
+} // namespace detail
+
 #if JURAIC_SSE
 
 struct FieldBits {
@@ -65,11 +85,15 @@ struct FieldBits {
     bool get(int x, int y) const { return (column(x) >> y) & 1; }
     // Bit x is set when column x holds a cell of the set.
     unsigned columnsUsed() const {
+#if defined(JURAIC_WIDE) && !defined(JURAIC_WIDE2)
+        return _mm_test_epi16_mask(v, v) & 0x3Fu;
+#else
         // (two bits a lane say that it is empty; the even ones of the others are pushed together)
         unsigned used = ~unsigned(_mm_movemask_epi8(_mm_cmpeq_epi16(v, _mm_setzero_si128()))) & 0x555;
         used = (used | used >> 1) & 0x333;
         used = (used | used >> 2) & 0x0F0F;
         return (used | used >> 4) & 0x3F;
+#endif
     }
 
     uint64_t low() const { return uint64_t(_mm_cvtsi128_si64(v)); }                      // columns 0..3
@@ -84,7 +108,7 @@ struct FieldBits {
     bool disjoint(FieldBits o) const { return _mm_testz_si128(v, o.v) != 0; }
     // True when every cell of this set is also in o.
     bool subsetOf(FieldBits o) const { return _mm_testc_si128(o.v, v) != 0; }
-    int count() const { return std::popcount(low()) + std::popcount(high()); }
+    int count() const { return detail::ones(low()) + detail::ones(high()); }
     bool operator==(FieldBits o) const {
         return _mm_movemask_epi8(_mm_cmpeq_epi8(v, o.v)) == 0xFFFF;
     }
@@ -210,14 +234,40 @@ struct FieldBits {
 
 #endif
 
+#ifdef JURAIC_WIDE
+// (the same set wherever it is named: nothing made with these instructions may run as the program starts)
+inline constexpr struct TwelveRows {
+    operator FieldBits() const { return FieldBits::fill(COLUMN_12); }
+} MASK_12{};
+#else
 inline const FieldBits MASK_12 = FieldBits::fill(COLUMN_12);
+#endif
+
+// Three sets put together, cell by cell.
+#if defined(JURAIC_WIDE) && !defined(JURAIC_WIDE2)
+// (one instruction; bit 4a + 2b + c of Table is the answer for a cell that is in a, in b, in c or not)
+template <int Table> inline FieldBits ofThree(FieldBits a, FieldBits b, FieldBits c) {
+    return FieldBits(_mm_ternarylogic_epi64(a.v, b.v, c.v, Table));
+}
+inline FieldBits inAny(FieldBits a, FieldBits b, FieldBits c) { return ofThree<0xFE>(a, b, c); }
+inline FieldBits inAll(FieldBits a, FieldBits b, FieldBits c) { return ofThree<0x80>(a, b, c); }
+inline FieldBits inBothWithout(FieldBits a, FieldBits b, FieldBits c) { return ofThree<0x40>(a, b, c); }
+inline FieldBits orDiffer(FieldBits a, FieldBits b, FieldBits c) { return ofThree<0xF6>(a, b, c); }
+inline FieldBits orBoth(FieldBits a, FieldBits b, FieldBits c) { return ofThree<0xF8>(a, b, c); }
+#else
+inline FieldBits inAny(FieldBits a, FieldBits b, FieldBits c) { return a | b | c; }
+inline FieldBits inAll(FieldBits a, FieldBits b, FieldBits c) { return a & b & c; }
+inline FieldBits inBothWithout(FieldBits a, FieldBits b, FieldBits c) { return (a & b).without(c); }
+inline FieldBits orDiffer(FieldBits a, FieldBits b, FieldBits c) { return a | (b ^ c); } // in a, or in one of b and c alone
+inline FieldBits orBoth(FieldBits a, FieldBits b, FieldBits c) { return a | (b & c); }   // in a, or in b and c
+#endif
 
 // Calls f(x, y) for every cell of the set, columns left to right, rows bottom up.
 template <class F> inline void forEachCell(FieldBits bits, F&& f) {
     uint16_t c[W];
     bits.columns(c);
     for (int x = 0; x < W; ++x)
-        for (unsigned m = c[x]; m; m &= m - 1) f(x, std::countr_zero(m));
+        for (unsigned m = c[x]; m; m &= m - 1) f(x, detail::lowest(m));
 }
 
 } // namespace juraic

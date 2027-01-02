@@ -128,7 +128,7 @@ private:
 
 class Table {
 public:
-    // Maps the file and checks its form (the probes are checked by route::load, which can search).
+    // Maps the file and checks its form, and that it holds what its probes say (whether that is right: route::load, which can search).
     bool open(const std::filesystem::path& file, std::string& error) {
         close();
         const std::string path = file.filename().string(); // (for the messages: the names of the tables are ASCII)
@@ -137,16 +137,26 @@ public:
         std::memcpy(&head, map.data, sizeof head);
         if (std::memcmp(head.magic, MAGIC, sizeof MAGIC) || head.version != VERSION) return fail(path + ": not a table of this version", error);
         if (head.fileSize != map.bytes) return fail(path + ": cut short or too long", error);
+        if (head.kind < uint32_t(Kind::Straight) || head.kind > uint32_t(Kind::Picture) || head.clock > uint32_t(Clock::Recorded) ||
+            head.speed != SPEED || head.limit != (head.kind == uint32_t(Kind::Fastest) ? FASTEST_LIMIT : 0) || head.probes > MOST_PROBES)
+            return fail(path + ": unknown table settings", error);
         if (head.radix < 1 || head.radix > uint32_t(STATES) || head.boards != boardCount(int(head.radix)))
             return fail(path + ": wrong number of fields", error);
-        if (head.codeBytes > 2 || (head.codeBytes == 0 && head.values > 3)) return fail(path + ": codes of an unknown size", error);
+        if (head.codeBytes > 2 || head.values > ABSENT || (head.codeBytes == 1 && head.values > 255) || (head.codeBytes == 0 && head.values > 3)) return fail(path + ": codes of an unknown size", error);
         const uint64_t slots = uint64_t(head.boards) * PLACEMENTS;
         const uint64_t codes = head.codeBytes ? slots * head.codeBytes : (slots + 3) / 4;
-        if (head.valueOffset + uint64_t(head.values) * 8 > map.bytes || head.probeOffset + uint64_t(head.probes) * sizeof(Probe) > map.bytes ||
-            head.codeOffset + codes != map.bytes || head.codeOffset % 8 || head.valueOffset % 8)
+        if (head.valueOffset != sizeof(Header) || head.probeOffset != head.valueOffset + uint64_t(head.values) * 8 ||
+            head.codeOffset < head.probeOffset + uint64_t(head.probes) * sizeof(Probe) ||
+            head.codeOffset > map.bytes || codes != map.bytes - head.codeOffset || head.codeOffset % 8)
             return fail(path + ": parts out of place", error);
         values = reinterpret_cast<const int16_t*>(map.data + head.valueOffset);
         codes8 = map.data + head.codeOffset;
+        for (uint32_t i = 0; i < head.probes; ++i) {
+            const Probe p = probe(i);
+            Value value;
+            if (p.board >= head.boards || p.id >= PLACEMENTS || !at(p.board, int(p.id), value) || value != Value{p.v[0], p.v[1], p.v[2]})
+                return fail(path + ": invalid probe", error);
+        }
         timing = clockTiming(Clock(head.clock));
         return true;
     }
@@ -195,6 +205,15 @@ private:
     Header head{};
     const int16_t* values = nullptr;
     const uint8_t* codes8 = nullptr;
+};
+
+// Each kind and clock must be checked exactly once.
+struct TableSet {
+    bool seen[3][2]{};
+    bool insert(const Header& h) {
+        if (h.kind < 1 || h.kind > 3 || h.clock > 1 || seen[h.kind - 1][h.clock]) return false;
+        return seen[h.kind - 1][h.clock] = true;
+    }
 };
 
 // Writes a whole table.
@@ -295,7 +314,7 @@ public:
     bool add(const Table& from, std::string& error) {
         const Header& h = from.header();
         Part p;
-        p.head = {h.kind, h.clock, h.speed, h.limit, 0, 0, h.probes, 0, h.policy};
+        p.head = {h.kind, h.clock, h.speed, h.limit, 0, 0, h.probes, 0, 0, 0, h.policy};
         for (uint32_t i = 0; i < h.probes; ++i) {
             const Probe a = from.probe(i);
             p.probes.push_back({widened(a.board, h.radix), a.id, {a.v[0], a.v[1], a.v[2], 0}});
@@ -306,7 +325,8 @@ public:
         std::unordered_map<uint64_t, uint16_t> numbers; // of the values, from 1
         std::vector<Value> values{Value{}};
         std::vector<std::unordered_map<uint16_t, uint8_t>> books;
-        p.rows.resize(size_t(LOW) * PLACEMENTS), p.columns.resize(size_t(HIGH) * PLACEMENTS);
+        std::vector<uint32_t> allRows(size_t(LOW) * PLACEMENTS); // [the field's number][placement]
+        std::vector<uint16_t> allColumns(size_t(HIGH) * PLACEMENTS);
         std::vector<uint16_t> codes(size_t(lows + 1) * (highs + 1)); // [high][low] (0: not held)
         for (int id = 0; id < PLACEMENTS; ++id) {
             for (uint32_t high = 0; high < highs; ++high)
@@ -344,12 +364,18 @@ public:
                 }
                 rowOf[low] = at->second;
             }
-            for (uint32_t low = 0; low < LOW; ++low) p.rows[size_t(low) * PLACEMENTS + size_t(id)] = rowOf[narrowed(low, radix, spawn, lows)];
-            for (uint32_t high = 0; high < HIGH; ++high) p.columns[size_t(high) * PLACEMENTS + size_t(id)] = uint16_t(columnOf[narrowed(high, radix, radix, highs)]);
+            for (uint32_t low = 0; low < LOW; ++low)
+                allRows[size_t(low) * PLACEMENTS + size_t(id)] = rowOf[narrowed(low, radix, spawn, lows)];
+            for (uint32_t high = 0; high < HIGH; ++high)
+                allColumns[size_t(high) * PLACEMENTS + size_t(id)] =
+                    uint16_t(columnOf[narrowed(high, radix, radix, highs)]);
         }
         p.books.resize(books.size() * BOOK);
         for (size_t b = 0; b < books.size(); ++b)
             for (const auto& [number, code] : books[b]) p.books[b * BOOK + code] = values[number];
+        intoSets(allRows, p.rowNumbers, p.rows), intoSets(allColumns, p.columnNumbers, p.columns);
+        if (p.rows.size() / SET > 0xFFFF || p.columns.size() / SET > 0xFFFF) return error = "too many sets", false;
+        p.head.rowSets = uint32_t(p.rows.size() / SET), p.head.columnSets = uint32_t(p.columns.size() / SET);
         p.head.cells = uint32_t(p.cells.size()), p.head.books = uint32_t(books.size());
         parts.push_back(std::move(p));
         return true;
@@ -361,10 +387,12 @@ public:
             out.resize(aligned(out.size()), '\0');
             out.append(reinterpret_cast<const char*>(part.data()), part.size() * sizeof part[0]);
         };
-        for (const Part& p : parts) put(p.rows), put(p.columns), put(p.books), put(p.probes), put(p.cells);
+        for (const Part& p : parts)
+            put(p.rowNumbers), put(p.columnNumbers), put(p.rows), put(p.columns),
+            put(p.books), put(p.probes), put(p.cells);
         FileHeader h{};
         std::memcpy(h.magic, route::MAGIC, sizeof h.magic);
-        h.fileSize = out.size(), h.version = route::VERSION, h.tables = uint32_t(parts.size());
+        h.fileSize = out.size(), h.version = route::PACKED_VERSION, h.tables = uint32_t(parts.size());
         std::memcpy(out.data(), &h, sizeof h);
         h.digest = digestOf(reinterpret_cast<const uint8_t*>(out.data()) + DIGEST_FROM, out.size() - DIGEST_FROM);
         std::memcpy(out.data(), &h, sizeof h);
@@ -377,7 +405,8 @@ public:
 
 private:
     struct Part {
-        route::Header head{};
+        route::PackedHeader head{};
+        std::vector<uint16_t> rowNumbers, columnNumbers;
         std::vector<uint32_t> rows;
         std::vector<uint16_t> columns;
         std::vector<Value> books;
@@ -385,6 +414,23 @@ private:
         std::vector<uint8_t> cells;
     };
     std::vector<Part> parts;
+public:
+    // Share identical sets of rows or columns for each placement.
+    template <class T>
+    static void intoSets(const std::vector<T>& all, std::vector<uint16_t>& numbers, std::vector<T>& sets) {
+        std::unordered_map<std::string, uint16_t> known;
+        for (size_t from = 0; from < all.size(); from += size_t(STATES) * PLACEMENTS)
+            for (int id = 0; id < PLACEMENTS; ++id) {
+                T set[SET]{};
+                for (int k = 0; k < STATES; ++k) set[k] = all[from + size_t(k * PLACEMENTS + id)];
+                const auto [at, fresh] =
+                    known.try_emplace(std::string(reinterpret_cast<const char*>(set), sizeof set),
+                                      uint16_t(known.size()));
+                if (fresh) sets.insert(sets.end(), set, set + SET);
+                numbers.push_back(at->second);
+            }
+    }
+private:
     static std::string bytes(const uint16_t* p, size_t n) { return std::string(reinterpret_cast<const char*>(p), n * sizeof *p); }
     // The key among all fields of a key among the fields of `radix` states.
     static uint32_t widened(uint32_t board, uint32_t radix) {
@@ -404,6 +450,7 @@ private:
             if (c) wanted.push_back(c);
         std::sort(wanted.begin(), wanted.end());
         wanted.erase(std::unique(wanted.begin(), wanted.end()), wanted.end());
+        if (wanted.size() >= BOOK) return MOST_BOOKS; // code zero is reserved for an absent entry
         size_t best = books.size(), fewest = size_t(-1);
         for (size_t b = 0; b < books.size(); ++b) {
             size_t fresh = 0;

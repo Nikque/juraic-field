@@ -6,7 +6,11 @@
 
 namespace juraic::net {
 
-void makeFeat(const View& v, Feat& out);
+namespace feat {
+class PartShare;
+}
+// share：何本かで1つの木を読む間の、全員で共有する覚え（空：スレッドごとの覚えだけ）。答えは変わらない。
+void makeFeat(const View& v, Feat& out, feat::PartShare* share = nullptr);
 
 } // namespace juraic::net
 

@@ -177,6 +177,8 @@ struct Evaluator {
     virtual ~Evaluator() = default;
     virtual void eval(const Feat* in, int n, Eval* out) = 0;
     virtual const char* name() const = 0; // 重みの印（結果に必ず書く）
+    // 欄 side::fatal を、分かっている列で判じた入力で学んだ重みか（net/world.h の World::fatalOrder）。評価器を包む物は、中の答えをそのまま返す。
+    virtual bool fatalOrder() const { return false; }
 };
 
 // 行のファイル（.feat / .lab）の頭。続けて count 件の Feat または Label。

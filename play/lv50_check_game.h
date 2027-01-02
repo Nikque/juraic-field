@@ -63,6 +63,7 @@ struct Game {
     int threshold = 0;
     int64_t generation = 0;
     bool offline = false;
+    bool realOpening = false; // 1組目が出るまでの窓を、実機の並びで見せる（出る前のフレームまで、初めの2組だけ）
 
     void start(uint64_t seed, const Options& o) {
         rng = Rng(seed, 0x4A3130);
@@ -164,6 +165,9 @@ struct Game {
         const int next = p.moves;
         if (o.operating) {
             s.pairsKnown = true, s.pairs = {hand, tsumo.pair(next + 1), tsumo.pair(next + 2)};
+        } else if (realOpening && p.moves == 0 && p.wait > 2) {
+            s.windowRead.stage = PrimaryWindow14::Kind;
+            for (size_t k = 1; k < 3; ++k) s.windowRead.records[k] = {0x201, uint32_t(tsumo.pair(int(k) - 1).axis), uint32_t(tsumo.pair(int(k) - 1).child)};
         } else if (p.moves == 0 || (p.phase == Phase::Next && windowAt > 0 && p.wait <= windowAt)) {
             s.windowKnown = true, s.windowRead.stage = PrimaryWindow14::Read;
             for (int k = 0; k < 3; ++k) s.window[size_t(k)] = tsumo.pair(next + k);

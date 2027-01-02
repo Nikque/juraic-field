@@ -50,7 +50,7 @@ inline int checkAiRound(const std::filesystem::path& directory, const std::files
         juraic::PlayerEvents events[2];
         session->game.step(buttons, events);
     }
-    result << "matched every button of both seats in " << log.frames.size() << " frames\n" << juraic::ai::route::countLine();
+    result << "matched every button of both seats in " << log.frames.size() << " frames\n" << juraic::ai::boardsLine() << juraic::ai::route::countLine();
     return result.good() ? 0 : 2;
 }
 } // namespace play

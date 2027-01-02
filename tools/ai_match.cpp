@@ -5,7 +5,7 @@
 //
 //   ai_match [--pairs N] [--threads T] [--seed S] [--a NAME] [--b NAME]
 //            [--param name=value]... [--param-a name=value]... [--param-b name=value]...
-//            [--set key=value]... [--max-frames F] [--replays DIR N] [--same-seeds] [--self-test]
+//            [--set key=value]... [--max-frames F] [--tables DIR] [--replays DIR N] [--same-seeds] [--self-test]
 //
 // --param changes a value of ai/params.h for both sides, --param-a and
 // --param-b for one side (a name=value pair, or a file of such lines).
@@ -19,6 +19,8 @@
 // of them at the limit; with their own seeds 19 to 21), so give such a match a
 // smaller --max-frames.
 //
+// --tables DIR: the ways of the pairs looked up in the tables of the game, in the folders route-tables and lv50 of DIR. Of two
+// ways as fast as each other the tables can hold the other one than the search: a round that the game plays again needs them.
 // --own-tsumo is for measuring only (the levels of the AI):
 // seat 0 and seat 1 each draw from a tsumo of their own, and
 // an agent sees of the other's tsumo only what the other's window shows. In
@@ -49,6 +51,8 @@
 #include "../ai/agents.h"
 #include "../play/memory/primary_timing14.h"
 #include "../ai/answer.h"
+#include "../ai/route_tables.h"
+#include "../lv50/net/way_store.h"
 #include "../generator/thread_pool.h"
 #include "../play/replay.h"
 #include <atomic>
@@ -361,6 +365,8 @@ bool runMatch(const Options& opt, MatchResult& match) {
                 RoundResult& result = match.rounds[size_t(k) * 2 + size_t(game)];
                 result = playRound(opt.settings.rules, seed, agent, agentSeed, opt.maxFrames, save ? &log : nullptr, opt.ownTsumo ? &seed1 : nullptr,
                                    opt.traceCrush, opt.traceAnswers);
+                // (a replay does not hold a second seed: with --own-tsumo it goes otherwise, and says nothing of its end)
+                if (save && !opt.ownTsumo) log.result = result.summary;
                 if (save) replay.rounds.push_back(std::move(log)), expected += result.summary + '\n';
             }
             if (save) {
@@ -661,6 +667,14 @@ int main(int argc, char** argv) {
         else if (arg == "--self-test") test = true;
         else if (arg == "--same-seeds") opt.sameSeeds = true;
         else if (arg == "--own-tsumo") opt.ownTsumo = true;
+        else if (arg == "--tables") {
+            const std::filesystem::path folder = value();
+            std::string why;
+            if (!ai::route::load(folder / "route-tables", why) || !net::readWays(folder / "lv50", why) || !net::readDefaultWays(folder / "route-tables", why)) {
+                std::cerr << "cannot read the tables of " << folder.string() << ": " << why << '\n';
+                return 2;
+            }
+        }
         else if (arg == "--primary-routes") opt.primaryRoutes = true;
         else if (arg == "--ex-a") opt.exA = true;
         else if (arg == "--ex-b") opt.exB = true;
@@ -689,7 +703,7 @@ int main(int argc, char** argv) {
             if (pair.starts_with("cancel=")) cancelSet = true;
         } else {
             std::cerr << "unknown argument: " << arg << "\nusage: ai_match [--pairs N] [--threads T] [--seed S] [--a NAME] [--b NAME] "
-                         "[--set key=value]... [--max-frames F] [--replays DIR N] [--kinds] [--trace-crush] [--trace-answers] [--self-test]\nagents: " << ai::agentNames() << '\n';
+                         "[--set key=value]... [--max-frames F] [--tables DIR] [--replays DIR N] [--kinds] [--trace-crush] [--trace-answers] [--self-test]\nagents: " << ai::agentNames() << '\n';
             return 2;
         }
     }

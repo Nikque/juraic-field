@@ -757,6 +757,27 @@ int main() {
         primaryInputSeat14 = 1;
         const auto held = readPrimarySeat14(binding, 1, f.read);
         check(held && held->input == uint8_t(0x28), "もう一方の席を選ぶとその席の複合入力を読む");
+        {
+            primaryInputSeat14 = -1, primaryOwnInputSeat14 = 1;
+            f.touched.clear();
+            const auto other = readPrimarySeat14(binding, 0, f.read), own = readPrimarySeat14(binding, 1, f.read);
+            check(own && own->ownInput == uint8_t(0x28) && !own->input && other && !other->ownInput && !other->input && !f.touched.count(object(0)),
+                  "自分の席の入力は別の欄に入り、相手の席の入力は読まない");
+            check(own && primaryInputButtons14(*own->ownInput) == (juraic::BTN_DOWN | juraic::BTN_CW) && primaryInputButtons14(0x13) == (juraic::BTN_LEFT | juraic::BTN_RIGHT | juraic::BTN_CCW) &&
+                      primaryInputButtons14(0xc4) == 0,
+                  "ゲームの入力の並びを AI のボタンの並びにする");
+            auto moved = own;
+            moved->ownInput = uint8_t(0);
+            check(samePrimarySeat14(own, moved), "自分の席の入力だけが違っても、新しい標本にしない");
+            primaryInputSeat14 = 0;
+            const auto both = readPrimarySeat14(binding, 0, f.read);
+            check(both && both->input == uint8_t(0) && !both->ownInput, "相手の席の入力の設定とは、互いに別に効く");
+            f.put(Fixture::operate(1), f.process.imageBase + PRIMARY_CPU_OPERATE14);
+            const auto cpu = readPrimarySeat14(binding, 1, f.read);
+            check(cpu && cpu->pose.cpuControlled && !cpu->ownInput, "CPU が操作する席の入力は読まない");
+            f.put(Fixture::operate(1), f.process.imageBase + PRIMARY_LOCAL_OPERATE14);
+            primaryOwnInputSeat14 = -1, primaryInputSeat14 = 1;
+        }
         const uint64_t a = object(1);
         int reads = 0;
         FieldRead14 changing = [&](uint64_t addr, void* out, size_t n) {
@@ -765,6 +786,12 @@ int main() {
             }
             return f.read(addr, out, n);
         };
+        primaryInputSeat14 = -1, primaryOwnInputSeat14 = 1;
+        const auto tornOwn = readPrimarySeat14(binding, 1, changing);
+        check(tornOwn && !tornOwn->ownInput, "a changing own input cannot confirm or undo a press");
+        primaryOwnInputSeat14 = -1, primaryInputSeat14 = 1;
+        reads = 0;
+        f.put(a + 0x2c, uint16_t(0x28)), f.put(a + 0x2e, uint16_t(0x28));
         const auto changed = readPrimarySeat14(binding, 1, changing);
         check(reads == 2 && changed && !changed->input, "読み取り中に入力が変わった場合も通常の席情報を返す");
         const auto absent = [&]() { const auto s = readPrimarySeat14(binding, 1, f.read); return s && !s->input; };

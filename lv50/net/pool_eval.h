@@ -35,6 +35,7 @@ public:
     void eval(const Feat* in, int n, Eval* out) override { run(n, nullptr, nullptr, in, out); }
     void evalMade(int n, void (*make)(void*, int), void* ctx, const Feat* feats, Eval* out) override { run(n, make, ctx, feats, out); }
     const char* name() const override { return name_.c_str(); }
+    bool fatalOrder() const override { return inner_->fatalOrder(); }
     int threads() const { return int(workers_.size()) + 1; }
 
 private:

@@ -6,6 +6,8 @@
 #include <d2d1.h>
 #endif
 #include "../game/match.h"
+#include <cstdint>
+#include <string_view>
 
 namespace play {
 using namespace juraic;
@@ -39,6 +41,14 @@ struct TextTint {
     size_t start, length;
     ColorF color;
 };
+
+// The room the words before the lettering of Lv51Ex are given in a line `height` high (Gfx::level): a character of full
+// width takes about twice that of a letter.
+inline float roomBefore(std::wstring_view words, float height) {
+    float room = 0;
+    for (const wchar_t c : words) room += height * (uint32_t(c) < 0x2000 ? 0.51f : 0.9f);
+    return room;
+}
 
 inline ColorF rgb(int r, int g, int b, float a = 1) { return colorF(r / 255.f, g / 255.f, b / 255.f, a); }
 inline ColorF pieceColor(Cell c, float a = 1) {

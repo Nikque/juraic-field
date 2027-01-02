@@ -6,7 +6,7 @@ namespace juraic::ai::answer_window {
 // Keep a first placement that can either clear the current attack in one
 // short wave or fire a known main on the next pair. The second action is
 // decided anew. No continuation depends on guessing the opponent's input.
-template<class Stop>
+template<bool early = true, class Stop>
 int prefer(const Observation& o, const PlanSet& mine, const PlanSet& theirs, const Plan& ordinary,
            const Plan* immediate, const Duel& afterChain, unsigned legal, int arriving, const Params& p, uint64_t seed, const Stop& expired, PictureRoutes* picture = nullptr) {
     const int me = o.me, him = 1 - me;
@@ -44,6 +44,8 @@ int prefer(const Observation& o, const PlanSet& mine, const PlanSet& theirs, con
         return playOut(o, theirs, other, mine, &own, p, seed, true, start, &bounded);
     };
     const auto noLoss = [&](const Duel& d) { return !d.player[me].fallen && !d.player[me].incoming.total(); };
+    const bool skip = early && fastestReadBy == FastestClock::time_point::max();
+    if (skip && immediate && immediate->chains <= 4) return -1;
     const Duel standing = look(ordinary);
     if (expired() || !completes(standing, ordinary) || !noLoss(standing)) return -1;
     const auto reserve = [&](const Duel& d) {
@@ -55,6 +57,19 @@ int prefer(const Observation& o, const PlanSet& mine, const PlanSet& theirs, con
     if (immediate && (immediate->chains <= 4 || int64_t(immediate->mainAfter) * 100 >= int64_t(minimumReserve) * p.x3PokeKeep)) return -1;
     const int minimum = std::max({p.x3ChokeMin * o.rules.rateAt(o.frame),
         int(int64_t(minimumReserve) * std::clamp(p.x3ChokeKeep, 0, 100) / 100), immediate ? immediate->points : 0});
+
+    std::vector<const Plan*> mains, shortReplies;
+    for (const auto* list : {&mine.plans, &mine.tactical, &mine.keeping}) for (const Plan& a : *list) {
+        if (a.fireDepth != 2 || a.count != 2 || a.allClear || !(quiet & bit(a.id[0])) || a.id[0] == original) continue;
+        if (a.chains >= 5 && a.points >= minimum) known_poke::add(mains, a);
+        if (a.chains == 1) known_poke::add(shortReplies, a);
+    }
+    if (skip) {
+        unsigned large = 0, single = 0;
+        for (const auto* plan : mains) large |= bit(plan->id[0]);
+        for (const auto* plan : shortReplies) single |= bit(plan->id[0]);
+        if (!(large & single)) return -1;
+    }
 
     std::vector<const Plan*> replies;
     for (const auto* list : {&theirs.plans, &theirs.tactical, &theirs.keeping}) {
@@ -123,12 +138,6 @@ int prefer(const Observation& o, const PlanSet& mine, const PlanSet& theirs, con
     };
     if (hasOwnMain(hasOwnMain, bit(original), 0, nullptr) || expired()) return -1;
 
-    std::vector<const Plan*> mains, shortReplies;
-    for (const auto* list : {&mine.plans, &mine.tactical, &mine.keeping}) for (const Plan& a : *list) {
-        if (a.fireDepth != 2 || a.count != 2 || a.allClear || !(quiet & bit(a.id[0])) || a.id[0] == original) continue;
-        if (a.chains >= 5 && a.points >= minimum) known_poke::add(mains, a);
-        if (a.chains == 1) known_poke::add(shortReplies, a);
-    }
     unsigned ready = 0;
     for (const Plan* main : mains) {
         if (expired()) return -1;

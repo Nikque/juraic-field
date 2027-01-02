@@ -12,13 +12,18 @@
 //
 // set: rec = the clock of Rules::cancel (recordedRules), both kinds; srec = that clock, the straight way only; def =
 // DEFAULT_TIMING, the straight way only; pic = the clock of Rules::cancel, whether the own way of the AI that plays from
-// pictures is made shorter (route::Kind::Picture).
+// pictures needs a search (route::Kind::Picture).
 // kind: straight, fastest or picture. Tier 3: every field, the lowest first (see ringChunks). Tier 1: the fields with every column at most 11 high (the third column always is), in
 // chunks of 2,000; tier 2: the other fields (a column 12 or 13 high, or a piece in the 14th row), in chunks of 3,000
 // keys of all fields, the fields of tier 1 left out. A chunk is written to <file>.part and renamed when it is whole, so
 // that a run stopped anywhere is taken up again by the chunks with no file. A table is written only when every legal
 // placement of every field of its radix is in the chunks given (--partial: what is there).
+#ifndef JURAIC_WAYS_GEN
+#define JURAIC_WAYS_GEN 1
+#endif
 #include "route_table_whole.h"
+#include <unordered_map>
+#include <random>
 #include <algorithm>
 #include <chrono>
 #include <cstring>
@@ -39,6 +44,16 @@ using namespace juraic::ai;
 #endif
 
 namespace {
+struct PictureMemo {
+    route::PictureProof proof;
+    InputPlanner planner = route::picturePlanner();
+    int searched = 0;
+    route::Value get(const GameField& g, int id) {
+        ++searched;
+        proof.nextBoard();
+        return {int16_t(proof.check(planner, g, id)), 0, 0};
+    }
+};
 
 constexpr uint32_t TIER1_CHUNK = 2000, TIER2_CHUNK = 3000;
 constexpr uint32_t TIER1_BOARDS = uint32_t(route::boardCount(12));
@@ -47,7 +62,7 @@ constexpr int16_t NONE = -32768;
 
 struct ChunkHeader {
     char magic[8];
-    uint32_t set, tier, chunk, boards; // set: 0 def, 1 rec, 2 srec
+    uint32_t set, tier, chunk, boards; // set: 0 def, 1 rec, 2 srec, 4 certified picture
 };
 
 // Tier 3: every field, the lowest first - ring r (1 to 15) holds the fields of r states that are not fields of r - 1
@@ -102,7 +117,7 @@ bool toRadix(uint32_t key, int radix, uint32_t& out) {
     return true;
 }
 
-int gen(int set, int tier, uint32_t chunk, const std::string& file) {
+int gen(int set, int tier, uint32_t chunk, const std::string& file, bool sample = false) {
     std::vector<uint32_t> keys;
     if (tier == 3) {
         int r = 1;
@@ -120,25 +135,29 @@ int gen(int set, int tier, uint32_t chunk, const std::string& file) {
         for (uint32_t k = chunk * TIER2_CHUNK; k < std::min(route::BOARDS, (chunk + 1) * TIER2_CHUNK); ++k)
             if (!inTier1(k)) keys.push_back(k);
     }
+    if (sample && keys.size() > 100) keys.resize(100);
     const std::string part = file + ".part";
     FILE* out = std::fopen(part.c_str(), "wb");
     if (!out) return std::cerr << part << ": cannot be written\n", 1;
     ChunkHeader h{};
     std::memcpy(h.magic, CHUNK_MAGIC, sizeof CHUNK_MAGIC);
-    h.set = uint32_t(set), h.tier = uint32_t(tier), h.chunk = chunk, h.boards = uint32_t(keys.size());
+    h.set = set == 3 ? 4u : uint32_t(set), h.tier = uint32_t(tier), h.chunk = chunk, h.boards = uint32_t(keys.size());
     bool ok = std::fwrite(&h, sizeof h, 1, out) == 1;
     const int kinds = set == 1 ? 2 : 1;
     const route::Clock clock = set != 0 ? route::Clock::Recorded : route::Clock::Default;
     const route::Kind first = set == 3 ? route::Kind::Picture : route::Kind::Straight;
     std::vector<int16_t> record;
+    PictureMemo memo;
     for (const uint32_t key : keys) {
         const GameField g = route::boardOf(key, route::STATES);
         const unsigned legal = legalPlacements(g);
+        memo.proof.nextBoard();
         record.assign(size_t(kinds) * PLACEMENTS * 3, NONE);
         for (int k = 0; k < kinds; ++k)
             for (int id = 0; id < PLACEMENTS; ++id) {
                 if (!(legal >> id & 1)) continue;
-                const route::Value v = route::compute(k == 0 ? first : route::Kind::Fastest, clock, g, id);
+                const auto v = set == 3 ? route::Value{int16_t(memo.proof.check(memo.planner, g, id)), 0, 0}
+                                        : route::compute(k == 0 ? first : route::Kind::Fastest, clock, g, id);
                 int16_t* p = &record[size_t(k * PLACEMENTS + id) * 3];
                 p[0] = v.a, p[1] = v.b, p[2] = v.c;
             }
@@ -188,13 +207,14 @@ int assemble(int set, route::Kind kind, int radix, const std::string& table, con
     }
     std::sort(files.begin(), files.end());
     route::whole::Builder b(kind, set != 0 ? route::Clock::Recorded : route::Clock::Default, radix);
-    if (kind == route::Kind::Picture) b.setPolicy(route::picturePlanner().routePolicy());
+    if (kind == route::Kind::Picture) b.setPolicy(route::picturePolicy());
     std::vector<uint8_t> seen(size_t(b.boards()), 0);
     ChunkHeader h;
     std::vector<uint8_t> body;
     const int k = kind == route::Kind::Fastest ? 1 : 0;
     for (const auto& f : files) {
-        if (!readChunk(f, h, body) || int(h.set) != set) return std::cerr << f << ": not a chunk of this set\n", 1;
+        if (!readChunk(f, h, body) || int(h.set) != (set == 3 ? 4 : set))
+            return std::cerr << f << ": not a chunk of this set\n", 1;
         const size_t each = 4 + size_t(h.set == 1 ? 2 : 1) * PLACEMENTS * 3 * 2;
         for (uint32_t i = 0; i < h.boards; ++i) {
             const uint8_t* r = body.data() + each * i;
@@ -225,8 +245,9 @@ int assemble(int set, route::Kind kind, int radix, const std::string& table, con
 // Every placement of every field: held by the file as by the whole tables, with the same value.
 int compare(const std::string& file, const std::vector<std::string>& tables) {
     std::string error;
-    if (!route::loadFile(file, error)) return std::cerr << error << '\n', 1;
+    if (!route::loadFile(file, error, true)) return std::cerr << error << '\n', 1;
     uint64_t wrong = 0;
+    route::whole::TableSet sources;
     int there = 0, compared = 0;
     for (const auto kind : {route::Kind::Straight, route::Kind::Fastest, route::Kind::Picture})
         for (int c = 0; c < 2; ++c) there += route::loaded().of(kind, c).loaded();
@@ -234,6 +255,7 @@ int compare(const std::string& file, const std::vector<std::string>& tables) {
         route::whole::Table whole;
         if (!whole.open(name, error)) return std::cerr << error << '\n', 1;
         const auto& h = whole.header();
+        if (!sources.insert(h)) return std::cerr << name << ": duplicate table\n", 1;
         const route::Table& folded = route::loaded().of(route::Kind(h.kind), int(h.clock));
         if (!folded.loaded() || !(folded.header().policy == h.policy)) return std::cerr << file << ": has no such table: " << name << '\n', 1;
         uint64_t held = 0, differ = 0;
@@ -255,11 +277,14 @@ int compare(const std::string& file, const std::vector<std::string>& tables) {
 }
 
 int fold(const std::string& file, const std::vector<std::string>& tables) {
+    route::whole::TableSet sources;
     route::whole::Folding folding;
     std::string error;
     for (const auto& name : tables) {
         route::whole::Table whole;
-        if (!whole.open(name, error) || !folding.add(whole, error)) return std::cerr << error << '\n', 1;
+        if (!whole.open(name, error)) return std::cerr << error << '\n', 1;
+        if (!sources.insert(whole.header())) return std::cerr << name << ": duplicate table\n", 1;
+        if (!folding.add(whole, error)) return std::cerr << error << '\n', 1;
     }
     if (!folding.write(file, error)) return std::cerr << error << '\n', 1;
     std::cout << file << ": " << std::filesystem::file_size(file) << " bytes" << std::endl;
@@ -268,30 +293,35 @@ int fold(const std::string& file, const std::vector<std::string>& tables) {
 
 int sample(const std::string& path, uint64_t count, uint64_t seed) {
     std::string error;
-    if (!route::loadFile(path, error)) return std::cerr << error << '\n', 1;
+    if (!route::loadFile(path, error, true)) return std::cerr << error << '\n', 1;
+    route::anyLoaded().store(false); // Compare picture entries without the lookup shortcut.
     uint64_t wrong = 0;
     for (const auto kind : {route::Kind::Straight, route::Kind::Fastest, route::Kind::Picture})
         for (const auto clock : {route::Clock::Default, route::Clock::Recorded}) {
             const route::Table& t = route::loaded().of(kind, int(clock));
             if (!t.loaded()) continue;
+            const uint32_t boards = t.expanded() ? route::tree::BOARDS : route::BOARDS;
             Rng random(seed, 255);
             uint64_t held = 0, absent = 0, differ = 0, illegal = 0;
             const auto start = std::chrono::steady_clock::now();
             for (uint64_t i = 0; i < count; ++i) {
-                const uint32_t board = uint32_t((uint64_t(random.next()) << 32 | random.next()) % route::BOARDS);
+                const uint32_t board = uint32_t((uint64_t(random.next()) << 32 | random.next()) % boards);
                 const int id = int(random.next() % PLACEMENTS);
-                const GameField g = route::boardOf(board, route::STATES);
+                const GameField g = t.expanded() ? route::tree::boardOf(board)
+                                                     : route::boardOf(board, route::STATES);
                 if (!(legalPlacements(g) >> id & 1)) {
                     ++illegal;
                     continue;
                 }
                 route::Value v;
-                if (!t.find(g, id, v) || (kind == route::Kind::Straight && !route::takenStraight(v, t.timing))) {
+                const bool skipRest = !t.expanded() && kind == route::Kind::Straight;
+                if (!t.find(g, id, v) || (skipRest && !route::takenStraight(v, t.timing))) {
                     ++absent;
                     continue;
                 }
                 ++held;
-                const route::Value s = route::compute(kind, clock, g, id);
+                if (kind == route::Kind::Picture && (!t.header().policy.proof || v.a == 1)) continue;
+                const route::Value s = route::compute(kind, clock, g, id, t.expanded());
                 if (s != v) {
                     ++differ;
                     if (differ <= 20)
@@ -302,7 +332,7 @@ int sample(const std::string& path, uint64_t count, uint64_t seed) {
             const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
             std::cout << route::tableName(kind, clock) << ": " << count << " keys, " << illegal << " not legal, " << held << " held, " << absent << " not held, "
                       << differ << " differ; " << s << " s\n";
-            wrong += differ;
+            wrong += differ + (t.expanded() ? absent : 0);
         }
     return wrong ? 1 : 0;
 }
@@ -313,6 +343,41 @@ int setOf(const std::string& s) { return s == "rec" ? 1 : s == "srec" ? 2 : s ==
 
 int main(int argc, char** argv) {
     const std::vector<std::string> a(argv + 1, argv + argc);
+    if (a.size() == 2 && a[0] == "picture-sample") {
+        route::whole::Builder builder(route::Kind::Picture, route::Clock::Recorded, route::STATES);
+        builder.setPolicy(route::picturePolicy());
+        PictureMemo cache;
+        int count = 0;
+        for (uint32_t key = 0; key < route::BOARDS; ++key) {
+            if (key / (route::STATES * route::STATES) % route::SPAWN_STATES < 9) continue;
+            const auto g = route::boardOf(key, route::STATES);
+            if (!(legalPlacements(g) >> 2 & 1)) continue;
+            if (!builder.set(key, 2, cache.get(g, 2))) return 1;
+            if (++count % 100000 == 0) std::cout << count << " placements " << cache.searched << " searches\n";
+        }
+        std::string error;
+        std::cout << count << " placements " << cache.searched << " searches" << std::endl;
+        if (!builder.write(a[1], error)) return std::cerr << error << std::endl, 1;
+        return 0;
+    }
+    if (a.size() == 3 && a[0] == "audit") {
+        std::mt19937 rng(std::stoul(a[1]));
+        std::vector<PictureMemo> cache(PLACEMENTS);
+        for (int i = 0; i < std::stoi(a[2]);) {
+            const int id = rng() % PLACEMENTS;
+            const auto g = route::boardOf(rng() % route::BOARDS, route::STATES);
+            if (!(legalPlacements(g) >> id & 1)) continue;
+            const auto v = cache[id].get(g, id);
+            if (v != route::compute(route::Kind::Picture, route::Clock::Recorded, g, id)) return 1;
+            if (++i % 100 == 0) {
+                int searched = 0;
+                for (const auto& m : cache) searched += m.searched;
+                std::cout << i << " checked, " << searched << " searched" << std::endl;
+            }
+        }
+        return 0;
+    }
+    if (a.size() == 2 && a[0] == "trial") return gen(3, 2, 3036, a[1], true);
     if (a.size() == 2 && a[0] == "chunks") return std::cout << chunks(std::atoi(a[1].c_str())) << '\n', 0;
     if (a.size() == 5 && a[0] == "gen") {
         const int set = setOf(a[1]), tier = std::atoi(a[2].c_str());

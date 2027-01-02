@@ -331,12 +331,14 @@ static void testHandPressLock() {
 #endif
 
 // The row of the level goes through every level one step at a time, both ways, and comes back to where it began; a level of
-// the net chosen before the cancels are switched off is stepped from as the Lv39 that then plays.
+// the net chosen before the cancels are switched off is stepped from as the Lv39 that then plays. listed: the pairs to come are
+// read, and the two Lv51Ex stand in the place of Lv51.
 #if JURAIC_REALGAME_MEMORY
-static void testLevelRow() {
+static void testLevelRow(bool listed) {
     const auto now = [](const RealGameMode& m) { return std::tuple(m.playedLevel(), m.style, m.cancels()); };
     RealGameMode m;
     m.row = RealGameMode::ROW_LEVEL;
+    m.listedPairs = listed;
     const auto first = now(m);
     std::vector<decltype(now(m))> seen{first};
     for (int k = 0; k < 200; ++k) {
@@ -346,13 +348,29 @@ static void testLevelRow() {
     }
     const std::set<decltype(now(m))> once(seen.begin(), seen.end());
     check(once.size() == seen.size(), "a level comes twice in a round of the row");
-    check(RealGameMode::lv50Offered() && once.count({50, 0, true}) && once.count({51, 0, true}), "the row lacks a level of the net");
+    check(RealGameMode::lv50Offered() && once.count({50, 0, true}) && once.count({51, 0, true}),
+          "the row lacks a level of the net");
+    for (size_t k = 0; k < seen.size(); ++k)
+        if (seen[k] == std::tuple(50, 0, true))
+            check(seen[(k + 1) % seen.size()] == std::tuple(51, 0, true) &&
+                  std::get<0>(seen[(k + 2) % seen.size()]) == 1, "expected Lv50, Lv51, Lv1");
     for (size_t k = seen.size(); k-- > 0;) {
         m.change(-1);
         check(now(m) == seen[k], "a step to the left does not undo the one to the right: level " + std::to_string(seen[k] == first ? 0 : std::get<0>(seen[k])));
     }
+    for (int by : {-1, 1}) {
+        RealGameMode n;
+        n.row = RealGameMode::ROW_LEVEL;
+        n.level = juraic::ai::LAST_LEVEL, n.ex = true, n.selectedNet = 51, n.source = RealGameMode::SOURCE_FIRST_CANCEL;
+        n.row = RealGameMode::ROW_LISTED, n.change(1), n.change(1);
+        check(n.playedLevel() == 51, "reading future pairs changes the level");
+        n.row = RealGameMode::ROW_LEVEL, n.change(by), n.change(-by);
+        check(n.playedLevel() == 51, "a level step is not reversible");
+        play::realgame::primaryListedPairs14 = false;
+    }
     for (int net : {0, 50, 51}) for (int by : {-1, 1}) {
         RealGameMode n;
+        n.listedPairs = listed;
         n.row = RealGameMode::ROW_LEVEL;
         n.level = juraic::ai::LAST_LEVEL, n.selectedNet = net, n.source = RealGameMode::SOURCE_FIRST;
         check(n.playedLevel() == juraic::ai::LAST_LEVEL, "a level of the net plays with the cancels off");
@@ -370,7 +388,8 @@ int main() {
     testKeyConfirm();
 #if JURAIC_REALGAME_MEMORY
     testHandPressLock();
-    testLevelRow();
+    testLevelRow(false);
+    testLevelRow(true);
 #endif
     std::printf(failures ? "%d FAILED\n" : "the character picked by the mode: passed\n", failures);
     winrt::uninit_apartment();

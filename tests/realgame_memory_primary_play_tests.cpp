@@ -13,6 +13,7 @@
 #include <deque>
 #include <iostream>
 #include <map>
+#include <random>
 using namespace juraic;
 using namespace play::realgame;
 #include "pairs_beyond_tests.h"
@@ -30,6 +31,7 @@ struct Played {
     long long switched = 0, noPath = 0, held = 0, againWays = 0, begun = 0; // the second choices (PlacementAgent::againSwitched and those beside it)
     int measured = -1, measuredRun = 0;       // the frames a button took as the player measured them, and taps in a row that gave them
     bool network = false;                     // the AI reckoned with the rules of a match over a network in some frame
+    long stood = 0;                           // times the game stood still with buttons held (Setup::standOne)
     RoundState state = RoundState::Playing;
     std::vector<int> placements; // where the own pairs were put, one after the other
     std::vector<int> appeared;   // ... and the frame the pair after each of them could first be moved in (0: the round ended first)
@@ -70,6 +72,8 @@ struct Setup {
     const char* rival = "random"; // the AI of the other seat
     bool level = false;    // PlacementAgent::holdLevel
     bool real = false;     // the other settings of the real game's driver: waitQuickLock, the choice begun 12 frames before the pair
+    int standOne = 0;      // before one frame in so many the game stands still, and the buttons held are let go meanwhile (0: never)
+    bool standTold = true; // ... and the player is told (PrimaryPlayer14::released)
 };
 
 // The counter in the frame the first pair of an engine round is in the hands, as madeUpSample14 shows it.
@@ -273,6 +277,10 @@ static Played playRound(const Setup& u) {
             mine = own->frame(shown);
             aim(shown.self());
         } else {
+            if (u.standOne && command && drops.below(uint32_t(u.standOne)) == 0) {
+                command = 0, ++out.stood;
+                if (u.standTold) player.released();
+            }
             pad.push_back(command);
             mine = pad.front();
             pad.pop_front();
@@ -697,6 +705,86 @@ static bool testSeatFresh() {
     const uint64_t at = 50000000;
     return !primarySeatFresh14(0, at) && primarySeatFresh14(at, at) && primarySeatFresh14(at - PRIMARY_SEAT_FRESH_US14, at) &&
            !primarySeatFresh14(at - PRIMARY_SEAT_FRESH_US14 - 1, at) && !primarySeatFresh14(at - 8000000, at) && primarySeatFresh14(at + 10, at);
+}
+
+// The game stands still in a round (a pause): the seats are read and no new sample comes. The seat counts as read all the same, so that
+// the driver of the pictures does not take over; it does after as many checks as before when the seats are not read, or no round is played.
+static bool testStandsStill() {
+    constexpr int LOST = 45; // (RealGameMode::PRIMARY_LOST)
+    const uint64_t from = 50000000;
+    const auto takenOver = [&](bool bound, bool round, bool read) {
+        for (int k = 0, lost = 0; k < 170; ++k) {
+            const uint64_t at = from + uint64_t(k) * 16667;
+            lost = primarySeatRead14(bound, round, from, read ? at - 4000 : from, at) ? 0 : lost + 1;
+            if (lost >= LOST) return k;
+        }
+        return -1;
+    };
+    const int before = takenOver(true, false, true);
+    bool good = takenOver(true, true, true) == -1 && before > LOST && before < LOST + 10 && takenOver(true, true, false) == before && takenOver(false, true, true) == LOST - 1;
+    good = good && !primaryStandsStill14(true, from, from - PRIMARY_STILL_US14, from) && primaryStandsStill14(true, from, from - PRIMARY_STILL_US14 - 1, from);
+    return good && !primaryStandsStill14(false, from, from - 500000, from) && !primaryStandsStill14(true, from - 500000, from - 900000, from) && !primaryStandsStill14(true, from, 0, from);
+}
+
+// What the play does then, as PrimaryDrive14 has it: what is held is let go once and nothing is pressed - not by a sample that shows the
+// same frame either - until a frame of the game goes by; then the buttons are sent again.
+static bool testStillLetsGo() {
+    struct Buttons : ai::Agent {
+        uint8_t held = 0;
+        void startRound(int, uint64_t) override {}
+        uint8_t frame(const ai::Observation&) override { return held; }
+    } agent;
+    PrimaryPlayer14 player(agent, 1, 0);
+    player.observer.timing = primaryTiming14(false);
+    const std::array<Pair, 3> pairs{{{Cell(1), Cell(2)}, {Cell(3), Cell(4)}, {Cell(2), Cell(3)}}};
+    PadButtons14 pad;
+    std::vector<std::pair<uint64_t, uint8_t>> sent; // when, and what
+    uint64_t now = 50000000, moved = 0;
+    const auto send = [&](uint8_t b) { return sent.push_back({now, b}), PressResult14::Applied; };
+    const auto sample = [&](int tick) {
+        PrimarySample14 s;
+        s.generation = 1;
+        s.seat[0] = seatOf(0, uint32_t(tick), 0, true, pairs), s.seat[1] = seatOf(1, uint32_t(tick), 0, true, pairs);
+        const uint8_t out = player.frame(s, {0, 0});
+        if (pad.due(out) && !pad.took(out, send(out))) player.undelivered();
+    };
+    const auto none = [&] { // (no new sample for 50 ms)
+        now += 50000;
+        if (pad.releaseDue() && primaryStandsStill14(true, now - 3000, moved, now) && pad.took(0, send(0))) player.released();
+    };
+    agent.held = BTN_DOWN;
+    int tick = 100;
+    for (int k = 0; k < 5; ++k) now += 16667, moved = now, sample(tick++);
+    bool good = sent.size() == 1 && sent[0].second == BTN_DOWN;
+    const uint64_t stood = now;
+    none(), none();
+    good = good && sent.size() == 1; // (a frame that comes late is no pause)
+    for (int k = 0; k < 60; ++k) none();
+    good = good && sent.size() == 2 && !sent[1].second && sent[1].first - stood <= 150000 && player.plannedAt(player.shown().frame) == 0;
+    sample(tick - 1), none();
+    good = good && sent.size() == 2;
+    now += 1000, moved = now, sample(tick++);
+    return good && sent.size() == 3 && sent[2].second == BTN_DOWN && pad.onPad == BTN_DOWN && player.plannedAt(player.shown().frame) == BTN_DOWN;
+}
+
+// ... and the ways of the pairs: with the player told, a pair is where it is reckoned after every pause, and goes where the AI chose.
+static bool testStoodWays() {
+    bool good = true;
+    for (const int delay : {0, 2}) {
+        int locks = 0, bad = 0;
+        long stood = 0, astray = 0, untold = 0;
+        for (uint64_t seed = 81; seed <= 84; ++seed) {
+            Setup u;
+            u.seed = seed, u.delay = delay, u.standOne = 12, u.limit = 2000;
+            const Played a = playRound(u);
+            locks += a.locks, bad += a.misses + a.untargeted + a.idle, stood += a.stood, astray += a.repaired;
+            u.standTold = false;
+            untold += playRound(u).repaired;
+        }
+        std::printf("the game stood still %ld times, buttons %d frames late: %d pairs, %d not where the AI chose, elsewhere than reckoned %ld (the player not told: %ld)\n", stood, delay, locks, bad, astray, untold);
+        good = good && locks > 60 && stood > 60 && !bad && !astray && untold > 20;
+    }
+    return good;
 }
 
 // A frame no sample came for, played on as the engine has it (PrimaryPlayer14::between): the other seat a frame further
@@ -1264,6 +1352,184 @@ static bool testClockLateSample() {
     return runScenario(false) && runScenario(true);
 }
 
+// A round of pairs put down one at a time by PrimaryPlayer14, on a clock of its own: the game reads the pad some
+// milliseconds before each frame, one frame takes as long as two, and the one after it is made up for at once, before the
+// pad was read again - it goes by with the buttons of the frame before it.
+struct HeldUp {
+    int lock = -1, put = -1, aim = -1; // the frame the first pair was put in, where, and where it was to go
+    int lost = 0;                      // frames that went by without the buttons sent for them
+    long arrived = 0;                  // frames that had them, taken for such before
+    long missed = 0, wrong = 0;        // ... those the player knew of, and frames it took for such that were none
+    std::vector<uint8_t> asked;        // the buttons answered to each sample
+    std::vector<bool> inHand;
+};
+struct AimAgent : ai::PlacementAgent {
+    uint64_t seed = 0;
+    int choose(const ai::Observation&, Pair, unsigned legal) override {
+        std::mt19937_64 dice(seed);
+        int ids[PLACEMENTS], n = 0;
+        for (int i = 0; i < PLACEMENTS; ++i)
+            if (legal >> i & 1) ids[n++] = i;
+        return n ? ids[dice() % uint64_t(n)] : -1;
+    }
+};
+// heldAt: the frame that takes long (-1: none). told: the samples carry the time they were read at; otherwise they come as
+// if every frame had taken as long as the others. own: the seat's own input with them - not read, read, a field that
+// never shows a button, or one that shows the buttons sent whatever the pair did.
+enum class OwnInput { None, Read, Empty, Sent };
+// late: the answer to the sample before the frame that takes long is set so late that it is taken for lost
+// (PrimaryDrive14::LATE_US), and the frame, long as it is, has it.
+static HeldUp playHeldUp(uint64_t seed, int heldAt, double caughtUpMs, bool told, OwnInput own = OwnInput::None, bool late = false) {
+    static const int64_t firstTick = [] {
+        Round r;
+        r.start(primaryRules14(true), 1, 2, primaryTiming14(true));
+        for (int f = 0; f < 400; ++f) {
+            const uint8_t none[2]{};
+            PlayerEvents events[2];
+            r.step(none, events);
+            if (const auto s = madeUpSample14(r, 1, 10, true); s.seat[0]->pose.operating) return int64_t(s.seat[0]->pose.count108);
+        }
+        return int64_t(-1);
+    }();
+    constexpr int ME = 1;
+    HeldUp out;
+    AimAgent agent;
+    agent.seed = seed * 7919 + 13;
+    preparePrimaryAgent14(&agent, true);
+    agent.fastestWaits = true, agent.askInAir = agent.holdSecond = false, agent.ahead = 12;
+    PrimaryPlayer14 player(agent, ME, 0);
+    Round r;
+    r.start(primaryRules14(true), seed, 2, primaryTiming14(true));
+    player.observer.rules = r.rules, player.observer.timing = r.timing, player.observer.firstTick = firstTick;
+    std::mt19937_64 dice(seed);
+    for (int x = 0; x < W; ++x) {
+        const int h = int(dice() % (x == 2 ? 7 : 10));
+        for (int y = 0; y < h; ++y) r.player[ME].field.f.set(x, y, Cell(1 + (x + y * 2 + int(dice() % 2)) % 4));
+    }
+    constexpr double FRAME = 1000.0 / 60, POLL = 4, READ = 0.5, ANSWER = 1.6; // (milliseconds)
+    double at = 0;                                            // the clock of the last frame
+    std::deque<std::pair<double, uint8_t>> pad{{-1000.0, 0}}; // since when which buttons are on the pad
+    uint8_t taken = 0, sent = 0;
+    bool hand = false;
+    for (int f = 0; f < 260; ++f) {
+        const double next = at + (f == heldAt ? 2 * FRAME : heldAt >= 0 && f == heldAt + 1 ? caughtUpMs : FRAME);
+        uint8_t got = taken;
+        for (const auto& [since, buttons] : pad)
+            if (since <= std::max(at + READ, next - POLL)) got = buttons;
+        const bool without = hand && got != sent;
+        out.lost += without;
+        uint8_t buttons[2]{};
+        buttons[ME] = taken = got;
+        PlayerEvents events[2];
+        r.step(buttons, events);
+        at = next;
+        if (events[ME].locked) {
+            out.lock = f, out.put = placementId(r.player[ME].pair.placement()), out.aim = agent.targetPlacement();
+            break;
+        }
+        PrimarySample14 s = madeUpSample14(r, 1, 10, true);
+        s.observedUs = uint64_t((told ? at + READ : f * FRAME) * 1000) + 1000000;
+        const auto bit = [&](uint8_t button, int as) { return (own == OwnInput::Sent ? sent : taken) & button ? as : 0; };
+        if (own != OwnInput::None)
+            s.seat[ME]->ownInput = uint8_t(own == OwnInput::Empty ? 0 : bit(BTN_LEFT, 1) | bit(BTN_RIGHT, 2) | bit(BTN_DOWN, 8) | bit(BTN_CCW, 16) | bit(BTN_CW, 32));
+        const long before = player.missed;
+        const uint8_t answer = player.frame(s, {});
+        out.missed += player.missed - before, out.arrived = player.arrived;
+        if (player.missed != before && !without) ++out.wrong;
+        out.asked.push_back(answer), out.inHand.push_back(s.seat[ME]->pose.operating);
+        const bool tooLate = late && f == heldAt - 1 && answer != sent;
+        if (answer != sent) pad.emplace_back(at + READ + (tooLate ? 13 : ANSWER), answer);
+        if (tooLate) player.undelivered();
+        sent = answer, hand = s.seat[ME]->pose.operating;
+    }
+    return out;
+}
+// Every press of a pair on its way loses its frame so once: known from the samples' times and the pair, the pair is put
+// where it was to go sooner, and not elsewhere more often, than with the times not told.
+static bool testCaughtUp() {
+    long presses = 0, known = 0, wrong = 0, late[2]{}, elsewhere[2]{}, quiet = 0;
+    bool same = true;
+    for (uint64_t seed = 1; seed <= 30; ++seed) {
+        const HeldUp plain = playHeldUp(seed, -1, 2, true);
+        if (plain.lock < 0 || plain.put != plain.aim) return std::printf("  the pair of seed %llu is not put where it is to go\n", (unsigned long long)seed), false;
+        wrong += plain.missed;
+        for (size_t i = 1; i < plain.asked.size(); ++i) {
+            if (!plain.inHand[i] || plain.asked[i] == plain.asked[i - 1]) continue;
+            const bool press = (plain.asked[i] & ~plain.asked[i - 1]) != 0;
+            const HeldUp told = playHeldUp(seed, int(i), 2, true), untold = playHeldUp(seed, int(i), 2, false);
+            wrong += told.wrong + untold.missed;
+            // (a game that reads the pad again in the frame it makes up for loses nothing, and nothing is taken for lost)
+            const HeldUp read = playHeldUp(seed, int(i), 10, true);
+            quiet += read.lost + read.missed, same = same && read.asked == plain.asked;
+            if (!press || !told.lost) continue;
+            ++presses, known += told.missed > 0;
+            for (const auto& [k, p] : {std::pair{0, &untold}, std::pair{1, &told}}) {
+                if (p->lock < 0) return std::printf("  the pair of seed %llu is not put\n", (unsigned long long)seed), false;
+                late[k] += p->lock - plain.lock, elsewhere[k] += p->put != plain.put;
+            }
+        }
+    }
+    std::printf("  presses that lost their frame %ld, known %ld, taken for lost wrongly %ld; frames later in all %ld -> %ld, put elsewhere %ld -> %ld\n", presses, known, wrong,
+                late[0], late[1], elsewhere[0], elsewhere[1]);
+    return presses >= 60 && known * 10 >= presses * 9 && !wrong && late[1] < late[0] && elsewhere[1] <= elsewhere[0] && !quiet && same;
+}
+
+// The same with the seat's own input read: buttons let go late are known too - the pair does not show it -, whatever the
+// times of the samples tell. A field that never shows a button tells nothing.
+static bool testOwnInput() {
+    long frames = 0, known = 0, releases = 0, releasesKnown = 0, wrong = 0, late[2]{}, elsewhere[2]{}, quiet = 0;
+    bool same = true;
+    for (uint64_t seed = 1; seed <= 30; ++seed) {
+        const HeldUp plain = playHeldUp(seed, -1, 2, true, OwnInput::Read);
+        if (plain.lock < 0 || plain.put != plain.aim) return std::printf("  the pair of seed %llu is not put where it is to go\n", (unsigned long long)seed), false;
+        quiet += plain.missed, same = same && plain.asked == playHeldUp(seed, -1, 2, true).asked;
+        bool shown = false; // (a button has been sent and taken before: the field is taken at its word)
+        for (size_t i = 1; i < plain.asked.size(); ++i) {
+            const bool was = shown;
+            shown = shown || (plain.inHand[i - 1] && plain.asked[i - 1]);
+            if (!plain.inHand[i] || plain.asked[i] == plain.asked[i - 1]) continue;
+            const HeldUp without = playHeldUp(seed, int(i), 2, true), read = playHeldUp(seed, int(i), 2, false, OwnInput::Read);
+            const HeldUp empty = playHeldUp(seed, int(i), 2, true, OwnInput::Empty);
+            same = same && empty.asked == without.asked, wrong += read.wrong;
+            // (buttons the game says it has taken were not lost, wherever the pair is)
+            if (was) wrong += playHeldUp(seed, int(i), 2, true, OwnInput::Sent).missed;
+            if (!was || !read.lost || read.lock == int(i) + 1) continue; // (put in that very frame: nothing is left to plan)
+            const bool release = !(plain.asked[i] & ~plain.asked[i - 1]);
+            ++frames, known += read.missed > 0, releases += release, releasesKnown += release && read.missed > 0;
+            for (const auto& [k, p] : {std::pair{0, &without}, std::pair{1, &read}}) {
+                if (p->lock < 0) return std::printf("  the pair of seed %llu is not put\n", (unsigned long long)seed), false;
+                late[k] += p->lock - plain.lock, elsewhere[k] += p->put != plain.put;
+            }
+        }
+    }
+    std::printf("  frames without the buttons sent %ld, known %ld (let go late %ld, known %ld), taken for such wrongly %ld; frames later in all %ld -> %ld, put elsewhere %ld -> %ld\n", frames,
+                known, releases, releasesKnown, wrong, late[0], late[1], elsewhere[0], elsewhere[1]);
+    return releases >= 30 && releasesKnown == releases && known == frames && !wrong && late[1] < late[0] && elsewhere[1] <= elsewhere[0] && !quiet && same;
+}
+
+// Buttons set 13 ms after their sample, and the frame after it so long that it has them all the same: with the seat's own
+// input read nothing is planned anew - the same buttons, the pair put in the same frame as if they had been in time.
+static bool testLateButArrived() {
+    long frames = 0, same = 0, sameWithout = 0, arrived = 0, missed = 0;
+    for (uint64_t seed = 1; seed <= 20; ++seed) {
+        const HeldUp plain = playHeldUp(seed, -1, 2, true, OwnInput::Read);
+        bool shown = false;
+        for (size_t i = 1; i + 1 < plain.asked.size(); ++i) {
+            const bool was = shown;
+            shown = shown || (plain.inHand[i - 1] && plain.asked[i - 1]);
+            if (!was || !plain.inHand[i] || plain.asked[i] == plain.asked[i - 1]) continue;
+            const auto play = [&](OwnInput own) { return playHeldUp(seed, int(i) + 1, 1000.0 / 60, true, own, true); };
+            const HeldUp read = play(OwnInput::Read), without = play(OwnInput::None);
+            if (read.lost) continue;
+            ++frames, arrived += read.arrived, missed += read.missed;
+            same += read.asked == plain.asked && read.lock == plain.lock && read.put == plain.put;
+            sameWithout += without.asked == plain.asked && without.lock == plain.lock && without.put == plain.put;
+        }
+    }
+    std::printf("  buttons sent late that were in time %ld, known %ld; the round as with none late %ld (the own input not read: %ld)\n", frames, arrived, same, sameWithout);
+    return frames >= 40 && arrived == frames && same == frames && !missed && sameWithout < frames;
+}
+
 static bool testSpawnGap() {
     const std::array<Pair, 3> pairs{Pair{1, 2}, Pair{2, 3}, Pair{3, 4}};
     int failed = 0, total = 0;
@@ -1302,6 +1568,7 @@ int main(int argc, char** argv) {
         return 0;
     }
     if (argc == 2 && std::string(argv[1]) == "--spawn-gap") return testSpawnGap() ? 0 : 1;
+    if (argc == 2 && std::string(argv[1]) == "--caught-up") return int(!testCaughtUp()) + int(!testOwnInput()) + int(!testLateButArrived());
     if (argc == 2 && std::string(argv[1]) == "--clock-gap") return testClockGap() && testClockOtherSeat() && testClockPoseMatch() && testClockLateSample() ? 0 : 1;
     if (argc == 2 && std::string(argv[1]) == "delay") {
         const bool ok = testQuickTurnDelay() && testMeasuredDelays();
@@ -1383,7 +1650,14 @@ int main(int argc, char** argv) {
         ++checks;
         if (!b) ++failed, std::printf("FAIL %s\n", s);
     };
+    check(testStandsStill(), "the game stands still in a round: the seat counts as read, and what cannot be read is lost as before");
+    check(testStillLetsGo(), "the game stands still: what is held is let go once, and sent again as the game goes on");
+    check(testStoodWays(), "the game stood still now and then: every pair where it is reckoned, and put where the AI chose");
+    if (argc == 2 && std::string(argv[1]) == "--stands-still") return failed ? 1 : 0;
     check(testSpawnGap(), "the first frame in the hands after missing samples");
+    check(testCaughtUp(), "a frame made up for after the game was held up goes by with the buttons before those sent");
+    check(testLateButArrived(), "buttons sent late that the game has taken all the same: nothing is planned anew");
+    check(testOwnInput(), "the seat's own input tells of a frame gone by with the buttons before those sent, let go late as well");
     check(testClockGap(), "one missing sample on the slide: same buttons and lock as the complete round");
     check(testClockOtherSeat(), "clock sender checks that the other seat is read, playing, and on the same frame");
     check(testClockPoseMatch(), "clock sender checks the re-read pose against expected() and requires zero delay");
@@ -1403,6 +1677,20 @@ int main(int argc, char** argv) {
               "a loser's end read without 9/1 (12/6, 11/1): the buttons let go once a second read shows it");
         check(endedRoundLetsGo(5, 3, seat) && endedRoundLetsGo(8, 4, seat),
               "a winner's end (5/3, 8/4): the buttons let go once a second read shows it");
+    }
+    // With no window before the first pair, the short search must give the same inputs as the search ahead.
+    for (int id = 0; id < PLACEMENTS; ++id) {
+        const Timing& t = OTHER_MODEL_TIMING;
+        const auto p = spawnPair(t);
+        ai::InputPlanner now, ahead;
+        now.fastest = ahead.fastest = true;
+        now.fastestStates = PRIMARY_FASTEST_NOW14;
+        ahead.fastestAhead = 20000;
+        ahead.aheadWaits = true;
+        ahead.prepareFastest({}, p, placement(id), t, 100);
+        ai::InputPath a, b;
+        check(now.planSure({}, p, placement(id), t, 100, a) && ahead.planSure({}, p, placement(id), t, 100, b) &&
+              a.buttons == b.buttons && a.softDropRows == b.softDropRows, "opening with and without a window");
     }
     // Buttons that reach the game at once: the round is the one the AI plays when shown the round itself.
     for (int rules = 0; rules < 2; ++rules) {
@@ -3222,7 +3510,8 @@ int main(int argc, char** argv) {
         struct Press : ai::Agent {
             int calls = 0;
             void startRound(int, uint64_t) override {}
-            uint8_t frame(const ai::Observation&) override { ++calls; return BTN_DOWN; }
+            uint8_t button = BTN_DOWN;
+            uint8_t frame(const ai::Observation&) override { ++calls; return button; }
         } agent;
         const std::array<Pair, 3> pairs{{{Cell(1), Cell(2)}, {Cell(3), Cell(4)}, {Cell(2), Cell(3)}}};
         for (int me : {0, 1}) {
@@ -3240,6 +3529,29 @@ int main(int argc, char** argv) {
             const int before = agent.calls;
             check(feed(501, me) == 0 && feed(502, me) == 0 && agent.calls == before, "a CPU in the configured seat releases held input and receives no decisions");
             check(feed(503, 1 - me) == BTN_DOWN && agent.calls > before, "input resumes only when the configured seat is human again");
+            const auto input = [&](uint32_t tick, uint8_t bits) {
+                for (int seat = 0; seat < 2; ++seat) sample.seat[seat] = seatOf(seat, tick, 3, true, pairs);
+                sample.seat[me]->ownInput = bits;
+                return player.frame(sample, {});
+            };
+            input(504, 8);
+            const auto calls = agent.calls;
+            input(504, 0);
+            check(agent.calls == calls && !player.missed, "a repeated tick does not consume another input");
+            input(506, 0);
+            check(!player.missed && !player.arrived, "a skipped tick does not confirm the earlier command");
+            input(400, 0);
+            input(401, 0);
+            check(!player.missed, "an empty input in a new round does not inherit trust from the last round");
+            agent.button = BTN_LEFT;
+            input(402, 8);
+            player.undelivered();
+            const std::array<Pair, 3> next{pairs[1], pairs[2], pairs[0]};
+            for (int seat = 0; seat < 2; ++seat) sample.seat[seat] = seatOf(seat, 403, 4, true, next);
+            sample.seat[me]->ownInput = 1;
+            player.frame(sample, {});
+            agent.button = BTN_DOWN;
+            check(!player.arrived, "the next pair cannot confirm a late command for the previous pair");
         }
     }
     {

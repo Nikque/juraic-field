@@ -85,6 +85,7 @@ struct GeneratorHooks {
     std::function<void(const GeneratorProgress&)> progress;
     std::function<void(const Solution&, uint64_t seed, int count)> saved;
     std::function<void(const WideSolution&, uint64_t seed, int count)> savedWide; // 10 x 18 fields
+    bool english = false;
 };
 // Exit codes: 0 target reached, 1 attempt limit reached, 2 error, 3 cancelled.
 int runGenerator(const std::filesystem::path& configPath, const GeneratorHooks* hooks = nullptr,

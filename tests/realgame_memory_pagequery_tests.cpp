@@ -40,11 +40,49 @@ int main(){
     auto* untouched=VirtualAlloc(nullptr,page,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE);
     const auto before=read.timing.copies;check(!read.checked(uint64_t(untouched),out,1) && read.timing.copies==before,"nonresident page rejected before access");
     VirtualFree(untouched,0,MEM_RELEASE);
+    {
+        // A long piece with a page that may not be read, one that is code, and pages never used: those are zeros, the
+        // others are copied, and no page is brought in by it.
+        const size_t pages=600;
+        auto* part = static_cast<uint8_t*>(VirtualAlloc(nullptr, page * (pages + 1), MEM_RESERVE, PAGE_READWRITE));
+        check(part != nullptr, "own long fixture allocated");
+        if (!part) return 2;
+        // Keep the next page reserved so an adjacent allocation cannot extend the readable range.
+        if (!VirtualAlloc(part, page * pages, MEM_COMMIT, PAGE_READWRITE)) {
+            VirtualFree(part, 0, MEM_RELEASE);
+            return 2;
+        }
+        for(size_t i=0;i<pages;++i)if(i%7)std::memset(part+i*page,int(1+i%200),page);
+        DWORD old=0;VirtualProtect(part+page*3,page,PAGE_EXECUTE_READWRITE,&old);VirtualProtect(part+page*300,page,PAGE_READONLY,&old);
+        std::vector<uint8_t> copy(page*(pages-2)+50,uint8_t(255));
+        check(read.present(uint64_t(part)+page-25,copy.data(),copy.size()),"a long piece is copied as far as it is there");
+        bool right=true;
+        for(size_t k=0;k<copy.size();++k){const size_t i=(page-25+k)/page;right=right && copy[k]==(i%7 && i!=3 && i!=300?uint8_t(1+i%200):uint8_t(0));}
+        check(right,"... the pages that are data and in the working set, zeros for the others");
+        std::fill(copy.begin(),copy.end(),uint8_t(255));
+        check(read.resident(uint64_t(part)+page*301+5,copy.data(),page*6)==0,"... asked for whole, nothing of a piece with a page that is not there");
+        for(size_t i=301;i<pages;++i)std::memset(part+i*page,int(1+i%200),page);
+        const size_t tail = page * (pages - 301) - 5;
+        std::vector<uint8_t> whole(page * (pages - 301) + 1);
+        check(read.resident(uint64_t(part) + page * 301 + 5, whole.data(), tail) == tail &&
+                  std::memcmp(whole.data(), part + page * 301 + 5, tail) == 0,
+              "... and all of one that is there");
+        check(read.resident(uint64_t(part)+page*301,whole.data(),page*(pages-301)+1)<=page*(pages-301),"... no further than the memory goes");
+        PSAPI_WORKING_SET_EX_INFORMATION never{};never.VirtualAddress=part+page*7;
+        check(QueryWorkingSetEx(GetCurrentProcess(),&never,sizeof never) && !never.VirtualAttributes.Valid,"... and a page never used is not brought in");
+        check(!read.present(0,copy.data(),10) && !read.present(uint64_t(part),nullptr,10) && !read.present(uint64_t(part),copy.data(),0) && !read.present(UINT64_MAX-5,copy.data(),10),
+              "... nothing is asked for nowhere");
+        VirtualFree(part,0,MEM_RELEASE);
+        check(read.present(uint64_t(part),copy.data(),page*2) && std::all_of(copy.begin(),copy.begin()+std::ptrdiff_t(page*2),[](auto x){return x==0;}),"... memory that is gone is zeros");
+    }
+    std::fill_n(out, sizeof out, uint8_t(37));
+    read.present(UINT64_MAX - 5, out, 2);
+    check(out[2] == 37, "the last partial page cannot overwrite the next byte");
     const auto identity=p;p.creationTime++;PageQueryReader14 other;
     check(!other.open(p,error),"wrong process creation identity rejected");
     p=identity;p.imageBase++;check(!other.open(p,error),"wrong module base identity rejected");
     p=identity;p.image.timeStamp++;check(!other.open(p,error),"unsupported image identity rejected");
-    read.close();check(!read.checked(uint64_t(bytes),out,1),"closed handle rejected");
+    read.close();check(!read.checked(uint64_t(bytes),out,1) && !read.present(uint64_t(bytes),out,1),"closed handle rejected");
     VirtualFree(bytes,0,MEM_RELEASE);
     std::printf("page query: %d checks, %d failures\n",checks,failures);return failures?1:0;
 }

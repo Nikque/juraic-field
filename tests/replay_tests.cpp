@@ -43,9 +43,84 @@ static void testLiveThinkBudget() {
     check(s.aiLead == 1 && liveThinkBudget(s.aiLead, s.aiBudget) > 0, "aiLead 1 read from the settings file leaves the choice without a clock");
 }
 
+static std::string contents(const std::filesystem::path& path) {
+    std::ifstream input(path, std::ios::binary);
+    return {std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+}
+
+static void testChanceSettings() {
+    Settings s;
+    check(s.aiChanceVersus && s.aiChanceWatch, "chance defaults");
+    s.aiChanceVersus = s.aiChanceWatch = 0;
+    loadSettings(written("old-chance.ini", "colors=4\n"), s);
+    check(s.aiChanceVersus && s.aiChanceWatch, "old settings hide win chances");
+    loadSettings(written("range.ini", "aiChanceVersus=-3\naiChanceWatch=5\n"), s);
+    check(!s.aiChanceVersus && s.aiChanceWatch == 1, "chance bounds");
+    loadSettings(written("invalid.ini", "aiChanceVersus=x\naiChanceWatch=0x\n"), s);
+    check(s.aiChanceVersus && s.aiChanceWatch, "invalid chance setting");
+    SettingsTable table(s);
+    int rows = 0;
+    for (const auto& item : table.items) {
+        if (item.key != "aiChanceVersus" && item.key != "aiChanceWatch") continue;
+        check(item.section == SEC_AI && table.enabled(item, s) == lv50::BUILT, "chance row availability");
+        ++rows;
+    }
+    check(rows == 2, "missing chance row");
+    const auto path = written("chance.ini", "");
+    for (int mask = 0; mask < 4; ++mask) {
+        s.aiChanceVersus = mask & 1;
+        s.aiChanceWatch = mask >> 1;
+        check(saveSettings(path, s), "save chance settings");
+        Settings back;
+        loadSettings(path, back);
+        check(showLiveChances(back, false) == bool(mask & 1), "wrong versus display");
+        check(showLiveChances(back, true) == bool(mask & 2), "wrong watch display");
+    }
+}
+
+static void testLanguage() {
+    Settings settings;
+    settings.language = 2;
+    loadSettings(written("old.settings", "colors=4\n"), settings);
+    check(settings.language == 0, "a file without a language must follow the system");
+    const auto path = written("language.settings", "");
+    for (int choice : {2, 1, 0}) {
+        settings.language = choice;
+        check(saveSettings(path, settings), "saving the language");
+        const auto bytes = contents(path);
+        const auto at = bytes.find("language=");
+        check(at != bytes.npos && bytes.find("language=", at + 1) == bytes.npos, "language must occur once");
+        const char* expected = choice == 2 ? "en" : choice == 1 ? "ja" : "auto";
+        check(bytes.substr(at + 9, bytes.find_first_of("\r\n", at) - at - 9) == expected, "language name");
+        Settings back;
+        loadSettings(path, back);
+        check(back.language == choice, "reading the language");
+    }
+    ui::english = true;
+    check(netThreadsText(1, 8) == L"1 thread" && netThreadsText(2, 8) == L"2 threads", "thread counts");
+    check(std::wstring(netLevelText(51, true, true)) == L"Lv51 (Ex unavailable)  For AIs", "stand-in level in English");
+    check(std::wstring(netLevelText(51, true)) == L"Lv51Ex  For AIs", "Lv51Ex in English");
+    check(ui::diagnostic("lv50 フォルダーの net.lbin がありません") == "lv50/net.lbin is missing", "missing file");
+    ui::english = false;
+    check(std::wstring(netLevelText(51, true, true)) == L"Lv51（Exの代わり）　AI向け", "stand-in level in Japanese");
+    check(std::wstring(netLevelText(51, true)) == L"Lv51Ex　AI向け", "Lv51Ex in Japanese");
+}
+
 int main() {
     try {
+        testLanguage();
+        testChanceSettings();
         testLiveThinkBudget();
+        Replay replay;
+        ReplayIssue issue;
+        const auto rejects = [&](const char* text, ReplayIssue expected) {
+            check(!readReplayFile(written("issue", text), replay, issue) && issue == expected, text);
+        };
+        rejects("?", ReplayIssue::Header);
+        rejects("JURAIC_FIELD_REPLAY 1 4", ReplayIssue::Old);
+        rejects("JURAIC_FIELD_REPLAY 3 19", ReplayIssue::Format);
+        rejects("JURAIC_FIELD_REPLAY 1 5", ReplayIssue::Data);
+        check(!readReplayFile({}, replay, issue) && issue == ReplayIssue::Open, "open");
         const std::string v = std::to_string(TIMING_VERSION), one = "JURAIC_FIELD_REPLAY 1 " + v + "\n", two = "JURAIC_FIELD_REPLAY 2 " + v + "\n";
         const std::string round = "ROUND 1 3\n2x1,0 1x0,8\nEND\n";
 
@@ -120,6 +195,21 @@ int main() {
                   "a match to 200 rounds and 200 sets was not read back");
         }
 
+        for (int n : {-1, 0, 1, mostNetThreads()}) {
+            Settings s, back;
+            s.aiNetThreads = n;
+            s.rules.winsNeeded = s.rules.setsNeeded = 200;
+            const auto path = written("threads.settings", "");
+            check(saveSettings(path, s), "saving thread settings");
+            loadSettings(path, back);
+            check(back.aiNetThreads == n && back.rules.winsNeeded == 200 && back.rules.setsNeeded == 200, "saved match settings changed");
+        }
+        // (every core of the machine, unless it has more than the setting goes up to)
+        check(logicalCores() >= int(std::thread::hardware_concurrency()) && mostNetThreads(128) == 64 && mostNetThreads(32) == 32, "the most threads offered");
+        check(mostNetThreads(96, 48) == 48 && mostNetThreads(96, 96) == 64, "allowed processor groups");
+        check(netThreadsText(64, 128) == L"64 本" && netThreadsText(64, 64) == L"64 本（この PC の全部）" && netThreadsText(31, 32) == L"31 本" && netThreadsText(32, 32) == L"32 本（この PC の全部）",
+              "the thread count of the settings names the whole machine wrongly");
+
         // What the game writes is what it reads: both kinds.
         for (const int delay : {0, 7}) {
             Replay made;
@@ -131,9 +221,36 @@ int main() {
             const std::filesystem::path path = written(delay ? "saved-two.jfreplay" : "saved-one.jfreplay", "");
             Replay back;
             check(saveReplay(path, made) && loadReplay(path, back), "a replay the game writes was not read back");
+            const auto original = contents(path);
+            check(original.find("language=") == original.npos, "language in replay");
+            for (int choice : {1, 2}) {
+                made.settings.language = choice;
+                ui::english = choice == 2;
+                check(saveReplay(path, made) && contents(path) == original, "language changed replay bytes");
+                ui::english = choice != 2;
+                check(loadReplay(path, back), "replay in the other language");
+            }
             check(back.players == 2 && back.linkDelay == delay && back.rounds.size() == 2 && back.rounds[1].seed == 4242 && back.rounds[1].frames == log.frames,
                   "a replay read back is not the one that was written (delay " + std::to_string(delay) + ")");
         }
+        {
+            Replay loaded;
+            check(reads("ai-turns.jfreplay", one + "players 2\n" + round +
+                        "AI 1 lv39 7 1 1 1 1 2\n+0:3:-1:0:0 1:+4:2:1:3:14.+3\nAIEND\n", &loaded),
+                  "AI turns were not read");
+            const auto& turns = loaded.rounds.at(0).ai[1].choices;
+            check(turns.size() == 2 && turns[0].id == -1 && turns[0].widths.empty() &&
+                  turns[1].move == 1 && turns[1].pairs == 4 && turns[1].id == 2 && turns[1].late == 1 &&
+                  turns[1].cut == 3 && turns[1].widths == std::vector<int>{14, 3}, "AI turns changed");
+        }
+
+        const auto aiLine = [&](const std::string& choice) {
+            return reads("ai-choice.jfreplay", one + "players 2\n" + round + "AI 1 lv39 7 1 1 1 1 1\n" + choice + "\nAIEND\n");
+        };
+        check(aiLine("0:3:2:0:0") && aiLine("0:3:2:0:0:14.3"), "valid AI choice rejected");
+        for (const char* bad : {"0,3:2:0:0", "0:3:2:0:0x", "0:3:2:0:0:14:3", "0:3:2:0:0:14."})
+            check(!aiLine(bad), std::string("invalid AI choice accepted: ") + bad);
+
         // The win chances of a seat: read back as they were written. What they are written with holds nothing a version
         // that does not know them takes for anything of its own: such a version plays the replay without them.
         {
@@ -149,6 +266,10 @@ int main() {
             }
             const std::filesystem::path path = written("chance.jfreplay", "");
             check(saveReplay(path, made) && loadReplay(path, back) && back.rounds.size() == 2, "a replay with win chances was not read back");
+            const auto visible = contents(path);
+            check(visible.find("aiChance") == visible.npos, "display preference in replay");
+            made.settings.aiChanceVersus = made.settings.aiChanceWatch = 0;
+            check(saveReplay(path, made) && contents(path) == visible, "hiding chances changed the replay");
             for (int seat = 0; seat < 2; ++seat) {
                 const auto &was = made.rounds[0].chance[seat], &is = back.rounds[0].chance[seat];
                 check(was.size() == is.size() && back.rounds[1].chance[seat].empty() && back.rounds[0].ai[seat].name == made.rounds[0].ai[seat].name,
@@ -169,12 +290,71 @@ int main() {
             }
             check(words == 100 + 2 * 4 && !inside, "the win chances are not written as they are described: " + std::to_string(words) + " words");
         }
+        for (const char* bad : {"5,5000:10", "5:5000/10", "5:5000:-2", "5:5000:10x", "5:5000:10:1"})
+            check(!reads("chance-invalid.jfreplay", one + "players 2\n" + round + "CHANCE 0 1\n" + bad + "\nCHANCEEND\n"),
+                  std::string("invalid win chance accepted: ") + bad);
+        check(reads("chance-unknown.jfreplay", one + "players 2\n" + round + "CHANCE 1 1\n5:5000:-1\nCHANCEEND\n", &r) &&
+              r.rounds[0].chance[1].at(0).reads == -1, "unknown search count lost");
         check(reads("chance-0.jfreplay", one + "players 2\n" + round + "CHANCE 1 2\n5:5000:10 9:10000:0\nCHANCEEND\n", &r) && r.rounds[0].chance[1].size() == 2 &&
-              r.rounds[0].chance[1][0].value == 0.5f && r.rounds[0].chance[1][1].value == 1.0f && r.rounds[0].chance[0].empty(), "win chances were not read");
+              r.rounds[0].chance[1][0].value == 0.5f && r.rounds[0].chance[1][1].value == 1.0f && r.rounds[0].chance[1][1].reads == 0 && r.rounds[0].chance[0].empty(), "win chances were not read");
         for (const char* bad : {"CHANCE 2 1\n5:5000:10\nCHANCEEND\n", "CHANCE 0 2\n5:5000:10\nCHANCEEND\n", "CHANCE 0 1\n5:5000:10\n", "CHANCE 0 1\n5:10001:10\nCHANCEEND\n",
                                 "CHANCE 0 1\n5:x:10\nCHANCEEND\n", "CHANCE 0 2\n5:1:10 4:1:10\nCHANCEEND\n", "CHANCE 0"})
             check(!reads("chance-bad.jfreplay", one + "players 2\n" + round + bad), std::string("malformed win chances were read: ") + bad);
         check(!reads("chance-first.jfreplay", one + "players 2\nCHANCE 0 1\n5:5000:10\nCHANCEEND\n" + round), "win chances before any round were read");
+
+        // A game alone may go on for hours: it is read back as it was saved. What no game can be is refused.
+        {
+            Replay made, back;
+            made.players = 1;
+            RoundLog log;
+            log.seed = 7, log.frames.assign(size_t(3) * 60 * 60 * 60, uint16_t(juraic::BTN_LEFT));
+            made.rounds.push_back(log);
+            const std::filesystem::path path = written("hours.jfreplay", "");
+            check(saveReplay(path, made) && loadReplay(path, back) && back.rounds.size() == 1 && back.rounds[0].frames == log.frames, "a round of three hours was not read back");
+            check(!reads("days.jfreplay", one + "players 1\nROUND 5 99999999\n99999999x0,0\nEND\n"), "a round longer than a day was read");
+        }
+
+        // How a round ended: a line of its own after the round, read back as it was written; a version that does not know it
+        // takes no word of it for its own. A file without it is read as ever, one that ends in the middle of it is not.
+        {
+            Replay made, back;
+            made.players = 2;
+            for (int k = 0; k < 3; ++k) {
+                juraic::Round ended;
+                ended.start(made.settings.rules, 90 + uint64_t(k), 2);
+                RoundLog log;
+                log.seed = ended.seed;
+                for (int f = 0; f < 700 && ended.state == juraic::RoundState::Playing; ++f) {
+                    const uint8_t buttons[2] = {uint8_t(f / 9 % 2 ? juraic::BTN_DOWN : juraic::BTN_LEFT), uint8_t(f % 5 ? juraic::BTN_DOWN : juraic::BTN_CW)};
+                    juraic::PlayerEvents e[2];
+                    ended.step(buttons, e);
+                    log.frames.push_back(uint16_t(buttons[0] | buttons[1] << 8));
+                }
+                if (k != 1) log.result = roundSummary(ended); // (the second one says nothing)
+                if (k == 2) log.ai[0].name = "lv51", log.chance[0].push_back({5, 0.5f, 10});
+                made.rounds.push_back(log);
+            }
+            const std::filesystem::path path = written("result.jfreplay", "");
+            check(saveReplay(path, made) && loadReplay(path, back) && back.rounds.size() == 3, "a replay with the ends of its rounds was not read back");
+            for (size_t k = 0; k < 3; ++k)
+                check(back.rounds[k].result == made.rounds[k].result && back.rounds[k].result.empty() == (k == 1) && back.rounds[k].frames == made.rounds[k].frames, "the end of a round was read back otherwise");
+            check(back.rounds[2].ai[0].name == "lv51" && back.rounds[2].chance[0].size() == 1, "what stands after the end of a round was not read");
+            std::ifstream in(path, std::ios::binary);
+            int lines = 0;
+            for (std::string line; std::getline(in, line);) {
+                if (!line.starts_with("RESULT ")) continue;
+                ++lines;
+                std::istringstream words(line);
+                for (std::string word; words >> word;)
+                    check(word.find('=') == std::string::npos && word != "players" && word != "link" && word != "ROUND" && word != "AI" && word != "CHANCE",
+                          "a version before the line of the end would take a word of it for its own: " + word);
+            }
+            check(lines == 2, "the ends of the rounds are not written a line each");
+        }
+        check(reads("result.jfreplay", one + "players 2\n" + round + "RESULT state 1 frames 3\r\n" + round, &r) && r.rounds.size() == 2 && r.rounds[0].result == "state 1 frames 3" && r.rounds[1].result.empty(),
+              "the end of a round was not read");
+        check(!reads("result-cut.jfreplay", one + "players 2\n" + round + "RESULT state 1 fra") && !reads("result-first.jfreplay", one + "players 2\nRESULT state 1 frames 3\n" + round),
+              "a file that ends in the line of the end of a round, or begins with one, was read");
 
         std::cout << "replay tests passed: both kinds are read back; a replay of two machines without a delay a round can take, and a file that is not whole, are refused\n";
         return 0;

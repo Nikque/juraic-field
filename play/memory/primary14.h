@@ -6,7 +6,8 @@
 // Read only what a person sees on the screen: each seat's field (14 rows), the pair in play (colours, cell, half,
 // direction, whether it is in the player's hands, the count of pairs put) and the two pairs shown as next. No future
 // pair beyond those (readListedPairs14 aside, only while primaryListedPairs14 is set), the garbage random state only while primaryGarbageRandom14 is set,
-// and the local opponent's logical input only for the seat selected by primaryInputSeat14. Read/query access only.
+// and the local opponent's logical input only for the seat selected by primaryInputSeat14. The input of the seat played at
+// this PC (primaryOwnInputSeat14) is read to know which of its own buttons the game has taken. Read/query access only.
 //
 // How a seat is found: a board of 14 rows (scan14.h finds them by their own cell format) has the object that operates
 // the pair right beside it (owner14.h), which names the player and the field objects; the three name each other and
@@ -561,6 +562,9 @@ struct PrimarySeat14 {
     bool pairsKnown = false;      // `pairs` was read (the window stood still, and its first pair is the pair in play)
     std::array<juraic::Pair, 3> pairs{}; // the pair in play and the two shown as next
     std::optional<uint8_t> input; // 選んだ相手の席の論理入力。0は全て離れている。
+    // The buttons the game took in this frame from the seat played at this PC (primaryOwnInputSeat14; the bits of `input`).
+    // Another value alone is no new sample (samePrimarySeat14).
+    std::optional<uint8_t> ownInput;
     std::optional<PrimaryScore14> score;
     std::optional<uint32_t> garbageRandom; // current seat state; zero is valid
     std::optional<uint8_t> garbageCursor;  // 0..5, only for the verified rule that shuffles all six columns
@@ -650,7 +654,9 @@ inline std::optional<PrimarySeat14> readPrimarySeat14(const PrimaryBinding14& bi
         return {};
     };
     const bool readInput = !before->cpuControlled && primaryInputSeat14.load(std::memory_order_relaxed) == seat;
-    const auto inputBefore = readInput ? readPrimaryInput14(binding.context, b.player, seat, read) : std::nullopt;
+    const bool readOwn = !before->cpuControlled && primaryOwnInputSeat14.load(std::memory_order_relaxed) == seat;
+    const auto inputBefore = readInput || readOwn ? readPrimaryInput14(binding.context, b.player, seat, read)
+                                                  : std::nullopt;
     const auto cursorBefore = readCursor();
     if (!readStableField14(b.top, read, out.field)) return fail(PrimaryFault14::Board);
     std::optional<std::array<juraic::Pair, 3>> pairs;
@@ -704,8 +710,11 @@ inline std::optional<PrimarySeat14> readPrimarySeat14(const PrimaryBinding14& bi
                                               (listedOpening ? 0 : int(before->lockedPairs)) + 3, listed);
     out.score = readPrimaryScore14(binding.context, b.player, before->owner.operate, read);
     const auto cursorAfter = readCursor();
-    if (inputBefore && primaryInputSeat14.load(std::memory_order_relaxed) == seat && readPrimaryInput14(binding.context, b.player, seat, read) == inputBefore)
-        out.input = inputBefore->held;
+    if (inputBefore && readPrimaryInput14(binding.context, b.player, seat, read) == inputBefore) {
+        if (readInput && primaryInputSeat14.load(std::memory_order_relaxed) == seat) out.input = inputBefore->held;
+        if (readOwn && primaryOwnInputSeat14.load(std::memory_order_relaxed) == seat)
+            out.ownInput = inputBefore->held;
+    }
     const auto after = readPrimaryPose14(binding.context, b.player, read, placedAfter, fault, readRandom ? &randomAfter : nullptr);
     if (!after) return {};
     if (after->count108 != before->count108 || after->lockedPairs != before->lockedPairs || after->operating != before->operating || placedAfter != placedBefore ||

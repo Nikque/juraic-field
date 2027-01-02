@@ -10,15 +10,18 @@
 //   ROUND <seed> <frames> [BOARD <84 digits>]
 //   <count>x<buttons0>,<buttons1> ...   runs of equal frames
 //   END
+//   RESULT <roundSummary> [pair none | pair <x> <y> <direction> <upper> <gain>]   (the pair is for solo saves)
 //   AI <seat 0|1> <name> <seed> <width> <depth> <queues> <ahead> <choices>      (a seat an AI played; after the END of its round)
 //   <moves>:<pairs>:<placement>:<frames late>:<searches cut>[:<width>.<width>...] ...   one for every choice
 //   AIEND
 //   CHANCE <seat 0|1> <count>      (a seat whose AI read its win chance, Lv50 and Lv51; after the END of its round)
-//   <frame>:<win chance, in ten thousandths>:<positions read> ...      one for every choice
+//   <frame>:<win chance, in ten thousandths>:<positions read, -1 = unknown> ...      one for every choice
 //   CHANCEEND
 //
+// The RESULT line tells whether the replay goes as the game did that it records (play/session.h, asRecorded): a file
+// that was damaged, or one of a version with other rules, may end otherwise. A replay without it (before 1.3) says nothing.
 // The CHANCE lines are shown as the replay is played (play/main.cpp, drawViewer) and change nothing of it. A version
-// that does not know them passes over them, as over the AI lines.
+// that does not know either passes over them, as over the AI lines.
 // The AI lines are what the game's AI needs to make its choices again (in a measuring tool): the
 // seed of the agent, the search it was given, and what the clock decided in each choice (ai/pace.h,
 // X3Pace::Note; frames late = the frames the pair waited for its choice, ai/agent.h). Playing a
@@ -101,8 +104,14 @@ namespace play {
 //     its fall to the 14th row (Timing::garbageFrames), not a frame, and two pieces and more of which each falls on a
 //     column full to that row take 15 frames and more (Timing::emptyDrop). A replay of version 18 or before is played with these;
 //     a game of version 18 or before is refused as the other side of a match over a network.
+//  20: the rules of 5 to 19, and a pair whose child would come into a piece of the 14th row does not move to that side, as
+//     with a piece in any other row (stepPair, game/control.h). Before, the child was pushed to the side and the pair moved on.
+//     A replay of version 19 or before is played with this; a game of version 19 or before is refused as the other side of a
+//     match over a network.
+//     With cancel, use the eight-frame ceiling and kick rules, preserve the fall across floor kicks,
+//     count supported turns and full falls to nine, and limit voluntary quick rises to seven.
 // Replays of the versions before 5 are refused, and so is a file that begins with another first word.
-constexpr int TIMING_VERSION = 19;
+constexpr int TIMING_VERSION = 20;
 constexpr int OLDEST_VERSION = 5; // the oldest version that is read
 
 // One choice of an AI seat, and the AI of a seat in a round (name empty = a person, or a replay without AI lines).
@@ -122,6 +131,7 @@ struct RoundLog {
     bool hasBoard = false;
     juraic::GameField board; // start field of player 1 (practice)
     std::vector<uint16_t> frames; // buttons of player 1 | buttons of player 2 << 8
+    std::string result;           // Final summary and optional solo pair. Empty if no result was recorded.
     AiLog ai[2];
     std::vector<lv50::Chance::Point> chance[2]; // the win chance the AI of a seat read, by the frames (none: no such AI)
 };
@@ -153,6 +163,16 @@ inline std::string roundSummary(const juraic::Round& r) {
     return s.str();
 }
 
+// Include the falling pair in a solo save, keeping the text used by external replay checks unchanged.
+inline std::string soloResult(const juraic::Round& r, std::string summary) {
+    const auto& p = r.player[0];
+    if (p.phase != juraic::Phase::Control) return summary + " pair none";
+    const auto& q = p.pair;
+    std::ostringstream s;
+    s << summary << " pair " << int(q.x) << ' ' << int(q.y) << ' ' << int(q.dir) << ' ' << q.upper << ' ' << q.gain;
+    return s.str();
+}
+
 inline bool saveReplay(const std::filesystem::path& path, Replay& r) {
     std::error_code ignored;
     std::filesystem::create_directories(path.parent_path(), ignored);
@@ -161,7 +181,9 @@ inline bool saveReplay(const std::filesystem::path& path, Replay& r) {
     out << "JURAIC_FIELD_REPLAY " << (r.linkDelay ? 2 : 1) << ' ' << TIMING_VERSION << "\nplayers " << r.players << '\n';
     if (r.linkDelay) out << "link " << r.linkDelay << '\n';
     SettingsTable table(r.settings);
-    for (auto& item : table.items) out << item.key << '=' << item.value(r.settings) << '\n';
+    for (auto& item : table.items)
+        if (item.key != "language" && item.key != "aiChanceVersus" && item.key != "aiChanceWatch")
+            out << item.key << '=' << item.value(r.settings) << '\n';
     for (const RoundLog& round : r.rounds) {
         out << "ROUND " << round.seed << ' ' << round.frames.size();
         if (round.hasBoard) {
@@ -178,6 +200,7 @@ inline bool saveReplay(const std::filesystem::path& path, Replay& r) {
             i = j;
         }
         out << "\nEND\n";
+        if (!round.result.empty()) out << "RESULT " << round.result << '\n';
         for (int seat = 0; seat < 2; ++seat) {
             const AiLog& a = round.ai[seat];
             if (a.name.empty()) continue;
@@ -205,15 +228,49 @@ inline bool saveReplay(const std::filesystem::path& path, Replay& r) {
     return false;
 }
 
-inline bool loadReplay(const std::filesystem::path& path, Replay& r) {
+// The longest round that is read: a day. (A game alone goes on for as long as its player lives; versions before 1.3 read an
+// hour and no more, though a longer one was saved.)
+constexpr size_t MOST_FRAMES = size_t(24) * 60 * 60 * 60;
+
+// Read signed decimal fields directly from a replay token, including an optional leading plus.
+struct Numbers {
+    const char *at, *end;
+    explicit Numbers(const std::string& word) : at(word.data()), end(word.data() + word.size()) {}
+    template <class T> bool take(T& n) {
+        if (end - at > 1 && *at == '+' && at[1] != '-') ++at;
+        const auto read = std::from_chars(at, end, n);
+        at = read.ptr;
+        return read.ec == std::errc{};
+    }
+    bool skip(char sign) { return at != end && *at++ == sign; }
+    bool over() const { return at == end; }
+};
+
+enum class ReplayIssue { Open, Header, Format, Old, Data };
+
+inline bool readReplayFile(const std::filesystem::path& path, Replay& r, ReplayIssue& issue) {
+    issue = ReplayIssue::Open;
     std::ifstream in(path, std::ios::binary);
+    if (!in) return false;
     std::string word;
     int version = 0;
-    if (!(in >> word >> version >> r.timingVersion) || word != "JURAIC_FIELD_REPLAY" || (version != 1 && version != 2) || r.timingVersion < OLDEST_VERSION) return false;
+    issue = ReplayIssue::Header;
+    if (!(in >> word) || word != "JURAIC_FIELD_REPLAY") return false;
+    issue = ReplayIssue::Data;
+    if (!(in >> version >> r.timingVersion)) return false;
+    if (version != 1 && version != 2) {
+        issue = ReplayIssue::Format;
+        return false;
+    }
+    if (r.timingVersion < OLDEST_VERSION) {
+        if (r.timingVersion > 0) issue = ReplayIssue::Old;
+        return false;
+    }
     r = Replay{r.settings, 1, r.timingVersion, {}};
     r.settings.rules.setsNeeded = 1; // (a replay from before there were sets does not name them: its match was one set)
     r.settings.rules.cancel = false; // (... nor the cancel: its rounds were played without)
-    r.settings.aiEx = r.settings.aiEx1 = 0; // (... nor the Ex of a level, nor what a watched AI was told beyond the screen)
+    r.settings.aiEx = r.settings.aiEx1 = 0;
+    r.settings.aiFireLost = Settings{}.aiFireLost; // (... nor what Lv50 does in a lost round)
     for (int Settings::*told : {&Settings::aiPairs, &Settings::aiPairs1, &Settings::aiColumns, &Settings::aiColumns1, &Settings::aiRival, &Settings::aiRival1})
         r.settings.*told = 0;
     r.settings.rules.clearTopGarbage = r.timingVersion >= 15; // (before: garbage in the 13th row never cleared)
@@ -226,7 +283,7 @@ inline bool loadReplay(const std::filesystem::path& path, Replay& r) {
         } else if (word == "ROUND") {
             RoundLog round;
             size_t frames = 0;
-            if (!(in >> round.seed >> frames) || frames > 60 * 60 * 60) return false;
+            if (!(in >> round.seed >> frames) || frames > MOST_FRAMES) return false;
             std::string line, boardTag, cells, extra;
             std::getline(in, line);
             std::istringstream header(line);
@@ -256,6 +313,12 @@ inline bool loadReplay(const std::filesystem::path& path, Replay& r) {
             }
             if (word != "END" || round.frames.size() != frames) return false; // (a file cut off in the middle has no END)
             r.rounds.push_back(std::move(round));
+        } else if (word == "RESULT") {
+            std::string line;
+            if (r.rounds.empty() || !std::getline(in, line) || in.eof()) return false; // (a file cut off in this line)
+            line.erase(0, line.find_first_not_of(' '));
+            line.erase(line.find_last_not_of(" \r") + 1);
+            r.rounds.back().result = std::move(line);
         } else if (word == "AI") {
             int seat = -1;
             size_t choices = 0;
@@ -263,10 +326,15 @@ inline bool loadReplay(const std::filesystem::path& path, Replay& r) {
             if (!(in >> seat >> a.name >> a.seed >> a.width >> a.depth >> a.queues >> a.ahead >> choices) || seat < 0 || seat > 1 || r.rounds.empty()) return false;
             while (in >> word && word != "AIEND") {
                 AiChoice c;
-                std::istringstream part(word);
-                char colon = 0;
-                if (!(part >> c.move >> colon >> c.pairs >> colon >> c.id >> colon >> c.late >> colon >> c.cut)) return false;
-                for (int width = 0; part >> colon >> width;) c.widths.push_back(width);
+                Numbers part(word);
+                if (!part.take(c.move) || !part.skip(':') || !part.take(c.pairs) || !part.skip(':') ||
+                    !part.take(c.id) || !part.skip(':') ||
+                    !part.take(c.late) || !part.skip(':') || !part.take(c.cut)) return false;
+                while (!part.over()) {
+                    int width = 0;
+                    if (!part.skip(c.widths.empty() ? ':' : '.') || !part.take(width)) return false;
+                    c.widths.push_back(width);
+                }
                 a.choices.push_back(std::move(c));
             }
             if (word != "AIEND" || a.choices.size() != choices) return false;
@@ -277,11 +345,13 @@ inline bool loadReplay(const std::filesystem::path& path, Replay& r) {
             if (!(in >> seat >> count) || seat < 0 || seat > 1 || r.rounds.empty()) return false;
             std::vector<lv50::Chance::Point> points;
             while (in >> word && word != "CHANCEEND") {
-                std::istringstream part(word);
+                if (points.size() >= count) return false;
+                Numbers part(word);
                 lv50::Chance::Point p{};
-                char colon = 0;
                 int value = 0;
-                if (!(part >> p.frame >> colon >> value >> colon >> p.reads) || value < 0 || value > 10000 ||
+                if (!part.take(p.frame) || !part.skip(':') || !part.take(value) || !part.skip(':') ||
+                    !part.take(p.reads) || !part.over() ||
+                    p.reads < -1 || value < 0 || value > 10000 ||
                     p.frame < (points.empty() ? 0 : points.back().frame)) return false;
                 p.value = float(value) / 10000.0f;
                 points.push_back(p);
@@ -293,8 +363,7 @@ inline bool loadReplay(const std::filesystem::path& path, Replay& r) {
             if (eq == std::string::npos) continue;
             for (auto& item : table.items)
                 if (item.key == word.substr(0, eq)) {
-                    const int v = atoi(word.c_str() + eq + 1);
-                    item.value(r.settings) = v < item.low ? item.low : v > item.high ? item.high : v;
+                    item.value(r.settings) = item.taken(atoi(word.c_str() + eq + 1));
                 }
         }
     }
@@ -303,6 +372,11 @@ inline bool loadReplay(const std::filesystem::path& path, Replay& r) {
     //  it the buttons would be played as a match of one machine, which is another game; any other replay names none)
     if (version == 2 ? r.players != 2 || r.linkDelay < 1 : r.linkDelay != 0) return false;
     return (r.players == 1 || r.players == 2) && !r.rounds.empty();
+}
+
+inline bool loadReplay(const std::filesystem::path& path, Replay& r) {
+    ReplayIssue issue;
+    return readReplayFile(path, r, issue);
 }
 
 } // namespace play

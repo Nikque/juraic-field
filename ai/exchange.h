@@ -137,7 +137,7 @@ inline Duel playOut(const Observation& o, const PlanSet& a, const Plan* mine, co
                     if (bounded) bounded->held[who][id] = input, bounded->tried[who] |= bit;
                 }
             } else {
-                input = spawned.get(player.field, target);
+                input = spawned.get(player.field, target, d.wait[who]);
             }
             if (stop()) return;
             const int64_t lock = input.frames ? from + input.frames - 1 : -1;

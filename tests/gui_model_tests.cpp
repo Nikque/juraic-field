@@ -1,4 +1,5 @@
 #include "../gui/gui_urls.h"
+#include "../gui/self_test_wait.h"
 #include <iostream>
 #include <thread>
 using namespace juraic_gui;
@@ -21,6 +22,13 @@ static void saveTimeline(const std::filesystem::path& path, const std::vector<Fr
 }
 int wmain(int argc, wchar_t** argv) {
     try {
+        using namespace std::chrono_literals;
+        require(!idleObserved(2200ms, 14) && idleObserved(2500ms, 15), "idle observation ended before timer events");
+        require(!searchObserved(1500ms, 10, 2) && !searchObserved(1600ms, 9, 3) && searchObserved(1900ms, 10, 3),
+                "search observation ended before results and timers");
+        require(!idleObserved(2199ms, 20) && !searchObserved(1499ms, 12, 4), "observation time shortened");
+        require(!waitedLongEnough(2.9, 9, 3) && !waitedLongEnough(30, 1, 3) && waitedLongEnough(3, 3, 3) && waitedLongEnough(123, 0, 3),
+                "the time of a worker ended while other programs held the processor, or does not end");
         require(argc == 2, "need a writable test directory");
         std::filesystem::path root = argv[1];
         std::filesystem::create_directories(root);

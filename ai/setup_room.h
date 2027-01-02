@@ -19,9 +19,9 @@ inline std::optional<Landing> quietLanding(const Observation& o, Pair pair, int 
     InputPath path;
     if (!recorded) {
         if (picture) {
-            if (!planner.planSure(self.field, control, to, o.timing, o.rules.speedPercent, path) ||
+            if (!planner.traceSure(self.field, control, to, o.timing, o.rules.speedPercent, path) ||
                 planner.lostBySkip(self.field, control, to, o.timing, o.rules.speedPercent, path)) return {};
-        } else if (!planner.plan(self.field, control, to, o.timing, o.rules.speedPercent, path)) return {};
+        } else if (!planner.trace(self.field, control, to, o.timing, o.rules.speedPercent, path)) return {};
         for (const auto button : path.buttons) stepPair(control, self.field, button, o.timing, o.rules.speedPercent);
         if (!control.locked || placementId(control.placement()) != id) return {};
     }

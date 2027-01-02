@@ -139,7 +139,7 @@ inline bool findWaveFor(const BitField& f, Wave& w, int clearCount, bool details
         rest.columns(c);
         int x = 0;
         while (!c[x]) ++x;
-        const int y = std::countr_zero(unsigned(c[x]));
+        const int y = detail::lowest(unsigned(c[x]));
         const FieldBits g = BitField::group(FieldBits::cell(x, y), k);
         rest = rest.without(g);
         const int size = g.count();
@@ -183,8 +183,8 @@ inline int longestFall(const BitField& before, FieldBits erased) {
         const unsigned left = occ[x] & ~gone[x];
         if (!gone[x] || !left) continue;
         // erased cells below the highest remaining piece of the column
-        const unsigned below = (1u << std::bit_width(left)) - 1;
-        const int fall = std::popcount(gone[x] & below);
+        const unsigned below = (1u << detail::places(left)) - 1;
+        const int fall = detail::ones(gone[x] & below);
         if (fall > longest) longest = fall;
     }
     return longest;
@@ -206,8 +206,8 @@ inline WaveFall waveFall(const BitField& before, FieldBits erased) {
         if (!gone[x] || !left) continue;
         // a piece falls by the erased cells below it; the highest of each kind falls furthest
         const unsigned colour = left & ~unsigned(junk[x]), garbage = left & unsigned(junk[x]);
-        if (colour) fall.colour = std::max(fall.colour, std::popcount(gone[x] & ((1u << std::bit_width(colour)) - 1)));
-        if (garbage) fall.garbage = std::max(fall.garbage, std::popcount(gone[x] & ((1u << std::bit_width(garbage)) - 1)));
+        if (colour) fall.colour = std::max(fall.colour, detail::ones(gone[x] & ((1u << detail::places(colour)) - 1)));
+        if (garbage) fall.garbage = std::max(fall.garbage, detail::ones(gone[x] & ((1u << detail::places(garbage)) - 1)));
     }
     return fall;
 }
@@ -226,7 +226,7 @@ inline void garbageFloors(const GameField& g, int floors[W]) {
 // Adds `count` garbage pieces on top of column x; those above the 13th row are lost.
 // Returns the number actually added.
 inline int addGarbage(GameField& g, int x, int count) {
-    const int h = std::popcount(g.f.occupied().column(x));
+    const int h = detail::ones(g.f.occupied().column(x));
     const int room = H - h;
     const int n = count < room ? count : room;
     if (n <= 0) return 0;

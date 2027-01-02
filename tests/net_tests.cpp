@@ -133,10 +133,10 @@ static void testEnds() {
         for (int i = 0; i < 100; ++i) host.tick(), guest.tick();
         check(guest.state == NetPeer::Refused && guest.reason == "version" && host.state == NetPeer::Waiting, "a guest of another version was not refused");
     }
-    // The games of the version before the preview's ledger went over the line (16) and of the one whose next pair came a
-    // frame sooner (17) are refused, either end calling.
-    static_assert(TIMING_VERSION >= 18, "a match of two machines has the next pair a frame later from version 18 on");
-    for (const int before : {16, 17})
+    // The games of the version before the preview's ledger went over the line (16), of the one whose next pair came a
+    // frame sooner (17) and of the one whose pair moved on under a piece of the 14th row (19) are refused, either end calling.
+    static_assert(TIMING_VERSION >= 20, "a pair does not move with its child into a piece of the 14th row from version 20 on");
+    for (const int before : {16, 17, 19})
         for (int old = 0; old < 2; ++old) {
             auto wire = std::make_shared<FakeWire>();
             NetPeer host, guest;
@@ -397,9 +397,18 @@ static void testRoundLeftTogether() {
     check(end[0].replay.rounds.size() >= need && end[1].replay.rounds.size() >= need,
           "after the cut the two ends did not both end the round and the next: rounds " + std::to_string(end[0].replay.rounds.size()) + " and " +
               std::to_string(end[1].replay.rounds.size()) + ", wanted " + std::to_string(need));
-    for (size_t r = 0; r < need; ++r)
+    for (size_t r = 0; r < need; ++r) {
         check(end[0].replay.rounds[r].seed == end[1].replay.rounds[r].seed && end[0].replay.rounds[r].frames == end[1].replay.rounds[r].frames,
               "the two ends kept round " + std::to_string(r + 1) + " differently");
+        // (and how it ended, as its replay will: in the frame the round was over, whichever seat had played on)
+        const RoundLog& log = end[0].replay.rounds[r];
+        LinkedRound again;
+        again.start(end[0].settings.rules, log.seed, end[0].replay.linkDelay);
+        PlayerEvents e;
+        for (const uint16_t f : log.frames) again.play(0, uint8_t(f & 255), e), again.play(1, uint8_t(f >> 8), e);
+        check(log.result == roundSummary(again.round) && end[1].replay.rounds[r].result == log.result && again.round.state != RoundState::Playing && again.round.frame == int64_t(log.frames.size()),
+              "the end of round " + std::to_string(r + 1) + " is kept otherwise");
+    }
     std::cout << "round left together: the way toward end " << cut << " cut for 200 ticks after the other ended round " << need - 1 << "; both ended round " << need
               << " (tick " << tick << ")\n";
 }

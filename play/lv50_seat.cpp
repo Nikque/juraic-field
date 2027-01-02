@@ -48,6 +48,7 @@ struct Counted final : net::Evaluator, net::crew::Sharing {
         inner->eval(in, n, out);
     }
     const char* name() const override { return inner->name(); }
+    bool fatalOrder() const override { return inner->fatalOrder(); }
 };
 
 class RealGameSeat final : public seat::NetSeat, public RealSeat14 {
@@ -145,6 +146,8 @@ public:
     }
     uint32_t fallback() const override { return failure | NetSeat::fallback(); }
     bool farFallback() const override { return NetSeat::farFallback(); }
+    bool usingFar() const override { return NetSeat::usingFar(); }
+    void waiting() override { room().keep(); }
     int64_t farFallbackPairs() const override { return NetSeat::farFallbackPairs(); }
     void suspend() override { NetSeat::suspend(); }
 
@@ -337,18 +340,14 @@ std::unique_ptr<juraic::ai::Agent> makeNetSeat14(std::string& reason, int level,
         return {};
     }
     try {
-        auto config = lv50::seatConfig(*prepared, level == 51 && listed);
-        if (level == 51 && !config.room.farEvaluator) {
-            config.room.farReady = &lv50::farAvailable;
-            config.room.loadFar = []() -> std::shared_ptr<net::Evaluator> {
-                if (auto extra = lv50::prepared(lv50::FAR_WEIGHT)) return lv50::seatConfig(*extra).room.evaluator;
-                return {};
-            };
-        }
-        lv50::applyReading(config, 1, true);
+        const bool shows = level == 51;
+        auto config = lv50::seatConfig(*prepared, shows && listed ? lv50::prepared(lv50::FAR_WEIGHT) : nullptr);
+        if (shows && !config.room.farEvaluator && !lv50::farFailed) lv50::takeFarLater(config); // （読み込めなかった重みは、待たない）
+        lv50::applyReading(config, lv50::machineFor(config), 1, true);
+        config.fireLost = &lv50::fireLost;
         auto result = std::make_unique<RealGameSeat>(std::move(config));
         result->netLevel = level;
-        result->farWeight = level == 51 && listed && lv50::farAvailable;
+        result->farWeight = shows && listed && lv50::farAvailable;
         reason.clear();
         return result;
     } catch (const std::exception& e) {
@@ -376,6 +375,7 @@ struct Failing final : net::Evaluator {
         inner->eval(in, n, out);
     }
     const char* name() const override { return inner->name(); }
+    bool fatalOrder() const override { return inner->fatalOrder(); }
 };
 
 // 返しの局の相手：13個目を置くまで消えず、1組で長い連鎖になる盤。

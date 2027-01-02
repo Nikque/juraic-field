@@ -1,4 +1,5 @@
 #pragma once
+#include "english.h"
 // The mode in which Juraic plays 2P of the real game (play/realgame_win.h), the Windows build: the way the buttons go
 // to the real game. One of: the virtual pad of the driver ViGEmBus (play/realgame_pad_win.h), or the keys of the
 // keyboard with no driver (play/realgame_keys_win.h) - by scan code, by virtual key code, or as messages of the real
@@ -14,7 +15,9 @@ namespace play {
 class RealPad {
 public:
     enum Way { WAY_PAD, WAY_KEYS, WAY_KEYS_VIRTUAL, WAY_KEYS_WINDOW, WAYS };
-    static constexpr const wchar_t* WAY_NAMES[WAYS] = {L"仮想パッド（ViGEmBus）", L"キーボード入力（スキャンコード）", L"キーボード入力（仮想キーコード）", L"キーボード入力（ウィンドウメッセージ）"};
+    static constexpr ui::Label WAY_NAMES[WAYS] = {L"仮想パッド（ViGEmBus）", L"キーボード入力（スキャンコード）",
+                                                  L"キーボード入力（仮想キーコード）",
+                                                  L"キーボード入力（ウィンドウメッセージ）"};
     static constexpr const char* WAY_RECORD_NAMES[WAYS] = {"the virtual pad", "keys by scan code", "keys by virtual key code", "keys as messages of the window"};
 
     VirtualPad pad;

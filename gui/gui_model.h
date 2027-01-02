@@ -133,7 +133,9 @@ struct Frame {
     Board board;
     std::vector<Point> marked; // white rings: the pieces that clear first
     std::vector<Point> pair;   // yellow rings: a last pair that fires the chain
-    std::string label;
+    enum class Stage { Editing, Ready, Settled, Firing, Cleared, Dropped, AllClear, Extras };
+    Stage stage;
+
     int chain = 0;
     int score = 0;
 };
@@ -144,7 +146,7 @@ inline std::vector<Frame> timeline(const Solution& s) {
     const std::string problem = verifySolution(s);
     if (!problem.empty()) throw std::runtime_error("盤面の検証に失敗しました: " + problem);
     std::vector<Frame> frames;
-    Frame first{boardFromBits(s.field), pointsOf(s.trigger), {}, "発火直前: " + std::to_string(s.targetChain) + "連鎖"};
+    Frame first{boardFromBits(s.field), pointsOf(s.trigger), {}, Frame::Stage::Firing};
     for (int id = 0; id < PAIR_POSITIONS; ++id)
         if (s.firePairs >> id & 1) {
             first.pair = pointsOf(pairCells(s.field, id));
@@ -157,11 +159,11 @@ inline std::vector<Frame> timeline(const Solution& s) {
     for (int n = 1; findWave(f, w); ++n) {
         score += waveScore(w, n);
         f.erase(w.cleared | w.garbage);
-        frames.push_back({boardFromBits(f), {}, {}, std::to_string(n) + "連鎖目: 消去後・落下前", n, score});
+        frames.push_back({boardFromBits(f), {}, {}, Frame::Stage::Cleared, n, score});
         f.drop();
-        frames.push_back({boardFromBits(f), {}, {}, std::to_string(n) + "連鎖目: 落下後", n, score});
+        frames.push_back({boardFromBits(f), {}, {}, Frame::Stage::Dropped, n, score});
     }
-    frames.back().label = f.empty() ? "連鎖終了: 全消し" : "連鎖終了: 余剰が残る";
+    frames.back().stage = f.empty() ? Frame::Stage::AllClear : Frame::Stage::Extras;
     return frames;
 }
 // The same for a 10 x 18 result.
@@ -169,7 +171,7 @@ inline std::vector<Frame> timeline(const WideSolution& s) {
     const std::string problem = gridVerifySolution(s);
     if (!problem.empty()) throw std::runtime_error("盤面の検証に失敗しました: " + problem);
     std::vector<Frame> frames;
-    Frame first{boardFromGrid(s.field), pointsOf(s.trigger), {}, "発火直前: " + std::to_string(s.targetChain) + "連鎖"};
+    Frame first{boardFromGrid(s.field), pointsOf(s.trigger), {}, Frame::Stage::Firing};
     for (int id = 0; id < gridPairPositions<G10>(); ++id)
         if (s.firePairs >> id & 1) {
             first.pair = pointsOf(gridPairCells(s.field, id));
@@ -182,11 +184,11 @@ inline std::vector<Frame> timeline(const WideSolution& s) {
     for (int n = 1; findWave(f, w); ++n) {
         score += gridWaveScore(w, n);
         f.erase(w.cleared | w.garbage);
-        frames.push_back({boardFromGrid(f), {}, {}, std::to_string(n) + "連鎖目: 消去後・落下前", n, score});
+        frames.push_back({boardFromGrid(f), {}, {}, Frame::Stage::Cleared, n, score});
         f.drop();
-        frames.push_back({boardFromGrid(f), {}, {}, std::to_string(n) + "連鎖目: 落下後", n, score});
+        frames.push_back({boardFromGrid(f), {}, {}, Frame::Stage::Dropped, n, score});
     }
-    frames.back().label = f.empty() ? "連鎖終了: 全消し" : "連鎖終了: 余剰が残る";
+    frames.back().stage = f.empty() ? Frame::Stage::AllClear : Frame::Stage::Extras;
     return frames;
 }
 // The frame shown when a result is selected ("発火へ").

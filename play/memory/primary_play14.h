@@ -1470,6 +1470,17 @@ constexpr uint64_t PRIMARY_SEAT_FRESH_US14 = 100000;
 inline bool primarySeatFresh14(uint64_t seatReadUs, uint64_t nowUs) {
     return seatReadUs != 0 && (nowUs <= seatReadUs || nowUs - seatReadUs <= PRIMARY_SEAT_FRESH_US14);
 }
+// The seat played is read by the memory: so by a sample of late - or, while the game stands still in a round (a pause) and no new
+// sample comes, by both seats read whole of late (`bothUs`: PrimaryRuntime14::Status).
+inline bool primarySeatRead14(bool bound, bool round, uint64_t seatReadUs, uint64_t bothUs, uint64_t nowUs) {
+    return bound && (primarySeatFresh14(seatReadUs, nowUs) || (round && primarySeatFresh14(bothUs, nowUs)));
+}
+// The game stands still in a round: both seats are read whole, and their counters have not gone on for PRIMARY_STILL_US14.
+// Nothing of the play is held then (a menu may be open), until a frame of the game goes by.
+constexpr uint64_t PRIMARY_STILL_US14 = 100000;
+inline bool primaryStandsStill14(bool round, uint64_t bothUs, uint64_t movedUs, uint64_t nowUs) {
+    return round && primarySeatFresh14(bothUs, nowUs) && movedUs && nowUs > movedUs && nowUs - movedUs > PRIMARY_STILL_US14;
+}
 #if JURAIC_NET_SEAT
 inline void preparePrimaryAgent14(juraic::ai::Agent* agent, bool cancel);
 #endif
@@ -1536,6 +1547,8 @@ public:
     long filled = 0;    // ... of those, frames played on as the engine has them (the others: begun anew)
     long recovered = 0; // pairs found in the air with no placement, taken up from where they were
     long corrections() const { return input_.corrections; } // frames the pair was not where the buttons sent should have it
+    long missed = 0;    // frames the game went on with the buttons before those sent for them, as the pair or the seat's own input shows it
+    long arrived = 0;   // ... taken for such (undelivered), and gone by with the buttons sent for them, as the seat's own input shows it
     const std::optional<juraic::Player>& expected() const { return input_.expected(); } // the own side as reckoned after the frame the last buttons are for
     long repaired() const { return pose_.repaired; }
     // The buttons of the last frame were set too late to reach the game in it (PredictiveInput::undelivered); a tap
@@ -1545,6 +1558,15 @@ public:
         // A late sample for a frame already sent by the clock must not roll back to the button before the clock send.
         if (clockedFrame_) return;
         input_.undelivered();
+        if (tapAt_ == last_) tapAt_ = -1;
+    }
+    // The buttons of the last frame were let go while the game stood still (primaryStandsStill14): its next frame goes by with
+    // nothing held. What is asked for with the next sample is sent again.
+    void released() {
+        clockAt_ = 0;
+        if (clocked_) clocked_ = uint8_t(0);
+        else input_.released();
+        held_ = 0;
         if (tapAt_ == last_) tapAt_ = -1;
     }
 
@@ -1585,6 +1607,10 @@ public:
     }
 
     static constexpr int FILL = 6; // so many frames without a sample are played on as the engine has them
+    // The time between the samples of two frames in a row that tells of a game held up: more than HELD_US for a frame that
+    // took long, less than CAUGHT_UP_US for one made up for after it - which the game may play without having read the pad
+    // again. Between the two a frame has the buttons sent for it. (Samples without a clock tell nothing.)
+    static constexpr uint64_t CAUGHT_UP_US = 12000, HELD_US = 20000;
 
     uint8_t frame(const PrimarySample14& s, const std::array<int, 2>& notice) {
         if (s.generation != generation_) {
@@ -1600,7 +1626,7 @@ public:
             recoveredPair_ = endedSeat_ = -1;
             terminalSeen_ = {};
             held_ = 0;
-            playing_ = false;
+            playing_ = ownInputTold_ = false;
         }
         const auto& own = s.seat[size_t(me_)];
         for (const auto& seat : s.seat)
@@ -1656,6 +1682,7 @@ public:
 #endif
         if (observer.round() != round_) {
             round_ = observer.round();
+            ownInputTold_ = false;
             input_.reset(), pose_.reset(), playing_ = false, aimless_ = 0, recoveredPair_ = -1;
             resetMeasure();
 #if JURAIC_NET_SEAT
@@ -1697,6 +1724,29 @@ public:
         } else if (playing_ && tick < last_) {
             input_.reset(), pose_.reset(), aimless_ = 0;
         }
+        // A frame made up for after the game was held up may have gone by with the buttons of the frame before it: the pair
+        // is then where those bring it, not where the ones sent for it do. Known at once, the way of the pair is planned
+        // from there with this sample. (Buttons let go late bring the pair to the same place: the seat's own input, where it
+        // is read, tells of them as well. Once it has shown buttons as they were sent it alone decides, wherever the pair is:
+        // what else moved the pair, or kept it, is another matter. So with buttons taken for sent too late that were not.)
+        if (const uint64_t since = s.observedUs - std::exchange(seenUs_, s.observedUs);
+            playing_ && tick == last_ + 1 && own->placed && own->pose.operating && seen_.self().phase == juraic::Phase::Control) {
+            const auto earlier = input_.earlier();
+            const auto given = input_.given();
+            const uint8_t taken = primaryInputButtons14(own->ownInput.value_or(0));
+            ownInputTold_ = ownInputTold_ || (own->ownInput && given && *given && taken == *given);
+            const bool told = own->ownInput && ownInputTold_, reached = told && given && taken == *given;
+            if (reached && input_.delivered()) ++arrived;
+            bool stayed = told && !reached && earlier && taken == *earlier;
+            if (!told && earlier && since && (since < CAUGHT_UP_US || since > HELD_US)) {
+                const auto brought = input_.brought(own->pose.x, own->pose.y, own->pose.upper, own->pose.dir);
+                stayed = brought.stayed && !brought.given;
+            }
+            if (stayed) {
+                input_.undelivered(), ++missed;
+                if (tapAt_ == last_) tapAt_ = -1;
+            }
+        }
         // When the sample for tick == last_ + 1 arrives late after a clock send, treat that frame as already sent.
         const bool alreadySent = playing_ && tick == last_ + 1 && clocked_.has_value();
         if (!alreadySent) clocked_.reset();
@@ -1732,6 +1782,8 @@ private:
     juraic::ai::Observation seen_, shown_;
     int me_ = 0;
     int64_t last_ = -1;
+    uint64_t seenUs_ = 0; // the clock of the sample of that frame
+    bool ownInputTold_ = false; // the seat's own input has shown buttons as they were sent, in this round
     uint64_t generation_ = 0;
     bool playing_ = false;
     int endedSeat_ = -1;

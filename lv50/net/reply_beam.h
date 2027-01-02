@@ -28,6 +28,7 @@
 #include <algorithm>
 #include <atomic>
 #include <bit>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <vector>
@@ -108,15 +109,9 @@ public:
         m.add(top);
         return m.done();
     }
-    // この設定の物にする（前と違えば空にする）。読んでいるスレッドが無い時に呼ぶ。
-    void open(const Rules& rules, const Timing& timing, const ai::Params& p) {
-        ai::Params same = p; // （ビームの形と、局面ごとに変わる物は、盤の値に効かない）
-        same.beamWidth = same.beamDepth = same.beamQueues = same.beamThirdMax = 0, same.reachClearHeld = false;
-        if (slots_ && rules == rules_ && timing == timing_ && same == params_) return;
-        const Raised up;
-        slots_ = std::make_unique<Slot[]>(SLOTS);
-        rules_ = rules, timing_ = timing, params_ = same;
-    }
+    Values(const Rules& rules, const Timing& timing, const ai::Params& p)
+        : slots_(std::make_unique<Slot[]>(SLOTS)), rules_(rules), timing_(timing), params_(p) {}
+    bool matches(const Rules& r, const Timing& t, const ai::Params& p) const { return r == rules_ && t == timing_ && p == params_; }
     bool find(const Key& k, int& value) const {
         const Slot& s = slots_[size_t(k.b) & (SLOTS - 1)];
         const uint64_t data = s.data.load(std::memory_order_relaxed);
@@ -140,8 +135,85 @@ private:
     ai::Params params_;
 };
 
+// 盤の値の控えを、初めの読みと続きの読みで1つにする。読んでいる間に返したり、別の設定の物に替えたりしても、読んでいる側は、終わるまで元の物を使う。
+class ValueStore {
+public:
+    std::shared_ptr<Values> open(const Rules& rules, const Timing& timing, ai::Params p) {
+        p.beamWidth = p.beamDepth = p.beamQueues = p.beamThirdMax = 0, p.reachClearHeld = false;
+        const Raised up; // （錠を持つ間は、優先度を下げない）
+        std::lock_guard<std::mutex> g(lock_);
+        if (!current_ || !current_->matches(rules, timing, p)) current_ = std::make_shared<Values>(rules, timing, p);
+        return current_;
+    }
+    void release() {
+        std::lock_guard<std::mutex> g(lock_);
+        current_.reset();
+    }
+private:
+    std::mutex lock_;
+    std::shared_ptr<Values> current_;
+};
+
+struct Deals {
+    int queues = 0;
+    std::vector<Pair> pairs;
+    Pair at(int q, int n) const { return pairs[size_t(n) * size_t(queues) + size_t(q)]; }
+};
+
+// Draw without replacement. Only expose the requested prefix to the sampler.
+inline Deals dealsOf(const View& v, const Pair* known, int knownCount, int queues, int count) {
+    const Rules& rules = v.setup->rules;
+    Tsumo cycle;
+    int used[8]{}, size = 0;
+    uint64_t seed = 0;
+    const auto add = [&](Cell c) {
+        if (size == 2 * TSUMO_PAIRS) return;
+        cycle.piece[size_t(size++)] = c;
+        ++used[c];
+        seed = splitmix64(seed) ^ uint64_t(c);
+    };
+    for (int k = 0; k < v.past; ++k) {
+        const auto x = v.dealt[size_t(k)];
+        add(Cell(x >> 3)), add(Cell(x & 7));
+    }
+    for (int k = 0; k < knownCount; ++k) add(known[k].axis), add(known[k].child);
+    const int head = rules.correctedPieces();
+    int end = size;
+    for (int i = 0; i < 4; ++i) {
+        const Cell c = rules.palette[size_t(i)];
+        for (int j = used[c]; j < TSUMO_PAIRS / 2 && end < 2 * TSUMO_PAIRS; ++j)
+            cycle.piece[size_t(end++)] = c;
+    }
+    Deals d;
+    d.queues = queues;
+    d.pairs.resize(size_t(count) * size_t(queues));
+    Rng rng(splitmix64(seed), 0x6465616C73);
+    const int first = std::max(0, v.pub.player[v.seat].nextPair - 1) + knownCount;
+    for (int q = 0; q < queues; ++q) {
+        Tsumo t = cycle;
+        const int take = std::min(end - size, 2 * count);
+        rng.partialShuffle(t.piece.data() + size, size_t(end - size), size_t(size < head ? end - size : take));
+        if (size < head) {
+            bool kept[8]{};
+            int colors = 0, from = head;
+            for (int i = 0; i < head; ++i) {
+                Cell& c = t.piece[size_t(i)];
+                if (kept[c]) continue;
+                if (colors < 3) kept[c] = true, ++colors;
+                else {
+                    while (from < end && !kept[t.piece[size_t(from)]]) ++from;
+                    if (from < end) std::swap(c, t.piece[size_t(from++)]);
+                }
+            }
+        }
+        for (int k = 0; k < count; ++k) d.pairs[size_t(k * queues + q)] = t.pair(first + k);
+    }
+    return d;
+}
+
 class Beam {
 public:
+    explicit Beam(std::shared_ptr<ValueStore> values = std::make_shared<ValueStore>()) : values_(std::move(values)) {}
     static constexpr int ARRIVALS = 256; // 1つの盤に残す来方の数（始めの手の数より多い事）
     static constexpr int SPARE = 8192; // それより多く要る盤が、1つの層で合わせて使える数
     // 試験用：everyArrival は、来方に優劣を付けず（中身が同じ物だけをまとめる）、盤の値も控えない。limit・spare は、残す来方の数の上限。
@@ -149,6 +221,8 @@ public:
     int limit = ARRIVALS, spare = SPARE;
     std::atomic<int64_t> thinned{0}, listed{0}, arrivals{0}; // 上限に当たった盤の数、来方を並べた盤の数、残した来方の数
 #ifdef LV50_SAME_CHECK
+    bool separateSamples = false;
+    std::atomic<int64_t> resumed{0};
     std::atomic<int64_t> disordered{0}; // 来方の並びの順（before）が崩れていた数
 #endif
     // 途中でやめる：turn の番号が mine から変わったら、search は読みをやめて halted を立てる（その答えは使えない）。空：やめない。
@@ -158,9 +232,13 @@ public:
     // 前の読みの控え（使う）と、この読みの控え（書く時は1本で読む）。空：使わない、書かない。
     const Kept* held = nullptr;
     Kept* leaves = nullptr;
+    bool deal = false, together = false;
+    // 1本で読む時：見本を1つ読み終えるたびに（最後の1つのほか）、そこまでの見本だけの答え（told がその数）を渡す。空：渡さない。
+    std::function<void(const ai::BuildResult&)> some;
+    int firstSample = 1; // Only assemble prefixes the receiver uses.
     bool deeper = false, wider = false; // 直前の search に、読み残しがあったか：深さの限りで（攻めが降る前に組が尽きた）、幅の限りで
     int most = 0; // 直前の search の、1つの層に残した盤の一番多い数
-    void release() { idle_.clear(); } // 置き場を返す（盤の値の控えは残す）。読んでいるスレッドが無い時に呼ぶ
+    void release() { idle_.clear(); } // 置き場を返す（盤の値の控えは ValueStore の物なので、ここでは返さない）。読んでいるスレッドが無い時に呼ぶ
 
     // need：作った個数と降った個数の和がこれ以上なら、上回って返せる（向かって来る合計 + 1）。その並びは、そこで終わる。
     // struck：根で確定している分を、向かって来る攻めとして扱う（Outlook::struck）。
@@ -172,11 +250,44 @@ public:
     int workers(int threads) const { return leaves ? 1 : threads; }
     ai::BuildResult search(const View& v, int need, bool struck, const Pair* known, int knownCount, const ai::Params& p, int threads = 1, int enough = NEVER) {
         const int queues = p.queues(), depth = p.depth();
+        visible_ = together && knownCount < depth ? std::clamp(knownCount, 1, 3) : 1;
+        unseen_ = deal && knownCount < depth && v.setup->rules.colorsInPlay() == 4
+                      ? dealsOf(v, known, knownCount, queues, depth - knownCount)
+                      : Deals{};
         need_ = need, enough_ = enough, first_ = v.pub.player[v.seat].nextPair - 1;
         deeper = wider = halted = false, most = 0;
         shares_ = knownCount > SHARED && !everyArrival ? knownCount : 0;
-        if (shares_) values_.open(v.setup->rules, v.setup->timing, p);
+        if (shares_) active_ = values_->open(v.setup->rules, v.setup->timing, p);
+        struct Done {
+            std::shared_ptr<Values>& active;
+            ~Done() {
+                const Raised up; // （最後の持ち主なら、表をここで返す）
+                active.reset();
+            }
+        } done{active_};
         std::vector<Told> told(static_cast<size_t>(queues));
+        std::vector<uint32_t> dies; // （見本ごとの、窒息して負ける手。初めに要る時に数える）
+        const auto resultOf = [&](int count) { // 始めの count 個の見本の答え
+            if (dies.empty()) {
+                dies.resize(size_t(queues));
+                if (knownCount > 0) losing(v, known[0], queues, dies.data());
+            }
+            if (visible_ > 1) choose(told, count);
+            ai::BuildResult r;
+            r.depth = depth, r.told = std::min(count, ai::QUEUES_TOLD);
+            for (int q = 0; q < count; ++q) {
+                const Told& t = told[size_t(q)];
+                r.nodes += t.nodes;
+                for (int id = 0; id < PLACEMENTS; ++id) {
+                    const int best = dies[size_t(q)] >> id & 1 ? -1 : t.best[id];
+                    if (q < ai::QUEUES_TOLD) r.each[q][id] = best;
+                    if (best >= 0) r.alive |= 1u << id, r.sum[id] += best, r.points[id] = std::max(r.points[id], best);
+                }
+            }
+            for (int id = 0; id < PLACEMENTS; ++id)
+                if ((r.alive >> id & 1) && (r.best < 0 || r.sum[id] > r.sum[r.best])) r.best = id;
+            return r;
+        };
         // 見えている組の間は、どの見本も同じ：見えないおじゃまの列が効く所まで、1回だけ読む。
         std::unique_ptr<Work> common = borrow();
         begin(*common, v, struck, 0, p);
@@ -196,37 +307,76 @@ public:
         }
         if (shared == depth || common->layer.empty()) std::fill(told.begin(), told.end(), common->told);
         else {
+            // Save only prefixes that a later sample can use. Never wait for another reader to finish.
+            struct Prefix {
+                int source = -1, end = 0;
+                std::unique_ptr<Work> saved;
+            };
+            std::vector<Prefix> prefixes;
+            bool reuse = unseen_.queues && shared == knownCount && !common->race.hidden() && queues > 1;
+#ifdef LV50_SAME_CHECK
+            if (separateSamples) reuse = false;
+#endif
+            if (reuse) {
+                prefixes.resize(size_t(queues));
+                for (int q = 1; q < queues; ++q)
+                    for (int i = 0; i < q; ++i) {
+                        int k = shared;
+                        while (k < depth) {
+                            const Pair a = unseen_.at(i, k - shared), b = unseen_.at(q, k - shared);
+                            if (a.axis != b.axis || a.child != b.child) break;
+                            ++k;
+                        }
+                        auto& prefix = prefixes[size_t(q)];
+                        if (k > shared && k > prefix.end) prefix.source = i, prefix.end = k;
+                    }
+            }
             const auto run = [&](size_t q) {
-                std::unique_ptr<Work> w = borrow();
-                begin(*w, v, struck, int(q), p);
-                if (shared) resume(*w, *common);
-                for (int k = shared; k < depth && !w->layer.empty() && !stopped(); ++k) grow(*w, v, k, known, knownCount, p, int(q));
-                told[q] = w->told;
+                std::unique_ptr<Work> w;
+                int start = shared;
+                if (!prefixes.empty() && prefixes[q].source >= 0) {
+                    const std::lock_guard<std::mutex> guard(lock_);
+                    if (prefixes[q].saved) {
+                        w = std::move(prefixes[q].saved);
+                        start = prefixes[q].end;
+#ifdef LV50_SAME_CHECK
+                        ++resumed;
+#endif
+                    }
+                }
+                if (!w) {
+                    w = borrow();
+                    begin(*w, v, struck, int(q), p);
+                    if (shared) resume(*w, *common);
+                }
+                for (int k = start; k < depth && !w->layer.empty() && !stopped(); ++k) {
+                    grow(*w, v, k, known, knownCount, p, int(q));
+                    if (w->race.hidden() || stopped()) continue;
+                    for (size_t i = q + 1; i < prefixes.size(); ++i) {
+                        auto& next = prefixes[i];
+                        if (next.source != int(q) || next.end != k + 1) continue;
+                        auto save = borrow();
+                        begin(*save, v, struck, int(i), p);
+                        resume(*save, *w);
+                        const std::lock_guard<std::mutex> guard(lock_);
+                        next.saved = std::move(save);
+                    }
+                }
+                told[q] = std::move(w->told);
                 giveBack(std::move(w));
             };
             const int cores = int(std::thread::hardware_concurrency()), helpers = std::min(workers(threads), cores) - 1;
             if (helpers > 0 && queues > 1) ai::Crew::shared(helpers).each(size_t(queues), run, false, helpers);
             else
-                for (int q = 0; q < queues; ++q) run(size_t(q));
+                for (int q = 0; q < queues; ++q) {
+                    run(size_t(q));
+                    if (some && q + 1 >= firstSample && q + 1 < queues && !stopped()) some(resultOf(q + 1));
+                }
         }
         giveBack(std::move(common));
         if (stopped()) return halted = true, ai::BuildResult{};
-        ai::BuildResult r;
-        r.depth = depth, r.told = std::min(queues, ai::QUEUES_TOLD);
-        std::vector<uint32_t> dies(static_cast<size_t>(queues));
-        if (knownCount > 0) losing(v, known[0], queues, dies.data());
-        for (int q = 0; q < queues; ++q) {
-            const Told& t = told[size_t(q)];
-            r.nodes += t.nodes, deeper = deeper || t.deeper, wider = wider || t.wider, most = std::max(most, t.most);
-            for (int id = 0; id < PLACEMENTS; ++id) {
-                const int best = dies[size_t(q)] >> id & 1 ? -1 : t.best[id];
-                if (q < ai::QUEUES_TOLD) r.each[q][id] = best;
-                if (best >= 0) r.alive |= 1u << id, r.sum[id] += best, r.points[id] = std::max(r.points[id], best);
-            }
-        }
-        for (int id = 0; id < PLACEMENTS; ++id)
-            if ((r.alive >> id & 1) && (r.best < 0 || r.sum[id] > r.sum[r.best])) r.best = id;
-        return r;
+        for (const Told& t : told) deeper = deeper || t.deeper, wider = wider || t.wider, most = std::max(most, t.most);
+        return resultOf(queues);
     }
 
 private:
@@ -237,9 +387,14 @@ private:
         int order = 0; // 作った順
         uint32_t firsts = 0; // 来方の始めの手
     };
+    // 盤の並べ替えに使う分だけ（at：next の中の番号）。
+    struct Rank {
+        int value, order, at;
+    };
     struct Arrival {
         Race::Line line;
         uint32_t firsts = 0; // 始めの手（ビット）
+        int path = 0; // Placements after the first, in visible order.
     };
     // おじゃまが降って盤の変わった来方。clear：帳簿を進め直す手の番号（−1：無い）。
     struct Come {
@@ -263,15 +418,58 @@ private:
         int8_t id;
         int made;
     };
+    struct Scores {
+        int best[PLACEMENTS]{};
+        uint32_t active = 0, done = 0;
+    };
     struct Told {
+        std::vector<Scores> paths;
         int best[PLACEMENTS]{};
         int64_t nodes = 0;
         bool deeper = false, wider = false;
         int most = 0;
     };
+    // Compare complete visible lines by wins, then by capped output.
+    // A shot on a shorter prefix is available to all its continuations.
+    void choose(std::vector<Told>& samples, int count) const {
+        int wins[PLACEMENTS]{};
+        int64_t total[PLACEMENTS]{};
+        int selected[PLACEMENTS]{};
+        const auto score = [](const Told& t, int path, int id) {
+            int made = t.paths[size_t(path)].best[id];
+            if (path > PLACEMENTS)
+                made = std::max(made, t.paths[size_t((path - 1) / PLACEMENTS)].best[id]);
+            return std::max(made, t.paths[0].best[id]);
+        };
+        for (size_t path = 0; path < samples[0].paths.size(); ++path) {
+            uint32_t roots = 0;
+            for (int q = 0; q < count; ++q) roots |= samples[size_t(q)].paths[path].active;
+            for (; roots; roots &= roots - 1) {
+                const int id = std::countr_zero(roots);
+                int over = 0;
+                int64_t sum = 0;
+                for (int q = 0; q < count; ++q) {
+                    const int made = score(samples[size_t(q)], int(path), id);
+                    over += made >= need_;
+                    sum += std::min(int64_t(made) * 10, int64_t(need_) * 13);
+                }
+                if (over > wins[id] || (over == wins[id] && sum > total[id]))
+                    wins[id] = over, total[id] = sum, selected[id] = int(path);
+            }
+        }
+        for (int q = 0; q < count; ++q) {
+            Told& t = samples[size_t(q)];
+            for (int id = 0; id < PLACEMENTS; ++id)
+                if (t.best[id] >= 0) t.best[id] = score(t, selected[id], id);
+        }
+    }
+    int extend(int path, int depth, int id) const {
+        return depth && depth < visible_ ? path * PLACEMENTS + id + 1 : path;
+    }
     struct Work {
         Race race;
-        RoomyVector<Node> layer, next;
+        RoomyVector<Node> layer, next, left; // left は value の作業用
+        RoomyVector<Rank> ranks;
         RoomyVector<Arrival> at, atNext; // 盤ごとに続けて並ぶ（順は before）
         RoomyVector<int> begin, beginNext, place, heads, sorted;
         RoomyVector<Come> comes;
@@ -303,16 +501,18 @@ private:
     // enough に届いた始めの手（ビット）。
     uint32_t reached(const Work& w) const {
         uint32_t firsts = 0;
-        for (int id = 0; id < PLACEMENTS; ++id) firsts |= uint32_t(w.told.best[id] >= enough_) << id;
+        const int* best = visible_ > 1 ? w.told.paths[0].best : w.told.best;
+        for (int id = 0; id < PLACEMENTS; ++id) firsts |= uint32_t(best[id] >= enough_) << id;
         return firsts;
     }
 
-    static void begin(Work& w, const View& v, bool struck, int q, const ai::Params& p) {
+    void begin(Work& w, const View& v, bool struck, int q, const ai::Params& p) {
         w.race.start(v, struck, q);
         w.layer.assign(1, Node{v.pub.player[v.seat].field});
         w.at.assign(1, Arrival{w.race.root(v), 0});
         w.begin = {0, 1};
         w.digRoots = 0, w.told = {};
+        if (visible_ > 1) w.told.paths.resize(1 + PLACEMENTS + (visible_ == 3 ? PLACEMENTS * PLACEMENTS : 0));
         std::fill(std::begin(w.told.best), std::end(w.told.best), -1);
         size_t slots = 1024;
         while (slots < size_t(p.width()) * PLACEMENTS * 2) slots *= 2;
@@ -366,7 +566,16 @@ private:
         return placeAtHeights(g, p, Pair{GARBAGE, GARBAGE}, heights[p.x], heights[p.childX()]);
     }
     // 始めの手 firsts の答えを、made まで上げる（上がった物があれば真）。
-    static bool tell(Work& w, uint32_t firsts, int made) {
+    bool tell(Work& w, uint32_t firsts, int made, int path) const {
+        if (visible_ > 1 && made > 0) {
+            Scores& row = w.told.paths[size_t(path)];
+            row.active |= firsts;
+            if (made >= enough_) row.done |= firsts;
+            for (uint32_t rest = firsts; rest; rest &= rest - 1) {
+                int& x = row.best[std::countr_zero(rest)];
+                x = std::max(x, made);
+            }
+        }
         bool more = false;
         for (; firsts; firsts &= firsts - 1)
             if (int& best = w.told.best[std::countr_zero(firsts)]; best < made) best = made, more = true;
@@ -381,7 +590,9 @@ private:
         const Rules& rules = v.setup->rules;
         const Timing& timing = v.setup->timing;
         Rng draw(uint64_t(depth), ai::QUEUE_STREAM + uint64_t(q)); // （4色の時は使わない）
-        const Pair pair = ai::Builder::queuePair(known, knownCount, rules, p, q, depth, draw);
+        const Pair pair = unseen_.queues && depth >= knownCount
+                              ? unseen_.at(q, depth - knownCount)
+                              : ai::Builder::queuePair(known, knownCount, rules, p, q, depth, draw);
         const bool twins = pair.axis == pair.child, last = depth + 1 >= p.depth();
         for (const size_t i : w.occupied) w.seen[i] = 0;
         w.occupied.clear(), w.next.clear(), w.comes.clear(), w.clears.clear(), w.edges.clear(), w.chains.clear();
@@ -444,6 +655,7 @@ private:
                 // どの来方からでも、この連鎖までに作る個数だけを数える。どの始めの手の答えも上げられない来方は、数えない。
                 const auto fireAll = [&] {
                     const auto lowest = [&] {
+                        if (visible_ > 1) return 0;
                         int x = NEVER;
                         for (uint32_t b = firsts; b; b &= b - 1) x = std::min(x, w.told.best[std::countr_zero(b)]);
                         return x;
@@ -457,7 +669,11 @@ private:
                         if (x.pool + soft + chain.points + (x.bonus ? rules.allClearBonus : 0) < int64_t(least + 1 - x.made - x.taken) * rate) continue;
                         bool more = false;
                         for (int k = 0; k < 2; ++k)
-                            if (way[k].check > 0) more |= tell(w, a->firsts, Race::told(w.race.fired(x, n.g, pair, ids[k], way[k], chain), x.taken, need_));
+                            if (way[k].check > 0) {
+                                const int made = w.race.fired(x, n.g, pair, ids[k], way[k], chain);
+                                more |= tell(w, a->firsts, Race::told(made, x.taken, need_),
+                                             extend(a->path, depth, ids[k]));
+                            }
                         if (more) least = lowest();
                     }
                 };
@@ -488,11 +704,14 @@ private:
                         if (way[k].check <= 0) continue;
                         const uint32_t roots = depth ? a->firsts : 1u << ids[k];
                         const Race::Step s = w.race.step(a->line, n.g, pair, ids[k], way[k], g, chain, fallen, stop, false);
-                        tell(w, roots, chain.chains ? Race::told(s.made, a->line.taken, need_) : 0);
+                        const int path = extend(a->path, depth, ids[k]);
+                        tell(w, roots, chain.chains ? Race::told(s.made, a->line.taken, need_) : 0, path);
                         if (closed || s.end != Race::End::Next) continue;
                         if (s.fell) {
                             if (s.to.state < 0) w.clears.push_back({int(i), a->line, way[k], int8_t(ids[k]), s.made - a->line.made});
-                            w.comes.push_back({keep(fallen, lost, roots), s.to.state < 0 ? int(w.clears.size()) - 1 : -1, {s.to, roots}, int(w.comes.size())});
+                            const int clear = s.to.state < 0 ? int(w.clears.size()) - 1 : -1;
+                            w.comes.push_back({keep(fallen, lost, roots), clear, {s.to, roots, path},
+                                               int(w.comes.size())});
                             continue;
                         }
                         if (plain < 0) {
@@ -505,7 +724,10 @@ private:
         const size_t made = w.next.size();
         const uint32_t open = ~reached(w); // まだ先を読む始めの手
         std::erase_if(w.next, [open](const Node& n) { return !(n.firsts & open); });
-        if (!last) value(w, rules, timing, p, depth, knownCount), settle(w, ways, pair, made, p.depth() - depth - 1, open);
+        if (!last) {
+            value(w, rules, timing, p, depth, knownCount);
+            settle(w, ways, pair, made, p.depth() - depth - 1, open, depth);
+        }
         if (stopped()) return;
         if (leaves && !last)
             for (size_t i = 0; i < w.next.size(); ++i)
@@ -515,26 +737,44 @@ private:
     }
 
     // 次の層の盤に値を付け、幅まで残して、値の順に並べる（ai/build.h の Builder と同じ決まり）。
-    static bool better(const Node& a, const Node& b) { return a.value != b.value ? a.value > b.value : a.order < b.order; }
+    template <class T> static bool better(const T& a, const T& b) { return a.value != b.value ? a.value > b.value : a.order < b.order; }
     void value(Work& w, const Rules& rules, const Timing& timing, const ai::Params& p, int depth, int knownCount) {
         static thread_local ai::BuildTrials scratch;
         const size_t width = size_t(p.width());
         const bool digs = p.readMidgame && depth == 0 && knownCount > 0 && width >= 16;
-        const bool prune = rules.clearCount == 4 && p.keyRuns > 0 && p.evKeyed && ai::safeFloorWeights(p) && !w.digRoots && w.next.size() > width && !digs;
+        // Reserve a continuation per visible board on the first sampled layer.
+        const bool reserve = visible_ > 1 && depth == visible_ && w.next.size() > width;
+        const bool prune = rules.clearCount == 4 && p.keyRuns > 0 && p.evKeyed && ai::safeFloorWeights(p) &&
+                           !w.digRoots && w.next.size() > width && !digs;
+        // A unique child must beat either the global cutoff or its parent's best.
+        if (reserve && prune) {
+            w.place.assign(w.next.size(), -1);
+            w.heads.assign(w.layer.size(), INT32_MIN);
+            for (const Edge& e : w.edges) {
+                int& owner = w.place[size_t(e.node)];
+                owner = owner == -1 ? e.parent : -2;
+            }
+            for (const Come& c : w.comes) w.place[size_t(c.node)] = -2;
+        }
         const auto worse = std::greater<int>{};
         w.top.clear();
         const bool shares = depth < shares_;
         for (Node& n : w.next) {
             if (stopped()) return;
             const bool full = prune && w.top.size() >= width;
+            const int owner = reserve && prune ? w.place[size_t(n.order)] : -1;
+            int cutoff = full ? w.top.front() : INT32_MIN;
+            if (reserve && full) cutoff = owner < 0 ? INT32_MIN : std::min(cutoff, w.heads[size_t(owner)]);
             const Key key = shares ? Values::keyOf(n.g) : Key{};
-            if (int x = 0; shares && values_.find(key, x)) n.value = x - n.lost;
+            if (int x = 0; shares && active_->find(key, x)) n.value = x - n.lost;
             else {
-                ai::BuildFloor floor{full ? w.top.front() : 0, n.lost};
-                x = ai::buildValue(scratch, n.g, rules, timing, p, nullptr, nullptr, true, nullptr, full ? &floor : nullptr);
+                ai::BuildFloor floor{cutoff, n.lost};
+                x = ai::buildValue(scratch, n.g, rules, timing, p, nullptr, nullptr, true, nullptr,
+                                   cutoff == INT32_MIN ? nullptr : &floor);
                 n.value = floor.rejected ? INT32_MIN : x - n.lost;
-                if (shares && !floor.rejected) values_.put(key, x);
+                if (shares && !floor.rejected) active_->put(key, x);
             }
+            if (owner >= 0) w.heads[size_t(owner)] = std::max(w.heads[size_t(owner)], n.value);
             if (full) {
                 if (n.value > w.top.front()) std::pop_heap(w.top.begin(), w.top.end(), worse), w.top.back() = n.value, std::push_heap(w.top.begin(), w.top.end(), worse);
             } else if (prune) w.top.push_back(n.value), std::push_heap(w.top.begin(), w.top.end(), worse);
@@ -545,30 +785,53 @@ private:
             for (const Node& n : w.next)
                 if (n.g.f.garbage().count() < garbage && colours + 2 - n.g.f.normal().count() <= 8) w.digRoots |= n.firsts;
         }
-        if (w.next.size() > width) {
+        // （並べ替えるのは値と番号だけ。盤は、残る物を1度だけ写す）
+        w.ranks.clear();
+        for (const Node& n : w.next) w.ranks.push_back({n.value, n.order, int(w.ranks.size())});
+        size_t end = w.ranks.size();
+        if (end > width) {
             const Node* digging = nullptr; // （掘る手から始まる盤は、1つは残す）
             for (const Node& n : w.next)
                 if ((w.digRoots & n.firsts) && (!digging || better(n, *digging))) digging = &n;
+            if (reserve) {
+                w.place.assign(w.layer.size(), -1);
+                const auto offer = [&](int parent, int node) {
+                    int& best = w.place[size_t(parent)];
+                    if (best < 0 || better(w.next[size_t(node)], w.next[size_t(best)])) best = node;
+                };
+                for (const Edge& e : w.edges) offer(e.parent, e.node);
+                w.heads.assign(w.next.size(), 0);
+                for (int node : w.place)
+                    if (node >= 0) w.heads[size_t(node)] = 1;
+                for (const Come& c : w.comes) w.heads[size_t(c.node)] = 1;
+            }
             const int kept = digging ? digging->order : -1;
-            std::nth_element(w.next.begin(), w.next.begin() + std::ptrdiff_t(width), w.next.end(),
-                             [kept](const Node& a, const Node& b) { return (a.order == kept) != (b.order == kept) ? a.order == kept : better(a, b); });
-            size_t end = width;
+            std::nth_element(w.ranks.begin(), w.ranks.begin() + std::ptrdiff_t(width), w.ranks.end(), [&](const Rank& a, const Rank& b) {
+                if ((a.order == kept) != (b.order == kept)) return a.order == kept;
+                if (reserve && w.heads[size_t(a.order)] != w.heads[size_t(b.order)]) return w.heads[size_t(a.order)] != 0;
+                return better(a, b);
+            });
+            end = width;
             if (held && held->any(first_ + depth))
-                for (size_t i = width; i < w.next.size(); ++i)
-                    if (held->has(first_ + depth, uint64_t(ai::fieldKey(w.next[i].g)))) std::swap(w.next[end++], w.next[i]);
-            w.told.wider = w.told.wider || end < w.next.size();
-            w.next.resize(end);
+                for (size_t i = width; i < w.ranks.size(); ++i)
+                    if (held->has(first_ + depth, uint64_t(ai::fieldKey(w.next[size_t(w.ranks[i].at)].g)))) std::swap(w.ranks[end++], w.ranks[i]);
+            w.told.wider = w.told.wider || end < w.ranks.size();
         }
-        w.told.most = std::max(w.told.most, int(w.next.size()));
-        std::sort(w.next.begin(), w.next.end(), better);
+        w.told.most = std::max(w.told.most, int(end));
+        std::sort(w.ranks.begin(), w.ranks.begin() + std::ptrdiff_t(end), better<Rank>);
+        w.left.clear();
+        for (size_t i = 0; i < end; ++i) w.left.push_back(w.next[size_t(w.ranks[i].at)]);
+        w.next.swap(w.left);
     }
 
     // 来方を並べる順：帳簿の行き着く所・個数・権利の同じ物どうしを続けて、早い順（同じフレームでは、帳簿ごとに端数の多い順）。
     static bool alike(const Race& race, const Arrival& a, const Arrival& b) {
-        return a.line.made == b.line.made && a.line.taken == b.line.taken && a.line.bonus == b.line.bonus &&
+        return a.path == b.path && a.line.made == b.line.made && a.line.taken == b.line.taken &&
+               a.line.bonus == b.line.bonus &&
                (a.line.state == b.line.state || race.last(a.line.state) == race.last(b.line.state));
     }
     static bool before(const Race& race, const Arrival& a, const Arrival& b) {
+        if (a.path != b.path) return a.path < b.path;
         if (a.line.state != b.line.state)
             if (const int x = race.last(a.line.state), y = race.last(b.line.state); x != y) return x < y;
         if (a.line.made != b.line.made) return a.line.made < b.line.made;
@@ -595,7 +858,9 @@ private:
             const size_t start = kept;
             size_t next = kept; // ここより前（start から）は、端数が more 以上多い
             uint32_t covered = 0;
-            for (end = i; end < list.size() && list[end].line.frames == at.frames && list[end].line.state == at.state && list[end].line.made == at.made &&
+            for (end = i; end < list.size() && list[end].path == list[i].path &&
+                          list[end].line.frames == at.frames && list[end].line.state == at.state &&
+                          list[end].line.made == at.made &&
                           list[end].line.taken == at.taken && list[end].line.bonus == at.bonus; ++end) {
                 Arrival y = list[end];
                 const int pool = y.line.pool;
@@ -671,7 +936,7 @@ private:
     }
 
     // 残した盤の来方を、盤ごとに並べる。帳簿の変わった物は、ここで進め直す。left：この後に置く組の数。open：残す始めの手。
-    void settle(Work& w, WaysHere& ways, Pair pair, size_t made, int left, uint32_t open) {
+    void settle(Work& w, WaysHere& ways, Pair pair, size_t made, int left, uint32_t open, int depth) {
         const Race& race = w.race;
         const auto sooner = [&race](const Arrival& a, const Arrival& b) { return before(race, a, b); };
         w.place.assign(made, -1);
@@ -733,16 +998,19 @@ private:
                     const size_t start = w.pile.size();
                     for (int at = w.begin[size_t(c.parent)]; at < w.begin[size_t(c.parent) + 1]; ++at) {
                         const Arrival& a = w.at[size_t(at)];
-                        const uint32_t roots = (a.firsts ? a.firsts : 1u << id) & open; // （根の並びには、まだ始めの手が無い）
+                        const int path = extend(a.path, depth, id);
+                        uint32_t roots = (a.firsts ? a.firsts : 1u << id) & open;
+                        if (path) roots &= ~w.told.paths[size_t(path)].done;
                         if (!roots) continue;
                         if (c.chain < 0 && !race.waits(a.line)) {
-                            Arrival to{{}, roots};
+                            Arrival to{{}, roots, path};
                             if (race.pass(a.line, c.way[k], to.line)) w.pile.push_back(to);
                             continue;
                         }
                         Race::Step s = w.race.step(a.line, field, pair, id, c.way[k], after, c.chain < 0 ? nothing : w.chains[size_t(c.chain)], board, need_);
                         if (s.end == Race::End::Next && s.deep) s = w.race.follow(a.line, field, pair, id, c.way[k], s.made - a.line.made, board);
-                        if (s.end == Race::End::Next && !s.fell) w.pile.push_back({s.to, roots});
+                        if (s.end == Race::End::Next && !s.fell)
+                            w.pile.push_back({s.to, roots, path});
                     }
                     join(start);
                 }
@@ -750,6 +1018,7 @@ private:
             const size_t start = w.pile.size();
             for (; come < w.comes.size() && w.comes[come].node == int(i); ++come) {
                 Arrival a = w.comes[come].a;
+                if (a.path) a.firsts &= ~w.told.paths[size_t(a.path)].done;
                 if (!(a.firsts &= open)) continue;
                 if (w.comes[come].clear >= 0) {
                     const Clear& k = w.clears[size_t(w.comes[come].clear)];
@@ -769,10 +1038,13 @@ private:
 
     std::mutex lock_; // idle_ を守る
     std::vector<std::unique_ptr<Work>> idle_;
+    int visible_ = 1;
+    Deals unseen_;
     int need_ = NEVER, enough_ = NEVER, first_ = 0; // first_：根の組の番号
     static constexpr int SHARED = 3; // 見えている組がこれより多い時だけ、盤の値を控える（少ない時は、見本ごとに違う組が来て、同じ盤にならない）
     int shares_ = 0;                 // 盤の値を控える層の数
-    Values values_;
+    std::shared_ptr<ValueStore> values_;
+    std::shared_ptr<Values> active_;
 };
 
 } // namespace juraic::net::reply

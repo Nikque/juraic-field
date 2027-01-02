@@ -1,12 +1,21 @@
 #pragma once
+#include "../../game/control.h"
 #include "follow14.h"
 #include <atomic>
 #include <cstring>
 
 namespace play::realgame {
 
-// 読み取る相手の席。既定ではどちらの入力も読まない。
+// 読み取る相手の席。既定では相手の入力を読まない。
 inline std::atomic<int> primaryInputSeat14{-1};
+// この PC で操作している自分の席（-1：無し）。送ったボタンをゲームがそのフレームに読んだかを見るためだけに読む
+// （PrimarySeat14::ownInput）。相手の席の設定とは別で、手を選ぶ所には渡さない。
+inline std::atomic<int> primaryOwnInputSeat14{-1};
+// ゲームの入力の並び（ビット 0 左、1 右、3 下、4 左回転、5 右回転）を、AI のボタンの並び（game/control.h）にする。
+inline uint8_t primaryInputButtons14(uint8_t held) {
+    return uint8_t((held & 1 ? juraic::BTN_LEFT : 0) | (held & 2 ? juraic::BTN_RIGHT : 0) | (held & 8 ? juraic::BTN_DOWN : 0) | (held & 16 ? juraic::BTN_CCW : 0) |
+                   (held & 32 ? juraic::BTN_CW : 0));
+}
 
 struct PrimaryInputRead14 {
     uint64_t object = 0;

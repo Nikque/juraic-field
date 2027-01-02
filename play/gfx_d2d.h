@@ -3,6 +3,8 @@
 // (play/gfx.h builds the pieces of them).
 #include "canvas.h"
 #include <dwrite.h>
+#include <wrl/client.h>
+#include <array>
 #include <algorithm>
 #include <string>
 
@@ -39,29 +41,66 @@ struct GfxBase {
     // Nothing is drawn outside r until unclip.
     void clip(RectF r) { rt->PushAxisAlignedClip(r, D2D1_ANTIALIAS_MODE_ALIASED); }
     void unclip() { rt->PopAxisAlignedClip(); }
+    // Reuse the layout at the same draw position in successive frames. Tinted layouts own a target-specific
+    // brush, so keep those only for the call that draws them.
+    struct Line {
+        std::wstring text;
+        float width = 0, height = 0;
+        int size = 0, align = 0;
+        bool fitted = false;
+        Microsoft::WRL::ComPtr<IDWriteTextLayout> layout;
+    };
+    std::array<Line, 64> lines;
+    size_t nextLine = 0;
+    void beginText() { nextLine = 0; }
+
     // align: -1 left, 0 centre, 1 right
-    void text(const std::wstring& s, float x, float y, float w, float h, int size, ColorF c, int align = -1, const TextTint* level = nullptr) {
-        IDWriteTextFormat* f = font[size];
-        f->SetTextAlignment(align < 0 ? DWRITE_TEXT_ALIGNMENT_LEADING : align == 0 ? DWRITE_TEXT_ALIGNMENT_CENTER : DWRITE_TEXT_ALIGNMENT_TRAILING);
+    void text(const std::wstring& s, float x, float y, float w, float h, int size, ColorF c, int align = -1,
+              const TextTint* level = nullptr) {
+        drawLine(s, x, y, w, h, size, c, align, level, false);
+    }
+    void fitText(const std::wstring& s, float x, float y, float w, float h, int size, ColorF c, int align = -1,
+                 const TextTint* level = nullptr) {
+        if (s.empty() || w <= 4 || h <= 0) return;
+        clip(D2D1::RectF(x, y, x + w, y + h));
+        drawLine(s, x + 2, y, w - 4, h, size, c, align, level, true);
+        unclip();
+    }
+    void drawLine(const std::wstring& s, float x, float y, float w, float h, int size, ColorF c, int align,
+                  const TextTint* level, bool fit) {
+        if (s.empty()) return;
+        Line temporary;
+        Line& line = level || nextLine == lines.size() ? temporary : lines[nextLine++];
+        if (!line.layout || line.width != w || line.height != h || line.size != size || line.align != align ||
+            line.fitted != fit || line.text != s) {
+            const UINT32 length = UINT32(s.size());
+            if (FAILED(textFactory->CreateTextLayout(s.c_str(), length, font[size], w, h,
+                                                     line.layout.ReleaseAndGetAddressOf()))) return;
+            line.layout->SetTextAlignment(align < 0 ? DWRITE_TEXT_ALIGNMENT_LEADING :
+                                          align == 0 ? DWRITE_TEXT_ALIGNMENT_CENTER : DWRITE_TEXT_ALIGNMENT_TRAILING);
+            DWRITE_TEXT_METRICS metrics{};
+            if (fit && SUCCEEDED(line.layout->GetMetrics(&metrics))) {
+                const float scale = std::min({1.f, w / metrics.widthIncludingTrailingWhitespace, h / metrics.height});
+                if (scale < 1.f) line.layout->SetFontSize(font[size]->GetFontSize() * scale, {0, length});
+            }
+            line.text = s;
+            line.width = w;
+            line.height = h;
+            line.size = size;
+            line.align = align;
+            line.fitted = fit;
+        }
+        auto* layout = line.layout.Get();
         if (shadow) {
-            // (a picture is behind the game: every text gets a dark edge, so that it can be read on any picture)
             brush->SetColor(D2D1::ColorF(0, 0, 0, 0.7f * c.a));
             for (int k = 0; k < 4; ++k) {
                 const float dx = k & 1 ? 1.5f : -1.5f, dy = k & 2 ? 1.5f : -1.5f;
-                rt->DrawText(s.c_str(), UINT32(s.size()), f, D2D1::RectF(x + dx, y + dy, x + w + dx, y + h + dy), brush);
+                rt->DrawTextLayout(D2D1::Point2F(x + dx, y + dy), layout, brush);
             }
         }
         brush->SetColor(c);
-        if (level) {
-            IDWriteTextLayout* layout = nullptr;
-            if (SUCCEEDED(textFactory->CreateTextLayout(s.c_str(), UINT32(s.size()), f, w, h, &layout))) {
-                tintText(layout, *level);
-                rt->DrawTextLayout(D2D1::Point2F(x, y), layout, brush);
-                layout->Release();
-                return;
-            }
-        }
-        rt->DrawText(s.c_str(), UINT32(s.size()), f, D2D1::RectF(x, y, x + w, y + h), brush);
+        if (level) tintText(layout, *level);
+        rt->DrawTextLayout(D2D1::Point2F(x, y), layout, brush);
     }
     void tintText(IDWriteTextLayout* layout, const TextTint& part) {
         ID2D1SolidColorBrush* tint = nullptr;
@@ -69,32 +108,6 @@ struct GfxBase {
             layout->SetDrawingEffect(tint, DWRITE_TEXT_RANGE{UINT32(part.start), UINT32(part.length)});
             tint->Release();
         }
-    }
-    void fitText(const std::wstring& s, float x, float y, float w, float h, int size, ColorF c, int align = -1, const TextTint* level = nullptr) {
-        if (s.empty() || w <= 4 || h <= 0) return;
-        IDWriteTextLayout* layout = nullptr;
-        const float width = w - 4;
-        const UINT32 length = UINT32(s.size());
-        if (FAILED(textFactory->CreateTextLayout(s.c_str(), length, font[size], width, h, &layout))) return;
-        layout->SetTextAlignment(align < 0 ? DWRITE_TEXT_ALIGNMENT_LEADING : align == 0 ? DWRITE_TEXT_ALIGNMENT_CENTER : DWRITE_TEXT_ALIGNMENT_TRAILING);
-        DWRITE_TEXT_METRICS metrics{};
-        if (SUCCEEDED(layout->GetMetrics(&metrics))) {
-            const float scale = std::min({1.0f, width / metrics.widthIncludingTrailingWhitespace, h / metrics.height});
-            if (scale < 1.0f) layout->SetFontSize(font[size]->GetFontSize() * scale, DWRITE_TEXT_RANGE{0, length});
-        }
-        clip(D2D1::RectF(x, y, x + w, y + h));
-        if (shadow) {
-            brush->SetColor(D2D1::ColorF(0, 0, 0, 0.7f * c.a));
-            for (int k = 0; k < 4; ++k) {
-                const float dx = k & 1 ? 1.5f : -1.5f, dy = k & 2 ? 1.5f : -1.5f;
-                rt->DrawTextLayout(D2D1::Point2F(x + 2 + dx, y + dy), layout, brush);
-            }
-        }
-        brush->SetColor(c);
-        if (level) tintText(layout, *level);
-        rt->DrawTextLayout(D2D1::Point2F(x + 2, y), layout, brush);
-        unclip();
-        layout->Release();
     }
 };
 

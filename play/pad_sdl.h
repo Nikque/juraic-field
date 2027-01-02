@@ -4,6 +4,9 @@
 // one B (1), then X, Y, LB, RB, Back, Start, the left stick, the right stick (bits 2 to 9). Any other controller is
 // read as it is: its buttons, its first hat switch and its first two axes. Reduced to the word of play/pad.h.
 #include "pad_gamepad.h"
+#if defined(__ANDROID__) || defined(JURAIC_PAD_HISTORY)
+#include "button_history.h"
+#endif
 #include <algorithm>
 #include <map>
 #include <string>
@@ -18,7 +21,7 @@ class Pads {
     std::vector<uint64_t> state; // the gamepads first, then the others
     std::vector<bool> xbox;
 
-    static uint64_t readJoystick(SDL_Joystick* j) {
+    static PadSample readJoystick(SDL_Joystick* j) {
         uint64_t bits = 0;
         const int buttons = std::min(SDL_GetNumJoystickButtons(j), 32);
         for (int i = 0; i < buttons; ++i)
@@ -30,19 +33,70 @@ class Pads {
             if (hat & SDL_HAT_LEFT) bits |= 1ull << PAD_LEFT;
             if (hat & SDL_HAT_RIGHT) bits |= 1ull << PAD_RIGHT;
         }
-        // (the first two axes as the raw controllers of Windows are read: beyond a fifth from the middle at the sides,
-        //  beyond 0.15 of the way up or down)
-        if (SDL_GetNumJoystickAxes(j) >= 2) {
-            const float x = (float(SDL_GetJoystickAxis(j, 0)) + 32768.f) / 65535.f, y = (float(SDL_GetJoystickAxis(j, 1)) + 32768.f) / 65535.f;
-            if (x < 0.2f) bits |= 1ull << PAD_LEFT;
-            if (x > 0.8f) bits |= 1ull << PAD_RIGHT;
-            if (y < 0.15f) bits |= 1ull << PAD_UP;
-            if (y > 0.85f) bits |= 1ull << PAD_DOWN;
-        }
-        return bits;
+        uint64_t stick = 0;
+        if (SDL_GetNumJoystickAxes(j) >= 2)
+            stick = stickBits(0, SDL_GetJoystickAxis(j, 0), true) | stickBits(1, SDL_GetJoystickAxis(j, 1), true);
+        return {bits, stick};
     }
 
 public:
+#if defined(__ANDROID__) || defined(JURAIC_PAD_HISTORY)
+    std::map<SDL_JoystickID, ButtonHistory<36>> events;
+    std::map<SDL_JoystickID, ButtonHistory<4>> axes;
+    void stick(SDL_JoystickID id, int axis, int value, bool raw) {
+        const int offset = axis ? PAD_UP : PAD_LEFT;
+        axes[id].notePair(size_t(offset - PAD_UP), stickBits(axis, value, raw) >> offset);
+    }
+    uint64_t sample(SDL_JoystickID id, PadSample held) {
+        const uint64_t directions = axes[id].sample(held.stick >> PAD_UP);
+        return events[id].sample(held.buttons) | (directions << PAD_UP);
+    }
+    void remember(const SDL_Event& e) {
+        switch (e.type) {
+        case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
+        case SDL_EVENT_GAMEPAD_BUTTON_UP: {
+            constexpr SDL_GamepadButton order[] = {
+                SDL_GAMEPAD_BUTTON_SOUTH, SDL_GAMEPAD_BUTTON_EAST, SDL_GAMEPAD_BUTTON_WEST,
+                SDL_GAMEPAD_BUTTON_NORTH, SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER,
+                SDL_GAMEPAD_BUTTON_BACK, SDL_GAMEPAD_BUTTON_START, SDL_GAMEPAD_BUTTON_LEFT_STICK,
+                SDL_GAMEPAD_BUTTON_RIGHT_STICK, SDL_GAMEPAD_BUTTON_DPAD_UP, SDL_GAMEPAD_BUTTON_DPAD_DOWN,
+                SDL_GAMEPAD_BUTTON_DPAD_LEFT, SDL_GAMEPAD_BUTTON_DPAD_RIGHT
+            };
+            for (int i = 0; i < 14; ++i)
+                if (e.gbutton.button == order[i])
+                    events[e.gbutton.which].note(i < 10 ? i : PAD_UP + i - 10, e.gbutton.down);
+            break;
+        }
+        case SDL_EVENT_JOYSTICK_BUTTON_DOWN:
+        case SDL_EVENT_JOYSTICK_BUTTON_UP:
+            if (others.count(e.jbutton.which) && e.jbutton.button < 32)
+                events[e.jbutton.which].note(e.jbutton.button, e.jbutton.down);
+            break;
+        case SDL_EVENT_JOYSTICK_HAT_MOTION:
+            if (!e.jhat.hat && others.count(e.jhat.which)) {
+                auto& bits = events[e.jhat.which];
+                bits.note(PAD_UP, e.jhat.value & SDL_HAT_UP);
+                bits.note(PAD_DOWN, e.jhat.value & SDL_HAT_DOWN);
+                bits.note(PAD_LEFT, e.jhat.value & SDL_HAT_LEFT);
+                bits.note(PAD_RIGHT, e.jhat.value & SDL_HAT_RIGHT);
+            }
+            break;
+        case SDL_EVENT_GAMEPAD_AXIS_MOTION:
+            if (e.gaxis.axis <= SDL_GAMEPAD_AXIS_LEFTY)
+                stick(e.gaxis.which, e.gaxis.axis, e.gaxis.value, false);
+            break;
+        case SDL_EVENT_JOYSTICK_AXIS_MOTION:
+            if (const auto it = others.find(e.jaxis.which);
+                e.jaxis.axis < 2 && it != others.end() && SDL_GetNumJoystickAxes(it->second) >= 2)
+                stick(e.jaxis.which, e.jaxis.axis, e.jaxis.value, true);
+            break;
+        case SDL_EVENT_JOYSTICK_REMOVED:
+            events.erase(e.jdevice.which);
+            axes.erase(e.jdevice.which);
+            break;
+        }
+    }
+#endif
     ~Pads() {
         for (auto& [id, g] : gamepads) SDL_CloseGamepad(g);
         for (auto& [id, j] : others) SDL_CloseJoystick(j);
@@ -69,8 +123,13 @@ public:
         for (auto it = others.begin(); it != others.end();) it = present.count(it->first) ? std::next(it) : (SDL_CloseJoystick(it->second), others.erase(it));
         state.clear();
         xbox.clear();
+#if defined(__ANDROID__) || defined(JURAIC_PAD_HISTORY)
+        for (auto& [id, g] : gamepads) state.push_back(sample(id, gamepadSample(g))), xbox.push_back(true);
+        for (auto& [id, j] : others) state.push_back(sample(id, readJoystick(j))), xbox.push_back(false);
+#else
         for (auto& [id, g] : gamepads) state.push_back(readGamepad(g)), xbox.push_back(true);
-        for (auto& [id, j] : others) state.push_back(readJoystick(j)), xbox.push_back(false);
+        for (auto& [id, j] : others) state.push_back(readJoystick(j).combined()), xbox.push_back(false);
+#endif
     }
     int count() const { return int(state.size()); }
     uint64_t raw(int index) const { return index >= 0 && index < count() ? state[size_t(index)] : 0; }

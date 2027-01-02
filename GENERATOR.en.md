@@ -13,18 +13,17 @@ versus play and the AI.
 
 `JuraicFieldGenerator.exe` lets you edit the settings, generate and cancel, choose results, view 6×13 and
 10×19 boards and play back chains. The CLI (`random_19_chain.exe` / `run.cmd`) remains available. For usage,
-output folders, building and what is supported, see [GUI_README.md](GUI_README.md) (Japanese).
+output folders, building and what is supported, see [GUI_README.en.md](GUI_README.en.md).
 
 - The GUI writes board URLs in one of the formats of three external chain simulators. On the screen they are
-  called 石川, 対戦パーク and mattulwan系（pndsngミラー） ([URL_FORMATS.md](URL_FORMATS.md)).
+  called Ishikawa, Taisen Park and mattulwan (pndsng mirror) ([URL_FORMATS.md](URL_FORMATS.md)).
 - It can edit boards, undo and redo, and play back, save and load the chains of edited boards.
 - The board editor handles five normal colours plus garbage, point, hard and iron pieces and fixed walls.
   These special kinds are never generated.
 
 About the CLI:
 
-- Started directly from its executable, the CLI still shows Japanese text. When a console is attached, it
-  switches the output code page to UTF-8 while it runs and restores it on exit.
+- Use `random_19_chain --language=en`, `--language=ja` or `--language=auto` (default). Auto follows the system language in a terminal. Redirecting either output stream keeps the original Japanese messages by default. On Windows the CLI switches the console to UTF-8 while it runs and restores the code page on exit.
 - Logs redirected to a file are UTF-8 as well.
 - Settings paths on Windows may contain Japanese characters and emoji.
 - When the last line of the URL file has no line break, the next URL is still appended on a line of its own.

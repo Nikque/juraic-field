@@ -1,4 +1,5 @@
 #pragma once
+#include "english.h"
 // The drawing of the game: the marks of the system (Direct2D on Windows, play/gfx_d2d.h; elsewhere a drawing
 // engine of its own, play/gfx_soft.h) and the pieces built of them.
 #ifdef _WIN32
@@ -60,8 +61,9 @@ struct Gfx : GfxBase {
         if (at == std::wstring::npos) return plain(word, x, w, align);
         const float height = std::min(h, size == 0 ? 24.f : 30.f);
         const float width = std::min(w, height * 3.75f);
-        const float before = at ? std::min((w-width)*.45f, float(at)*height*.51f) : 0.f;
-        const float after = word.size() > at+6 ? std::min(w-width-before, float(word.size()-at-6)*height*.75f) : 0.f;
+        const size_t end = at + 6;
+        const float before = at ? std::min((w-width)*.45f, roomBefore(std::wstring_view(word).substr(0,at), height)) : 0.f;
+        const float after = word.size() > end ? std::min(w-width-before, float(word.size()-end)*height*.75f) : 0.f;
         const float gap = w-before-width-after;
         const float left = x+before+(align < 0 ? 0.f : align == 0 ? gap/2 : gap);
         const float top = y+(h-height)/2;
@@ -77,12 +79,13 @@ struct Gfx : GfxBase {
         raster.image(badge().data(), badgeW, badgeH, rectF(0,0,badgeW,badgeH), box);
 #endif
         if (before) plain(word.substr(0,at),left-before,before,1);
-        if (after) plain(word.substr(at+6),left+width,after,-1);
+        if (after) plain(word.substr(end),left+width,after,-1);
         constexpr float lights[][2] = {{.04f,.18f},{.21f,.84f},{.34f,.35f},{.55f,.15f},{.72f,.76f},{.94f,.24f}};
         for (int k = 0; k < 6; ++k) {
             const float a = float((frame + k*19) % 72)/72;
             const float radius = .55f + 1.15f * (1.f-std::abs(2*a-1));
-            circle(left+width*lights[k][0],top+height*lights[k][1],radius,radius,rgb(255,255,255,color.a*(.25f+.75f*a)));
+            circle(left+width*lights[k][0],top+height*lights[k][1],radius,radius,
+                   rgb(255,255,255,color.a*(.25f+.75f*a)));
         }
     }
     // One piece centred at (cx, cy). scale shrinks it. sx and sy change its

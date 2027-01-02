@@ -32,6 +32,7 @@
 #include <array>
 #include <deque>
 #include <functional>
+#include <initializer_list>
 #include <iterator>
 #include <memory>
 #include <mutex>
@@ -232,8 +233,17 @@ public:
     }
 
     static void prepare(juraic::ai::Agent* agent) {
-        if (auto* placing = dynamic_cast<juraic::ai::PlacementAgent*>(agent))
-            placing->holdSecond = true, placing->tapHold = 2, placing->waitQuickLock = true, placing->spareFrame = true, placing->askInAir = true;
+        if (auto* placing = dynamic_cast<juraic::ai::PlacementAgent*>(agent)) {
+            placing->holdSecond = true, placing->tapHold = 2, placing->waitQuickLock = true;
+            placing->spareFrame = true, placing->askInAir = true;
+            if (dynamic_cast<juraic::ai::X3Pace*>(placing)) placing->retryInAir = true;
+        }
+    }
+    // Agents about to be handed over: how fast this machine searches is measured now (ai/pace.h learnSpeed, in the first startRound),
+    // not on the thread of the play in the middle of a round. Their rounds begin with a startRound of their own.
+    static void measure(std::initializer_list<juraic::ai::Agent*> agents, int seat) {
+        for (juraic::ai::Agent* agent : agents)
+            if (agent) agent->startRound(seat, 1);
     }
 
     // The next pair is begun before the screen shows it, when the engine foresees the frame it appears in (beginEarly):
@@ -360,6 +370,7 @@ private:
         watchWindow(t);
         watchOther(t);
         watchStop(t);
+        if (holdForStillPicture(f, now)) return press(now, held = downAfterStill(f) ? juraic::BTN_DOWN : 0);
         if (stoppedFor == pairsSeen && otherMovedAt == t.frame) stoppedFor = -1; // (the game goes on: the pair begun again is played on)
         if (!t.side[me].clear) unclearAt = now;
         if constexpr (REASONS) watchLight(t);
@@ -428,6 +439,8 @@ private:
         lockedPair = -1;
         liftedFor = shownAt = doubtAt = -1;
         windowReadAt = windowPauseAt = -1;
+        frozenPair = -1;
+        otherSamples = 0;
         stillFrom = stopEnd = -1, stillCount = 0, stopPair = unfitFor = -1;
         own = juraic::Player{};
         past.clear();
@@ -782,7 +795,48 @@ private:
     // that showed it so, with a light over it or not, the pair begun last then, and the engine's own side in that frame;
     int64_t stillRead = -1, stillFrom = -1;
     int stillCount = 0;
-    SideRead still;
+    SideRead still, otherPicture;
+    int otherSamples = 0;
+    int frozenPair = -1;
+    int64_t frozenFrom = -1, thawAt = -1;
+    // A covered field that stands still together with the other side can hide a suspended pair.
+    bool holdForStillPicture(const Follower& f, int64_t now) {
+        const Tracker& t = f.tracker;
+        const SideTrack& side = t.side[me];
+        if (frozenPair != pairsSeen || side.pairs != pairsSeen) frozenPair = -1;
+        if (frozenPair < 0) {
+            constexpr int samples = 6;
+            if (!stillLit || stillPair != pairsSeen || side.pairs != pairsSeen || stillCount < samples ||
+                otherSamples < samples || stillOwn.phase != juraic::Phase::Control ||
+                (!active && !following))
+                return false;
+            frozenPair = pairsSeen;
+            frozenFrom = stillFrom;
+            thawAt = -1;
+            stopOwn = stillOwn;
+            stopPair = pairsSeen;
+            shots.clear();
+            unfitFor = pairsSeen;
+            note(t.frame, std::string(seatName()) + " pair " + std::to_string(pairsSeen) + " held for a still picture");
+        }
+        if (stillFrom == frozenFrom && otherSamples >= 2 && thawAt < 0) return true;
+        if (thawAt < 0) thawAt = t.frame;
+        if (!side.clear || !side.inHand || !side.pair.seen) {
+            if (t.frame - thawAt < RESUME_WITHIN && !seen.movedForNext(t.pairGap)) return true;
+            frozenPair = -1;
+            return false;
+        }
+        frozenPair = -1;
+        stopEnd = thawAt;
+        resume(f, now);
+        return false;
+    }
+    // The picture goes on and is clear, the pair in it not told from the field yet: one that stood where it is to go has
+    // only the down button left.
+    bool downAfterStill(const Follower& f) const {
+        return thawAt >= 0 && f.tracker.side[me].clear && stopOwn.phase == juraic::Phase::Control &&
+               juraic::placementId(stopOwn.pair.placement()) == target();
+    }
     bool stillLit = false;
     int stillPair = -1;
     juraic::Player stillOwn;
@@ -978,17 +1032,16 @@ private:
         uint8_t kept = 0;
         for (int x = 0; x < juraic::W; ++x)
             if (rows.f.occupied().column(x) == unsureRows.f.occupied().column(x)) kept |= uint8_t(1u << x);
-        unsure13 = uint8_t(guessed | (unsure13 & kept & high)), unsure14 &= uint8_t(kept & high);
+        unsure13 = uint8_t(guessed | (unsure13 & kept & high)), unsure14 &= kept;
         unsureRows = rows;
         if (m.known) {
             const juraic::GameField& made = m.core.field;
             const uint8_t both = uint8_t(high & Follower::twelveHigh(Follower::shown(made)));
-            for (int x = 0; x < juraic::W; ++x) {
-                if (!(both >> x & 1)) continue;
-                if (own.field.f.get(x, 12) != made.f.get(x, 12)) unsure13 |= uint8_t(1u << x);
-                if (own.field.row14[size_t(x)] != made.row14[size_t(x)]) unsure14 |= uint8_t(1u << x);
-            }
-            unsure13 |= uint8_t(m.unsure & high);
+            // A piece in row 14 can float above fewer than twelve visible pieces.
+            uint8_t different13 = 0;
+            Follower::hiddenDifferences(own.field, made, different13, unsure14);
+            unsure13 |= uint8_t((different13 & both) | (m.unsure & high));
+            unsure14 |= m.unsure14;
             own.field = Follower::withHidden(own.field, made);
         }
         std::erase_if(found, [&](const Found& c) { return rows.f.occupied().column(c.x) != c.rows; });
@@ -1466,6 +1519,16 @@ private:
         // (retaking: the down button of a pair taken up again waits, once a turn or a move went out for it, for a picture
         //  that shows them taken - confirmRetaken)
         uint8_t out = wanted;
+        // Resume the final drop once the picture confirms the last tap.
+        if (send && !out && !retaking && rules.cancel && placing && own.phase == juraic::Phase::Control &&
+            placing->waitingToDrop(own.nextPair)) {
+            const auto& side = f.tracker.side[me];
+            const auto& pose = side.pair.at;
+            if (side.pairs == pairsSeen && side.inHand && side.clear && side.pair.seen &&
+                pose.x == own.pair.x && pose.y == own.pair.y && pose.dir == own.pair.dir &&
+                juraic::placementId(own.pair.placement()) == placing->targetPlacement())
+                out = juraic::BTN_DOWN;
+        }
         if (send && retaking) {
             if (wanted & (TAP_KINDS[0] | TAP_KINDS[1])) retakeTapAt = next - lag;
             if (retakeTapAt >= 0) out = uint8_t(out & ~juraic::BTN_DOWN);
@@ -1526,6 +1589,12 @@ private:
 #endif
         stop(), following = true, untilLocked = true, lockedAt = at;
         lockedPair = pairsSeen - 1, lockedPlacement = own.pair.placement();
+        // A lock can fill a previously empty hidden cell without changing the twelve visible rows.
+        std::erase_if(found, [&](const Found& c) {
+            const int y = c.row14 ? juraic::ROW_14 : juraic::ROW_14 - 1;
+            return c.cell == juraic::EMPTY && ((own.pair.x == c.x && own.pair.y == y) ||
+                                              (own.pair.childX() == c.x && own.pair.childY() == y));
+        });
         lockedHigh = own.pair.y >= juraic::CLEAR_H - 1 || own.pair.childY() >= juraic::CLEAR_H - 1 ? pairsSeen : -1;
     }
 
@@ -1553,11 +1622,17 @@ private:
                 return;
             }
         }
-        if (t.roundStart < 0 || now <= t.roundStart) return;
+        // Only plan the opening move while the first two pairs stand over an empty field.
+        // The driver still starts sending its inputs when the pair is detected.
+        const auto* placing = dynamic_cast<const juraic::ai::PlacementAgent*>(agent.get());
+        const bool opening = placing && placing->thinking == juraic::ai::Thinking::Free && placing->ahead > 1 &&
+                             t.fromStart && !pairsSeen && !t.side[me].pairs && t.side[me].clear &&
+                             t.side[me].resting.f.empty() && t.knows(me, 0) && t.knows(me, 1);
+        if (!opening && (t.roundStart < 0 || now <= t.roundStart)) return;
         juraic::Player waiting;
         waiting.field = f.model[me].known ? f.model[me].core.field : t.side[me].resting;
         waiting.phase = juraic::Phase::Next;
-        waiting.wait = 60; // (not about to appear: the AI does not choose yet)
+        waiting.wait = opening ? placing->ahead : 60;
         waiting.nextPair = waiting.moves = t.side[me].pairs;
         juraic::ai::Observation o;
         observe(f, waiting, now, o);
@@ -1583,7 +1658,11 @@ private:
         // (under the words of an all clear the words read as pieces under a pair in the air: not taken as lying there -
         //  let go so, a pair the engine had locked a row higher fell by itself for 10 frames, three rounds drawn so)
         const bool words = f.tracker.side[me].words.any;
-        if (m.lying && m.index == pairsSeen - 1 && !turnOnItsWay && !words && f.tracker.frame >= lockedAt + LOCK_DOWN) return true;
+        // Contact can look like a lock. Cover the unmeasured lead over a pad taking down in one frame.
+        const int extra = takeLag && lags.empty() ? std::clamp(lag - 1, 0, FIT_REACH) : 0;
+        if (m.lying && m.index == pairsSeen - 1 && !turnOnItsWay && !words &&
+            f.tracker.frame >= lockedAt + LOCK_DOWN + extra)
+            return true;
         // (a clear picture shows the pair in the air: the next pair comes only after it lies, whatever the engine foresees
         //  - the game stopped for 390 frames, the engine went on and foresaw the next pair, and the pair fell by itself
         //  for 320 frames on the real game once it went on)
@@ -1705,8 +1784,8 @@ private:
             resumeAsStopped(f, now);
             return;
         }
-        const std::string line = std::string(seatName()) + " pair " + std::to_string(pairsSeen) + " taken up again: the engine put it in frame " + std::to_string(lockedAt) + ", the picture shows " +
-                                 controlText(f.tracker.side[me].pair.at);
+        const std::string line = std::string(seatName()) + " pair " + std::to_string(pairsSeen) +
+                                 " taken up again: the picture shows " + controlText(f.tracker.side[me].pair.at);
         if (takeUp(f, now, line)) retaking = active, retakes = 0, retakeTapAt = -1, retakeUnseen = 0;
     }
     // The readings of the own side as it stands still: from `stillFrom` on they show the same field and window, points under
@@ -1721,6 +1800,14 @@ private:
         const SideRead& now = t.last.side[me];
         const bool lit = !t.side[me].clear;
         const bool gapTooLong = seen >= 0 && (t.frame < seen || t.frame - seen - 1 > STOP_GAP_MAX);
+        const SideRead& other = t.last.side[1 - me];
+        if (!gapTooLong && otherSamples && other.notice == otherPicture.notice &&
+            other.unsure == otherPicture.unsure && sameUnderLight(other, otherPicture)) {
+            ++otherSamples;
+        } else {
+            otherPicture = other;
+            otherSamples = 1;
+        }
         if (stillFrom >= 0 && !gapTooLong && lit == stillLit && sameUnderLight(now, still)) {
             ++stillCount;
             return;
@@ -1791,8 +1878,8 @@ private:
     // put, it was left as it lay: on its way over columns twelve high it locked beside its column or turned otherwise, 11
     // times in 1153 stops of rounds drawn, and where it was to go, 12 times, later than it could.)
     void resumeAsStopped(const Follower& f, int64_t now) {
-        const std::string line = std::string(seatName()) + " pair " + std::to_string(pairsSeen) + " taken up as the game stopped: the engine put it in frame " + std::to_string(lockedAt) +
-                                 ", the game stopped with it at " + controlText(stopOwn.pair);
+        const std::string line = std::string(seatName()) + " pair " + std::to_string(pairsSeen) +
+                                 " taken up as the game stopped: the game stopped with it at " + controlText(stopOwn.pair);
         own = stopOwn;
         next = stopEnd + 1, stopEnd = -1;
         shots.clear(), unfitFor = pairsSeen;
@@ -1942,6 +2029,7 @@ private:
     struct Fit {
         int pictures = 0;
         bool placed = false;
+        int distinct = 0;
     };
     // A pair whose pictures are fitted: the engine as it was begun and the frame it began with, its clear pictures, the
     // pairs the engine knew, its number, whether the engine had its axis in the 13th row or above, and where the screen
@@ -1985,6 +2073,7 @@ private:
             const juraic::Player& s = states[size_t(g - fitted.next)];
             return s.phase == juraic::Phase::Control ? &s : nullptr;
         };
+        const juraic::PairControl* previous = nullptr;
         for (const Shot& s : fitted.shots) {
             const juraic::Player* row = at(s.frame);
             if(s.native){
@@ -1995,7 +2084,15 @@ private:
             const juraic::Player* way = at(s.frame - TURN_SHOWN);
             if (!row || !column || !way) continue;
             if (row->colors.axis == row->colors.child) return {-1, false};
-            out.pictures += row->pair.y == s.at.y && row->pair.upper == s.at.upper && column->pair.x == s.at.x && way->pair.dir == s.at.dir;
+            const auto& pose = s.at;
+            const bool match = row->pair.y == pose.y && row->pair.upper == pose.upper &&
+                               column->pair.x == pose.x && way->pair.dir == pose.dir;
+            out.pictures += match;
+            // A stationary landing can look like a pair still under control for many frames.
+            if (!previous || pose.x != previous->x || pose.y != previous->y ||
+                pose.upper != previous->upper || pose.dir != previous->dir)
+                out.distinct += match;
+            previous = &pose;
         }
         return out;
     }
@@ -2058,6 +2155,7 @@ private:
         const int placed = p.placed;
         FitTable table{};
         std::array<std::array<bool, 2>, 2 * FIT_REACH + 1> lockedThere{};
+        decltype(table) distinct{};
         int bestHere = 0, bestHereScore = -1;
         for (int d = -FIT_REACH; d <= FIT_REACH; ++d)
             for (int flip = 0; flip < 2; ++flip) {
@@ -2065,6 +2163,7 @@ private:
                 const Fit score = by < 0 ? Fit{} : fitScore(f, p, by, turnsSwapped != (flip != 0));
                 if (score.pictures < 0) return; // (a pair of one colour tells nothing of the turns)
                 table[size_t(d + FIT_REACH)][size_t(flip)] = score.pictures;
+                distinct[size_t(d + FIT_REACH)][size_t(flip)] = score.distinct;
                 lockedThere[size_t(d + FIT_REACH)][size_t(flip)] = score.placed;
                 if (flip == 0 && (score.pictures > bestHereScore || (score.pictures == bestHereScore && std::abs(d) < std::abs(bestHere))))
                     bestHere = d, bestHereScore = score.pictures;
@@ -2078,8 +2177,11 @@ private:
         lags.push_back(lag + bestHere);
         if (lags.size() > 15) lags.erase(lags.begin());
         // The way of the turns, at the lag that fits this pair best.
-        const int told = table[here][1] - table[here][0] + PLACED_WEIGHT * (int(lockedThere[here][1]) - int(lockedThere[here][0]));
-        turnsOther += p.high ? std::clamp(told, -TURN_STEP, TURN_STEP) : told;
+        const bool confirmed = turnsOther <= -TURN_MARGIN;
+        const auto& votes = confirmed ? distinct[here] : table[here];
+        const int locks = int(lockedThere[here][1]) - int(lockedThere[here][0]);
+        const int told = votes[1] - votes[0] + PLACED_WEIGHT * locks;
+        turnsOther += (confirmed || p.high) ? std::clamp(told, -TURN_STEP, TURN_STEP) : told;
         turnsOther = std::max(turnsOther, -2 * TURN_MARGIN); // (a long run as it is does not keep a change from being found)
         if (turnsOther >= TURN_MARGIN) {
             turnsSwapped = !turnsSwapped, turnsOther = 0;

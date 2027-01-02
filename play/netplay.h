@@ -1,4 +1,5 @@
 #pragma once
+#include "english.h"
 // A match of two people over a line, as the game plays it: from the call to the end of the match and
 // the next one. No window and no devices here - the owner gives the buttons of the own seat once a
 // frame and draws what stands here - so the game, its self test and the test of two programs on one
@@ -102,11 +103,11 @@ struct NetPlay {
         peer.tick();
         if (stage == Over) return;
         if (peer.state == NetPeer::Lost || peer.state == NetPeer::Left || peer.state == NetPeer::Apart || peer.state == NetPeer::Refused) {
-            over = peer.state == NetPeer::Lost      ? L"相手との通信が途切れました"
-                   : peer.state == NetPeer::Left    ? L"相手が退出しました"
-                   : peer.state == NetPeer::Apart   ? L"2 台のゲームの進み方が食い違ったため、対戦を止めました"
-                   : peer.reason == "version"       ? L"相手とソフトの版が違うため、対戦できません"
-                                                    : L"相手に断られました";
+            over = peer.state == NetPeer::Lost      ? ui::tr(L"相手との通信が途切れました")
+                   : peer.state == NetPeer::Left    ? ui::tr(L"相手が退出しました")
+                   : peer.state == NetPeer::Apart   ? ui::tr(L"2 台のゲームの進み方が食い違ったため、対戦を止めました")
+                   : peer.reason == "version"       ? ui::tr(L"相手とソフトの版が違うため、対戦できません")
+                                                    : ui::tr(L"相手に断られました");
             // (a match broken off in the middle of a round: the rounds that ended are kept)
             matchEnded = stage != Connecting && stage != MatchEnd && !replay.rounds.empty();
             stage = Over;
@@ -192,6 +193,12 @@ private:
         log.seed = link.round.seed;
         // (the buttons of both seats up to the frame the round ended in: a seat that had played on has more, which count for nothing)
         for (size_t f = 0; f < size_t(link.round.frame); ++f) log.frames.push_back(uint16_t(peer.buttons[0][f] | peer.buttons[1][f] << 8));
+        // (how it stands after them, both seats in step as its replay is played: the own seat here may stand further on)
+        const auto again = std::make_unique<juraic::LinkedRound>();
+        again->start(settings.rules, log.seed, peer.match.delay);
+        juraic::PlayerEvents e;
+        for (const uint16_t f : log.frames) again->play(0, uint8_t(f & 255), e), again->play(1, uint8_t(f >> 8), e);
+        log.result = roundSummary(again->round);
         replay.rounds.push_back(std::move(log));
         stage = RoundEnd, timer = 150;
     }

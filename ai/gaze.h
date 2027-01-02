@@ -138,10 +138,31 @@ inline Duel afterHis(const Duel& d, int who, int64_t limit, bool* over = nullptr
     return alone;
 }
 inline int aboveAfterHis(const Duel& d, int who, int64_t limit) {
+    const auto& rival = d.player[1 - who];
+    if (rival.phase != DuelPhase::Check && rival.phase != DuelPhase::Settle)
+        return rival.fallen + rival.incoming.total();
     const Duel alone = afterHis(d, who, limit);
     const DuelPlayer& he = alone.player[1 - who];
     return he.fallen + he.incoming.total();
 }
+// At a leaf the two totals may need the very same continuation.
+inline int leafAbove(const Duel& c, int who, int64_t limit, bool finish, bool offset, int& loss) {
+    const int rival = 1 - who;
+    const auto& he = c.player[rival];
+    loss = -1;
+    const int above = he.fallen + he.incoming.total();
+    if (he.phase != DuelPhase::Check && he.phase != DuelPhase::Settle) {
+        if (offset) loss = c.player[who].fallen + c.player[who].incoming.total();
+        return above;
+    }
+    if (!offset) return finish ? aboveAfterHis(c, who, limit) : above;
+    const bool share = finish && c.player[who].phase == DuelPhase::Control && !c.exchangeTrace && !c.firstDrops;
+    const int sent = finish && !share ? aboveAfterHis(c, who, limit) : above;
+    Duel exchange = c;
+    if (toPairOf(exchange, rival, limit)) loss = exchange.player[who].fallen + exchange.player[who].incoming.total();
+    return share ? exchange.player[rival].fallen + exchange.player[rival].incoming.total() : sent;
+}
+
 // What waits above the field of the player other than `who` in the observation; with Params::x3SentAfterHis, what
 // is above it when his landing or chain that runs is over (aboveAfterHis).
 inline int aboveOther(const Observation& o, int who, const Params& p) {
@@ -254,17 +275,13 @@ private:
                     set.firstRest[id] = 0; // Duel::place retains the recorded first check.
                     continue;
                 }
-                if (!planner.plan(player.field, *air, target, o.timing, o.rules.speedPercent, path)) continue;
+                auto way = placementInput(planner, path, player.field, *air, target, o.timing, o.rules.speedPercent,
+                    p.x3AirRest != 0);
+                if (!way.frames) continue;
                 set.firstReach |= 1u << id;
-                set.firstLock[id] = o.frame + path.frames() - 1;
-                set.firstSoft[id] = path.softDropRows;
-                set.firstRest[id] = 0;
-                if (p.x3AirRest) {
-                    // (the pair as those buttons leave it: how long it has lain on the ground when it locks)
-                    PairControl q = *air;
-                    for (const uint8_t b : path.buttons) stepPair(q, player.field, b, o.timing, o.rules.speedPercent);
-                    set.firstRest[id] = restedFrames(q, o.timing);
-                }
+                set.firstLock[id] = o.frame + way.frames - 1;
+                set.firstSoft[id] = way.soft;
+                set.firstRest[id] = way.rested;
             }
         }
         limit = o.frame + 6000;
@@ -389,7 +406,9 @@ private:
             plan.chains = int8_t(fired ? mine.chain.chains : 0);
             plan.allClear = fired && mine.scoring.allClear;
             // (Params::x3SentAfterHis: taken when his chain that runs is over too, as `base` is)
-            plan.sent = (p.x3SentAfterHis ? aboveAfterHis(c, who, limit) : c.player[1 - who].fallen + c.player[1 - who].incoming.total()) - base;
+            int finalLoss;
+            plan.sent = leafAbove(c, who, limit, p.x3SentAfterHis, retainOffset && fired && !plan.allClear,
+                finalLoss) - base;
             plan.value = buildValue(mine.field, o.rules, o.timing, p, &plan.mainAfter);
             plan.points = mine.scoring.score - baseScore;
             plan.used = baseColoured + 2 * (k + 1) - colouredPieces(mine.field);
@@ -397,18 +416,6 @@ private:
             plan.lockFrame = mine.lockFrame;
             plan.endFrame = c.frame;
             plan.confirmFrame = settledConfirmFrame(mine) > 0 ? settledConfirmFrame(mine) : 0;
-            int finalLoss = -1;
-            if (retainOffset && fired && !plan.allClear) {
-                // A short answer often finishes while most of the rival chain is still to come.
-                // Compare every answer after that same attack ends, with no further placements.
-                Duel exchange = c;
-                const int rival = 1 - who;
-                const auto phase = exchange.player[rival].phase;
-                if ((phase != DuelPhase::Check && phase != DuelPhase::Settle) || toPairOf(exchange, rival, limit)) {
-                    const auto& self = exchange.player[who];
-                    finalLoss = self.fallen + self.incoming.total();
-                }
-            }
             plan.finalOffsetLoss = finalLoss;
             if (third) {
                 // Replace each extendable two-placement leaf by its children

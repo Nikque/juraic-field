@@ -1,6 +1,7 @@
 #pragma once
 // The worker of primary14.h on Windows: finds the selected program, scans its data once for the boards, binds the two
-// seats and then follows them frame by frame of the game's own counter. No picture is involved. Read/query access only
+// seats and then follows them frame by frame of the game's own counter. The seats of a later round are looked for near
+// those of the rounds before it first (primary_near14.h). No picture is involved. Read/query access only
 // (the handles of ProcessMemory and PageQueryReader14); nothing is written to the program, nothing runs in it.
 //
 // Following: every millisecond (a timer of the fine kind; the ordinary waits go by the system's tick of about 16 ms and
@@ -13,6 +14,7 @@
 #include "datareader14_win.h"
 #include "pagequery14_win.h"
 #include "primary14.h"
+#include "primary_near14.h"
 #include "regionplan14.h"
 #include <condition_variable>
 #include <deque>
@@ -27,9 +29,10 @@ public:
     struct Status {
         std::string state = "not_started"; // no_process, no_access, scanning, unbound, bound
         std::wstring why;                   // why the program could not be opened ("OpenProcess: 5": it runs with higher rights)
-        uint64_t scans = 0, binds = 0;      // scans made, of them bound
+        uint64_t scans = 0, binds = 0;      // whole scans made; times the seats were bound
+        uint64_t nearBinds = 0;             // ... of them by what was found near the places of before, with no whole scan
         uint64_t polls = 0, whole = 0, read = 0, samples = 0; // looks at the counters, whole reads, of them with a seat read, new samples
-        uint64_t scanMs = 0, scanBytes = 0; // of the last scan
+        uint64_t scanMs = 0, scanBytes = 0; // of the last scan, whole or near
         size_t boards = 0;                  // boards the last scan found
         bool fineTimer = false;             // the counters are looked at every millisecond (else by the system's tick)
         uint64_t lateWaits = 0, longestWaitUs = 0; // waits between two looks of more than 3 ms, and the longest one
@@ -48,6 +51,9 @@ public:
         // When a round of the offline versus was last seen being played (clockUs; 0: not, or not since the seats were let
         // go): both seats followed, or - while they are not - the players the last scan found (primaryOfflineRound14).
         uint64_t offlineUs = 0;
+        // Both seats last read whole, and the counters last seen to have gone on since the seats were bound (clockUs; 0: not
+        // yet): while the game stands still there is no new sample, and the seats are read all the same (primaryStandsStill14).
+        uint64_t bothUs = 0, movedUs = 0;
     };
     static constexpr size_t KEPT = 64; // samples kept for `since`: about a second of play
     // When the seats are bound anew: PrimaryRebind14 (a seat's objects or board not where they were bound for 150 ms -
@@ -55,6 +61,9 @@ public:
     // for eight seconds). They are then looked for at
     // once, and when not found again every quarter of a second for QUICK_MS.
     static constexpr uint64_t QUICK_MS = 15000;
+    // Set before start. Seats found near, of a round that has not begun so long after, are held against a whole scan, made
+    // in steps beside the looks at them; two reads that tell whether the round of such seats goes on are so far apart.
+    uint64_t nearWaitUs = 5000000, nearApartUs = 50000;
     ~PrimaryRuntime14() { stop(); }
     void start(std::wstring program) {
         stop();
@@ -185,6 +194,7 @@ public:
     std::vector<PrimarySample14> since(uint64_t serial) const {
         std::lock_guard<std::mutex> hold(lock_);
         std::vector<PrimarySample14> out;
+        if (!sample_) return out;
         for (const PrimarySample14& s : recent_)
             if (s.serial > serial) out.push_back(s);
         return out;
@@ -193,16 +203,16 @@ public:
     bool stillCurrent(uint64_t serial, const OwnedPublicPose14& from) const {
         std::unique_lock<std::mutex> hold(lock_, std::try_to_lock);
         const size_t seat = size_t(from.seat);
-        return hold && !stop_ && !recent_.empty() && recent_.back().serial == serial && seat < 2 &&
+        return hold && !stop_ && sample_ && sample_->serial == serial && seat < 2 &&
                status_.state == "bound" && status_.bound[seat * 3] == from.owner.player &&
                status_.bound[seat * 3 + 1] == from.owner.field && status_.operate[seat] == from.owner.operate;
     }
     // Waits until there is a sample after the one of that serial number, for `ms` at most. Whether there is one.
     bool wait(uint64_t serial, int ms) const {
         std::unique_lock<std::mutex> hold(lock_);
-        const auto newer = [&] { return stop_ || (!recent_.empty() && recent_.back().serial > serial); };
+        const auto newer = [&] { return stop_ || (sample_ && sample_->serial > serial); };
         fresh_.wait_for(hold, std::chrono::milliseconds(ms), newer);
-        return !stop_ && !recent_.empty() && recent_.back().serial > serial;
+        return !stop_ && sample_ && sample_->serial > serial;
     }
     Status status() const {
         std::lock_guard<std::mutex> hold(lock_);
@@ -259,6 +269,11 @@ private:
         uint64_t pollAt = 0, scanAt = 0, patientAt = 0;
         uint64_t lookedUs = 0, quickUntil = 0;
         PrimaryRebind14 rebind;
+        PrimaryNear14 nearby;
+        bool sure = true;                  // the seats followed are those of the round: a whole scan bound them, or it goes on
+        std::array<uint32_t, 2> foundAt{}; // ... not yet: their counters as they were found near, and when
+        uint64_t foundUs = 0, besideMs = 0;
+        std::optional<FieldScan14> beside; // ... the whole scan they are held against, and when it began
         std::vector<uint64_t> tables;                                    // the tables of the board's format the last scan found
         std::vector<std::pair<bool, std::array<uint8_t, 440>>> tableWas; // ... each as it was last taken (first: taken at all)
         // (the wide record: what each seat was doing when it was last taken, and the frames it is still taken in after a fall)
@@ -271,6 +286,7 @@ private:
         std::array<Doing, 2> doing{};
         bool raised = false;
         std::array<PrimaryFault14, 2> faulted{};
+        std::array<uint32_t, 2> counters{}; // (of the last whole read of both seats: Status::movedUs)
         {
             // (a run begun anew after an exception goes on with the serial numbers of the last)
             std::lock_guard<std::mutex> hold(lock_);
@@ -280,7 +296,9 @@ private:
         const auto publish = [&](std::optional<PrimarySample14> s, bool fresh) {
             {
                 std::lock_guard<std::mutex> hold(lock_);
+                if (stop_) return;
                 if (fresh && s) {
+                    if (!recent_.empty() && recent_.back().generation != s->generation) recent_.clear();
                     recent_.push_back(*s);
                     if (recent_.size() > KEPT) recent_.pop_front();
                 }
@@ -301,9 +319,69 @@ private:
             }
         } timer;
         status.fineTimer = timer.h != nullptr;
-        const auto unbind = [&] { binding = {}, follow.reset(), lookedUs = 0, rebind.reset(), status.bound = {}, status.operate = {}, status.offlineUs = 0; };
+        const auto unbind = [&] {
+            binding = {}, follow.reset(), lookedUs = 0, rebind.reset(), status.bound = {}, status.operate = {}, status.offlineUs = status.bothUs = status.movedUs = 0;
+            sure = true, beside.reset();
+        };
+        // (by the pages as far as they are all in the working set, by the region from there on: of the region of 500 MiB the
+        //  game keeps its objects in a query walks every page that follows, which took longer than reading it)
+        const FieldRead14 bulk = [&](uint64_t a, void* b, size_t n) {
+            const size_t got = fast.resident(a, b, n);
+            return got == n || data.checked(a + got, static_cast<uint8_t*>(b) + got, n - got);
+        };
+        const FieldRead14 present = [&](uint64_t a, void* b, size_t n) { return fast.present(a, b, n); };
+        const auto prepare = [&](FieldScan14& scan) {
+            // (the player objects too, by the mark of their class: for a seat whose board has no owner beside it)
+            scan.findAlso(current.imageBase + 0x2ac500);
+            // (the game frees and makes memory between two rounds, while this runs: what cannot be read is passed over)
+            scan.skipUnread();
+        };
+        const auto inProcess = [&] {
+            FieldContext context;
+            context.process = current, context.round = 1, context.roundKnown = true;
+            return context;
+        };
+        // (the program's data whole when the region its objects are kept in is not told apart: a larger bound)
+        const auto wholeScan = [&](size_t chunk) {
+            const auto plan = planFieldRegions14(current, memory.regions());
+            FieldScan14 scan(inProcess(), generation_, plan.regions, plan.profiled ? uint64_t(4) << 30 : uint64_t(32) << 30, 4096, chunk);
+            prepare(scan);
+            return scan;
+        };
+        // The seats of what a scan begun at `beganMs` found.
+        const auto seatsFound = [&](const FieldScan14& scan, uint64_t beganMs) {
+            const FieldCatalog14 catalog = scan.catalog();
+            status.scanMs = clockMs() - beganMs, status.scanBytes = scan.bytesRead(), status.boards = catalog.visibleTop.size();
+            tables.assign(catalog.visibleTop.begin(), catalog.visibleTop.begin() + std::ptrdiff_t(std::min(catalog.visibleTop.size(), Board14::BOARDS)));
+            tableWas.assign(tables.size(), {});
+            PrimaryBinding14 found;
+            PrimaryBindNote14 note;
+            fast.patient(true); // (the binding may take its time: pages not in the working set are read, too)
+            if (catalog.complete) found = bindPrimary14(current, catalog.visibleTop, quick, &note, scan.marks());
+            fast.patient(false);
+            status.bindNote = scan.tooLarge() ? std::string("over_limit") : note.text();
+            return found;
+        };
+        const auto readBoth = [&](const PrimaryBinding14& of) {
+            fast.patient(true);
+            PrimaryNear14::Seats seats{readPrimarySeat14(of, 0, quick), readPrimarySeat14(of, 1, quick)};
+            fast.patient(false);
+            return seats;
+        };
+        const auto begin = [&](const PrimaryBinding14& found) {
+            binding = found, nearby.found(found), ++status.binds;
+            for (size_t s = 0; s < 2; ++s) {
+                status.bound[s * 3] = binding.seat[s].player, status.bound[s * 3 + 1] = binding.seat[s].field, status.bound[s * 3 + 2] = binding.seat[s].top;
+                status.operate[s] = binding.seat[s].operate;
+            }
+        };
+        // No seats are bound: looked for again a little later.
+        const auto letGo = [&] {
+            binding = {}, scanAt = clockMs() + (clockMs() < quickUntil ? 250 : 750), status.state = "unbound";
+            publish({}, false);
+        };
         for (;;) {
-            raise(binding.both());
+            raise(binding.both() && !beside);
             LARGE_INTEGER due{};
             due.QuadPart = -10000; // (one millisecond, in units of 100 ns)
             if (binding.both() && timer.h && SetWaitableTimer(timer.h, &due, 0, nullptr, nullptr, FALSE)) {
@@ -325,7 +403,7 @@ private:
                 if (!openFieldProcess14(program_, memory, fresh, why)) fresh = {};
                 status.why = why;
                 if (!sameFieldContext({current, 0, false}, {fresh, 0, false})) {
-                    current = fresh, unbind(), scanAt = 0;
+                    current = fresh, unbind(), nearby.reset(), scanAt = 0;
                     fast.close();
                     if (current.pid) fast.open(current, why);
                 } else if (current.pid && fast.granted() != PageQueryReader14::RIGHTS) {
@@ -344,45 +422,60 @@ private:
                 raise(false);
                 status.state = "scanning";
                 publish({}, false);
-                FieldContext context;
-                context.process = current, context.round = 1, context.roundKnown = true;
-                const auto plan = planFieldRegions14(current, memory.regions());
-                // (the program's data whole when the region its objects are kept in is not told apart: a larger bound)
-                FieldScan14 scan(context, ++generation_, plan.regions, plan.profiled ? uint64_t(4) << 30 : uint64_t(32) << 30, 4096, 16u << 20);
-                const FieldRead14 bulk = [&](uint64_t a, void* b, size_t n) { return data.checked(a, b, n); };
-                // (the player objects too, by the mark of their class: for a seat whose board has no owner beside it)
-                scan.findAlso(current.imageBase + 0x2ac500);
-                // (the game frees and makes memory between two rounds, while this runs: what cannot be read is passed over)
-                scan.skipUnread();
-                while (!scan.done() && !stopped()) scan.step(bulk);
-                const FieldCatalog14 catalog = scan.catalog();
-                ++status.scans, status.scanMs = clockMs() - now, status.scanBytes = scan.bytesRead(), status.boards = catalog.visibleTop.size();
-                unbind();
-                tables.assign(catalog.visibleTop.begin(), catalog.visibleTop.begin() + std::ptrdiff_t(std::min(catalog.visibleTop.size(), Board14::BOARDS)));
-                tableWas.assign(tables.size(), {});
-                PrimaryBindNote14 note;
-                fast.patient(true); // (the binding may take its time: pages not in the working set are read, too)
-                if (catalog.complete) binding = bindPrimary14(current, catalog.visibleTop, quick, &note, scan.marks());
-                fast.patient(false);
-                status.bindNote = scan.tooLarge() ? std::string("over_limit") : note.text();
-                if (!binding.both()) {
-                    fast.patient(true);
-                    const auto before = primaryPresent14(current, scan.marks(), quick);
-                    if (before.size() >= 2) {
-                        std::unique_lock<std::mutex> hold(lock_);
-                        wake_.wait_for(hold, std::chrono::milliseconds(60), [&] { return stop_; });
-                        if (stop_) return;
+                unbind(), ++generation_;
+                // Near the places of before first (not while every table found is asked for: boards). Seats of a round that
+                // has not begun are followed at once; seats of another are looked at once more while the whole scan runs.
+                PrimaryBinding14 close;
+                PrimaryNear14::Seats closeWas;
+                uint64_t closeUs = 0;
+                if (nearby.any() && !boardsWanted()) {
+                    const uint64_t beganMs = clockMs();
+                    // (taken as data here; each page is asked for as it is read)
+                    std::vector<MemoryRegion> regions;
+                    for (const PrimaryNear14::Window& w : nearby.windows()) regions.push_back({w.from, w.to - w.from, w.from, REGION_COMMITTED, PAGE_READ_WRITE, REGION_PRIVATE});
+                    FieldScan14 scan(inProcess(), generation_, regions, uint64_t(64) << 20, 4096, 1u << 20);
+                    prepare(scan);
+                    while (!scan.done() && !stopped()) scan.step(present);
+                    close = seatsFound(scan, beganMs);
+                    if (close.both()) {
+                        closeWas = readBoth(close), closeUs = clockUs();
+                        if (PrimaryNear14::unbegun(closeWas)) {
+                            if (!nearby.refused(close)) {
+                                begin(close), ++status.nearBinds;
+                                rebind = {}; // (should the game make them anew before the round begins, they are bound anew at once)
+                                sure = false, foundAt = {closeWas[0]->pose.count108, closeWas[1]->pose.count108}, foundUs = closeUs;
+                            }
+                            close = {};
+                        }
                     }
-                    if (before.size() >= 2 && primaryOfflineRound14(before, primaryPresent14(current, scan.marks(), quick))) status.offlineUs = clockUs();
-                    fast.patient(false);
-                    binding = {}, scanAt = clockMs() + (clockMs() < quickUntil ? 250 : 750), status.state = "unbound";
-                    publish({}, false);
-                    continue;
                 }
-                ++status.binds;
-                for (size_t s = 0; s < 2; ++s) {
-                    status.bound[s * 3] = binding.seat[s].player, status.bound[s * 3 + 1] = binding.seat[s].field, status.bound[s * 3 + 2] = binding.seat[s].top;
-                    status.operate[s] = binding.seat[s].operate;
+                if (!binding.both()) {
+                    const uint64_t beganMs = clockMs();
+                    FieldScan14 scan = wholeScan(16u << 20);
+                    while (!scan.done() && !stopped()) {
+                        scan.step(bulk);
+                        if (close.both() && clockUs() - closeUs >= nearApartUs && PrimaryNear14::goes(closeWas, readBoth(close))) {
+                            begin(close), ++status.nearBinds;
+                            break;
+                        }
+                    }
+                    if (!binding.both()) {
+                        ++status.scans;
+                        if (const PrimaryBinding14 found = seatsFound(scan, beganMs); found.both()) begin(found), nearby.sure(found);
+                    }
+                    if (!binding.both()) {
+                        fast.patient(true);
+                        const auto before = primaryPresent14(current, scan.marks(), quick);
+                        if (before.size() >= 2) {
+                            std::unique_lock<std::mutex> hold(lock_);
+                            wake_.wait_for(hold, std::chrono::milliseconds(60), [&] { return stop_; });
+                            if (stop_) return;
+                        }
+                        if (before.size() >= 2 && primaryOfflineRound14(before, primaryPresent14(current, scan.marks(), quick))) status.offlineUs = clockUs();
+                        fast.patient(false);
+                        letGo();
+                        continue;
+                    }
                 }
                 // (the first look after a scan is not a late one)
             } else if (lookedUs) {
@@ -403,6 +496,32 @@ private:
                 fast.patient(false);
             }
             status.absentPages = fast.timing.absent, status.pagedIn = fast.timing.pagedIn;
+            // Seats found near are those of the round once it goes on. One that does not begin for long is held against a whole
+            // scan of what the program works with, a step of it with each look, so that no frame is missed should it begin
+            // meanwhile.
+            if (!sure) {
+                const auto& last = follow.last();
+                if (last && PrimaryNear14::advances(foundAt, last->seat)) {
+                    sure = true, beside.reset(), nearby.sure(binding);
+                } else if (lookedUs - foundUs >= nearWaitUs) {
+                    if (!beside) besideMs = clockMs(), beside.emplace(wholeScan(1u << 20));
+                    beside->step(present);
+                    if (beside->done()) {
+                        ++status.scans;
+                        const PrimaryBinding14 found = seatsFound(*beside, besideMs);
+                        beside.reset();
+                        if (found.both() && PrimaryNear14::same(found, binding)) {
+                            sure = true, nearby.sure(binding);
+                        } else {
+                            nearby.refuse(binding);
+                            unbind(), ++generation_;
+                            if (found.both()) begin(found), publish({}, false);
+                            else letGo();
+                            continue;
+                        }
+                    }
+                }
+            }
             if (!look.whole) continue; // (the counters stand)
             const uint64_t doneUs = clockUs();
             // (why a seat, or the place of its pair, was not read: kept for the record, each kind once as long as it lasts)
@@ -424,6 +543,7 @@ private:
             if (rebind.after(look.fault, doneUs)) {
                 ++status.rebinds;
                 unbind(), scanAt = 0, quickUntil = doneUs / 1000 + QUICK_MS;
+                pollAt = doneUs / 1000 + 500; // (the program was read until just now: the seats come first)
                 publish({}, false);
                 continue;
             }
@@ -432,6 +552,11 @@ private:
                 continue;
             }
             if (look.fresh && follow.last()->seat[0] && follow.last()->seat[1]) status.offlineUs = doneUs;
+            if (look.read == 2) {
+                const std::array<uint32_t, 2> now{follow.last()->seat[0]->pose.count108, follow.last()->seat[1]->pose.count108};
+                status.bothUs = doneUs;
+                if (!status.movedUs || now != counters) counters = now, status.movedUs = doneUs;
+            }
             if (look.fresh) ++status.samples, ++(look.step == 1 ? status.steps1 : look.step ? status.stepsMore : status.same);
             if (look.fresh && rawWanted()) {
                 for (int seat = 0; seat < 2; ++seat) {

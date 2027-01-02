@@ -266,6 +266,16 @@ public:
 #endif
     }
     void chain(int n) { play(SND_CHAIN_1 + (n < 1 ? 0 : n > CHAIN_SOUNDS ? CHAIN_SOUNDS - 1 : n - 1)); }
+    // The sound effects that still ring are cut off (a replay goes back: they are of what comes after).
+    void hush() {
+#ifndef _WIN32
+        for (SDL_AudioStream* v : voice)
+            if (v) SDL_ClearAudioStream(v);
+#else
+        for (IXAudio2SourceVoice* v : voice)
+            if (v) v->Stop(), v->FlushSourceBuffers();
+#endif
+    }
     // (for a check outside the game: the samples of a sound)
     const std::vector<int16_t>& samples(int sound) const { return pcm[sound]; }
 };

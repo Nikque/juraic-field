@@ -12,8 +12,8 @@ namespace play {
 // The AI that plays the real game from its pictures (realgame::Driver::prepare), alone on its field for `moves` pairs
 // at each level from 36 up, with and without the cancels (Ex): the code of that way and the tables beside the game
 // (the picture Ex's own), for a PGO training (tools/native_training.py). No limit of time and one thread, so the same
-// buttons every time: each round's placements, buttons and frames are written to `report` as one sum, with the lookups
-// of the tables at the end (JURAIC_ROUTE_COUNT).
+// buttons every time: each round's placements, buttons and frames are written to `report` as one sum, with the way the
+// fields were valued (JURAIC_BOARDS) and the lookups of the tables at the end (JURAIC_ROUTE_COUNT).
 inline int checkPictureRounds(const std::filesystem::path& report, int moves = 40) {
     using namespace juraic;
     std::ofstream out(report);
@@ -53,7 +53,7 @@ inline int checkPictureRounds(const std::filesystem::path& report, int moves = 4
             out << "Lv" << level << (ex ? "Ex" : "") << " pictures: " << locks << " placed in " << round.frame << " frames, sum " << sum << '\n';
         }
     }
-    out << ai::route::countLine();
+    out << ai::boardsLine() << ai::route::countLine();
     return out.good() ? 0 : 2;
 }
 

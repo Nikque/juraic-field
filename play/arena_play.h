@@ -1,4 +1,5 @@
 #pragma once
+#include "english.h"
 // A seat in Juraic Arena, or a watcher of its matches, as the game plays it: the server is called, the person waits
 // for a match the server pairs, plays it at the speed of the screen and waits for the next (play/arena/: what the
 // server says and how a round of the arena is played). No window and no devices here - the owner gives the buttons
@@ -78,7 +79,7 @@ struct ArenaPlay {
             const int got = calling->take(line);
             if (got == 0) return;
             calling.reset();
-            if (got < 0) return end(L"サーバーにつながりませんでした");
+            if (got < 0) return end(ui::tr(L"サーバーにつながりませんでした"));
             line.send(hello);
             if (watcher) stage = Watching;
         }
@@ -89,7 +90,7 @@ struct ArenaPlay {
             else if (watcher) held.emplace_back(now, text), heldBytes += text.size();
             else take(text);
         }
-        if (heldBytes > arena::Line::MOST_IN) return end(L"サーバーから届く行が多すぎます");
+        if (heldBytes > arena::Line::MOST_IN) return end(ui::tr(L"サーバーから届く行が多すぎます"));
         if (stage == Over) return;
         const auto seen = [&](int s, const juraic::PlayerEvents& e) {
             view[s].update(match.round.player(s), e);
@@ -99,7 +100,7 @@ struct ArenaPlay {
             tickWatcher(now, seen);
             return;
         }
-        if (line.closed) return end(L"サーバーとの接続が切れました");
+        if (line.closed) return end(ui::tr(L"サーバーとの接続が切れました"));
         if (!match.roundOn) return;
         if (match.roundEnded) {
             // The own seat has played its own portion. Catch up the other seat with the frames received before END.
@@ -155,7 +156,7 @@ private:
             match.playArrived(1, each, 2);
             return; // Leave the final board visible for this tick even after EOF.
         }
-        if (line.closed && held.empty()) end(L"サーバーとの接続が切れました");
+        if (line.closed && held.empty()) end(ui::tr(L"サーバーとの接続が切れました"));
     }
 
     // The server called (Connecting); `first` is sent once the call has come. Whatever was followed before is left.
@@ -182,15 +183,16 @@ private:
                 line.send("WAIT rated");
                 stage = Waiting;
             } else {
-                end(k == "LOGIN:engine" ? L"このソフトの版では対戦場に入れません（サーバーとエンジンの版が違います）"
-                    : k == "LOGIN:busy" ? L"同じ名前が、すでに対戦場につながっています"
-                                        : L"名前かトークンが違います");
+                end(k == "LOGIN:engine" ? ui::tr(L"このソフトの版では対戦場に入れません（サーバーとエンジンの版が違います）")
+                    : k == "LOGIN:busy" ? ui::tr(L"同じ名前が、すでに対戦場につながっています")
+                                        : ui::tr(L"名前かトークンが違います"));
             }
             return;
         }
         if (!match.take(w)) return;
         // (a seat of a player's own, none for a watcher)
-        if (match.broken || (k == "MATCH" && watcher != (match.seat < 0))) return end(L"サーバーから届いた対戦の内容が正しくありません");
+        if (match.broken || (k == "MATCH" && watcher != (match.seat < 0)))
+            return end(ui::tr(L"サーバーから届いた対戦の内容が正しくありません"));
         if (k == "MATCH") {
             if (!watcher) stage = Playing;
             startRating[0] = match.rating[0], startRating[1] = match.rating[1];

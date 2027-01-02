@@ -21,7 +21,7 @@ struct Exchange {
 // For a small incoming attack, compare immediate and delayed main chains only
 // when the usual placement has a proved small answer and a real counter to it.
 // Both alternatives spend the same three observed pairs.
-template<class Stop>
+template<bool deferSeconds = true, class Stop>
 int prefer(const Observation& o, const PlanSet& mine, const PlanSet& theirs, int ordinary, unsigned legal,
            int arriving, const Params& p, uint64_t seed, Stop outOfTime) {
     const int me = o.me, him = 1 - me;
@@ -93,6 +93,23 @@ int prefer(const Observation& o, const PlanSet& mine, const PlanSet& theirs, int
 
     const auto idle = replay(nullptr, nullptr);
     std::vector<Plan> replies(1);
+    struct First { Plan plan; unsigned seconds; };
+    std::array<First, PLACEMENTS> firsts;
+    int count = 0;
+    // A timed route lookup can depend on the order in which earlier replays warmed its cache.
+    const bool defer = deferSeconds && fastestReadBy == FastestClock::time_point::max();
+    const auto append = [&](const Plan& enemy, unsigned legalSeconds) {
+        replies.push_back(enemy);
+        for (unsigned seconds = legalSeconds; seconds; seconds &= seconds - 1) {
+            if (stop()) return false;
+            const auto both = placing(enemy.id[0], std::countr_zero(seconds));
+            const auto steps = replay(nullptr, &both);
+            if (steps.player[him].scoring.allClear) return false;
+            if (steps.player[him].moves == o.opponent().moves + 2 && steps.player[him].phase == DuelPhase::Control)
+                replies.push_back(both);
+        }
+        return true;
+    };
     Plan threat;
     int worstDebt = 0;
     for (unsigned starts = legalPlacements(idle.player[him].field); starts; starts &= starts - 1) {
@@ -102,7 +119,6 @@ int prefer(const Observation& o, const PlanSet& mine, const PlanSet& theirs, int
         const auto& b = d.player[him];
         if (b.scoring.allClear) return -1;
         if (b.moves != o.opponent().moves + 1 || b.phase != DuelPhase::Control) continue;
-        replies.push_back(enemy);
         if (b.chain.chains >= 5) {
             int64_t check;
             const auto against = replay(&side, &enemy, 0, &check);
@@ -114,16 +130,14 @@ int prefer(const Observation& o, const PlanSet& mine, const PlanSet& theirs, int
                 height[DEATH_X] + std::min(debt, o.rules.maxGarbagePerDrop) / W > DEATH_Y &&
                 debt > worstDebt) threat = enemy, worstDebt = debt;
         }
-        for (unsigned seconds = legalPlacements(b.field); seconds; seconds &= seconds - 1) {
-            if (stop()) return -1;
-            const auto both = placing(enemy.id[0], std::countr_zero(seconds));
-            const auto steps = replay(nullptr, &both);
-            if (steps.player[him].scoring.allClear) return -1;
-            if (steps.player[him].moves == o.opponent().moves + 2 && steps.player[him].phase == DuelPhase::Control)
-                replies.push_back(both);
-        }
+        const unsigned seconds = legalPlacements(b.field);
+        if (defer) firsts[count++] = {enemy, seconds};
+        else if (!append(enemy, seconds)) return -1;
     }
     if (!threat.count) return -1;
+    // Restore the original order: each first placement followed by its continuations.
+    for (int i = 0; i < count; ++i)
+        if (!append(firsts[i].plan, firsts[i].seconds)) return -1;
 
     // Find the delayed three-pair answers to the concrete threat before
     // comparing all of them against the rival's observed alternatives.

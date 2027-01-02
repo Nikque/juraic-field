@@ -22,11 +22,13 @@
 // 実時間の空中の引き直しは、時間の上限（Deadline）付きの timedWay・otherWay を使う。順は同じで、探す順だけが違う（①を先に探す）。
 #include "ai/input.h"
 #include "net/thread.h"
+#include "net/world.h"
 #include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <functional>
 #include <memory>
 #include <utility>
@@ -135,6 +137,29 @@ inline int fill(const GameField& field, const PairControl& pose, Placement targe
     return now.idle;
 }
 
+// Supply a lower bound only for known clocks and poses in the table. Keep the bound alive during the search.
+// Allow extra states for the change in search order, especially for small midair searches.
+// False means no path can finish within the frame limit.
+inline bool mayEnd(ai::FastestSearch& search, WayBound& bound, const GameField& field, const PairControl& pose, Placement target, const Timing& timing, int speed, int limit) {
+    struct Clock {
+        Timing timing{};
+        int speed = -1;
+        bool known = false;
+    };
+    static thread_local Clock last;
+    if (last.speed != speed || std::memcmp(&last.timing, &timing, sizeof(Timing))) {
+        std::memcpy(&last.timing, &timing, sizeof(Timing));
+        last.speed = speed, last.known = env::knownMoves(env::routeTiming(timing), speed);
+    }
+    search.bound = nullptr;
+    if (search.estimate(field, pose, target, timing, speed) > limit) return false;
+    if (!last.known || pose.y < 0 || pose.y >= ROW_14) return true;
+    search.maxStates += std::max(search.maxStates / 8, std::min(search.maxStates, 600) * 2 / 3);
+    bound.set(field, target, timing, std::min(limit, 250)); // （1バイトで持つ）
+    search.bound = &bound;
+    return bound(pose) <= limit;
+}
+
 // まず元の道をそのまま検証し、下を付けるだけで間に合えば採る。
 inline bool withDown(const GameField& field, const PairControl& pose, Placement target, const Timing& timing, int speed,
                      const std::vector<uint8_t>& original, ai::InputPath& out) {
@@ -173,8 +198,10 @@ inline bool requireDown(const GameField& field, const PairControl& pose, Placeme
         ai::FastestSearch search;
         search.downOnPath = true, search.maxStates = states, search.stop = stop;
         if (limit) search.until = limit->until;
+        WayBound bound;
+        const int latest = std::max(64, before.check + 16);
         int soft = 0, end = 0;
-        if (search.find(field, pose, target, timing, speed, std::max(64, before.check + 16), trial.buttons, soft, end))
+        if (mayEnd(search, bound, field, pose, target, timing, speed, latest) && search.find(field, pose, target, timing, speed, latest, trial.buttons, soft, end))
             consider(trial.buttons);
         out.states += search.states;
         if (limit) limit->cut = limit->cut || search.timedOut;
@@ -185,7 +212,9 @@ inline bool requireDown(const GameField& field, const PairControl& pose, Placeme
 }
 
 // 今の姿から、全フレームで下を押して、一番早く終わる道。早い道の探索は1回だけ（空中で、操作スレッドが引いてみる時に使う）。
-inline bool quickestDown(const GameField& field, const PairControl& pose, Placement target, const Timing& timing, int speed, int states, ai::InputPath& out, Deadline* limit = nullptr) {
+// A state or time limit leaves the existence of a path uncertain.
+inline bool quickestDown(const GameField& field, const PairControl& pose, Placement target, const Timing& timing,
+                         int speed, int states, ai::InputPath& out, Deadline* limit = nullptr, bool* unsure = nullptr) {
     ai::InputPlanner straight;
     straight.waitQuickLock = true;
     ai::InputPath direct;
@@ -195,12 +224,15 @@ inline bool quickestDown(const GameField& field, const PairControl& pose, Placem
     ai::FastestSearch search;
     search.downOnPath = true, search.maxStates = states;
     if (limit) search.until = limit->until;
+    WayBound bound;
+    const int latest = ok ? now - 1 : 64;
     int soft = 0, end = 0;
-    if ((!ok || now > 1) && search.find(field, pose, target, timing, speed, ok ? now - 1 : 64, direct.buttons, soft, end)) {
+    if (latest > 0 && mayEnd(search, bound, field, pose, target, timing, speed, latest) && search.find(field, pose, target, timing, speed, latest, direct.buttons, soft, end)) {
         const Result played = run(field, pose, target, timing, speed, direct.buttons);
         if (played.ok && !played.downless && !played.locked) out.buttons = std::move(direct.buttons), out.softDropRows = played.soft, ok = true;
     }
     if (limit) limit->cut = limit->cut || search.timedOut;
+    if (unsure) *unsure = search.gaveUp;
     return ok;
 }
 
@@ -234,8 +266,9 @@ inline Kind ownWay(const GameField& field, const PairControl& pose, int id, cons
 inline Kind timedWay(const GameField& field, const PairControl& pose, int id, const Timing& timing, int speed, int states, const ai::InputSettings& settings, Deadline& limit, unsigned& none, ai::InputPath& path) {
     const Placement target = placement(id);
     if (!(none >> id & 1)) {
-        if (waits::quickestDown(field, pose, target, timing, speed, states, path, &limit)) return Kind::Down;
-        if (!limit.cut) none |= 1u << id;
+        bool unsure = false;
+        if (waits::quickestDown(field, pose, target, timing, speed, states, path, &limit, &unsure)) return Kind::Down;
+        if (!limit.cut && !unsure) none |= 1u << id;
     }
     ai::InputPlanner planner;
     static_cast<ai::InputSettings&>(planner) = settings;
@@ -244,9 +277,10 @@ inline Kind timedWay(const GameField& field, const PairControl& pose, int id, co
         const int now = ai::FastestSearch::ends(field, pose, path.buttons, timing, speed);
         ai::FastestSearch search;
         search.maxStates = settings.fastestStates, search.until = limit.until;
+        WayBound bound;
         ai::InputPath sooner;
         int end = 0;
-        if (settings.fastest && now > 1 && search.find(field, pose, target, timing, speed, now - 1, sooner.buttons, sooner.softDropRows, end)) path.buttons = std::move(sooner.buttons);
+        if (settings.fastest && now > 1 && waits::mayEnd(search, bound, field, pose, target, timing, speed, now - 1) && search.find(field, pose, target, timing, speed, now - 1, sooner.buttons, sooner.softDropRows, end)) path.buttons = std::move(sooner.buttons);
         limit.cut = limit.cut || search.timedOut;
         waits::fill(field, pose, target, timing, speed, path.buttons, FILL_TRIES, &limit);
         const waits::Result played = waits::run(field, pose, target, timing, speed, path.buttons);

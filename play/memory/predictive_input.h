@@ -50,6 +50,8 @@ class PredictiveInput {
     std::optional<juraic::Player> expected_;
     int64_t last_=-1;
     uint8_t held_=0,applied_=0;
+    uint8_t given_=0;     // the buttons last given, whatever the frame they were for was reckoned to have gone by with since
+    bool againThen_=false; // ... and whether the way of the pair was to be planned again as they were given
     // The own side the expected one was played on from, and the pairs known then (undelivered).
     juraic::Player expectedFrom_;
     juraic::Tsumo expectedKnown_{};
@@ -100,9 +102,47 @@ public:
     // them. The buttons kept for it and the side expected after it are made so, and the way of the pair is planned again
     // in the next frame (as after stay).
     void undelivered(){
-        if(sent_.empty())return;
-        Command& last=sent_.back();
+        if(!sent_.empty())instead(sent_.size()>1?sent_[sent_.size()-2].buttons:applied_);
+    }
+    // ... with nothing held: the buttons were let go before the game came to that frame.
+    void released(){
+        if(!sent_.empty())instead(0);
+    }
+    // The buttons last given (nothing: none, or buttons that take more than a frame to reach the game).
+    std::optional<uint8_t> given()const{
+        return delay_!=0 || sent_.empty()?std::nullopt:std::optional<uint8_t>(given_);
+    }
+    // They had reached the game all the same: the frame they were for went by with them, whatever it was reckoned to have
+    // gone by with since (undelivered, released). Whether it was reckoned otherwise.
+    bool delivered(){
+        if(sent_.empty() || sent_.back().buttons==given_)return false;
+        instead(given_);
+        again_=againThen_;
+        return true;
+    }
+    // The buttons before the last ones given, when the last ones are others (nothing: the same, none given, or buttons
+    // that take more than a frame to reach the game).
+    std::optional<uint8_t> earlier()const{
+        if(delay_!=0 || sent_.empty() || !expected_)return {};
         const uint8_t before=sent_.size()>1?sent_[sent_.size()-2].buttons:applied_;
+        return sent_.back().buttons==before?std::nullopt:std::optional<uint8_t>(before);
+    }
+    // The pair seen at (x, y, upper, dir) after the frame the last buttons were for: where they bring it (`given`), where
+    // the buttons before them bring it (`stayed`) - both, when the two bring it to the same place.
+    struct Brought {bool given=false,stayed=false;};
+    Brought brought(int x,int y,bool upper,int dir)const{
+        const auto before=earlier();
+        if(!before)return {};
+        const auto there=[&](const juraic::Player& q){
+            return q.phase==juraic::Phase::Control && q.pair.x==x && q.pair.y==y && q.pair.upper==upper && int(q.pair.dir)==dir;
+        };
+        juraic::Player with=expectedFrom_;juraic::Incoming nobody;
+        juraic::advancePlayer(with,nobody,*before,expectedKnown_,predicted.rules,predicted.timing,predicted.frame);
+        return {there(*expected_),there(with)};
+    }
+private:
+    void instead(uint8_t before){
+        Command& last=sent_.back();
         if(last.buttons==before)return;
         last.buttons=before;
         if(expected_){
@@ -111,7 +151,6 @@ public:
         }
         again_=true;
     }
-private:
     int delay_;
     bool again_=false;
     uint8_t advance(const juraic::ai::Observation& current,bool keep,std::optional<uint8_t> sent){
@@ -159,7 +198,7 @@ private:
             if(mine.phase==juraic::Phase::Decide || (mine.phase==juraic::Phase::Next && !visible.known(mine.nextPair)))expected_.reset();
             else {expectedFrom_=mine;expectedKnown_=known;juraic::Incoming nobody;juraic::advancePlayer(*expected_,nobody,held_,known,current.rules,current.timing,predicted.frame);}
         }
-        sent_.push_back({predicted.frame,held_});last_=current.frame;return held_;
+        sent_.push_back({predicted.frame,held_});given_=held_;againThen_=again_;last_=current.frame;return held_;
     }
 };
 } // namespace play::realgame

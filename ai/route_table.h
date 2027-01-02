@@ -3,11 +3,11 @@
 //
 // What InputPlanner::plan and FastestSearch find depends on the cells that are occupied and on the pieces of the 14th
 // row only (game/control.h: Cells), on the state of the pair, the clock, the speed and the search's limit. A settled
-// field's occupied cells are its column heights, so a table holds, for every field of heights - each column 0 to 13
-// high, a piece in its 14th row over a column 13 high, the third column at most 11 high -, and for every placement it
+// field is described by the heights and the six bits of row 14. The flat format holds columns 0 to 13
+// high, with row 14 only above height 13. The tree format also holds floating pieces. For every placement a field
 // allows, what the search gives for the pair as it appears: tallSpawnInput's straight way (Kind::Straight) and
 // fastestEnd's way over soonest (Kind::Fastest), each for one clock, speed and limit. A field the table does not hold
-// (holes, a piece of the 14th row over a lower column), another state of the pair, clock, speed or limit, and a key the
+// (holes or a closed spawn), another state of the pair, clock, speed or limit, and a key the
 // table leaves out are searched as before.
 //
 // The file (routes.bin, written by tools/route_table_gen.cpp) has all the tables, folded: what a placement is given
@@ -37,7 +37,7 @@
 
 namespace juraic::ai::route {
 
-// Picture: whether InputPlanner::shortenPictureWay finds a way over sooner (1) or not (0) for the pair as it appears,
+// Picture: 0 rules out a shorter way at both waits. 1 requests a search for the pair as it appears,
 // for the planner's settings the table was made with (PlanPolicy); a planner with other settings does not look it up.
 enum class Kind : uint32_t { Straight = 1, Fastest = 2, Picture = 3 };
 enum class Clock : uint32_t { Default = 0, Recorded = 1 }; // DEFAULT_TIMING, recordedRules(DEFAULT_TIMING) (Rules::cancel)
@@ -60,7 +60,7 @@ struct PlanPolicy {
     int32_t maxStates = 0, fastestStates = 0, seenAfter = 0;
     int8_t tapHold = 0, heldFor0 = 0, heldFor1 = 0;
     uint8_t downWhenPlaced = 0, zero = 0, waitQuickLock = 0, spareFrame = 0, fastest = 0, unsure13 = 0, unsure14 = 0;
-    uint8_t fits = 0, unused = 0; // fits: 1 when every setting was held as it is; zero: always 0 (the form of the files)
+    uint8_t fits = 0, proof = 0; // proof: 1 for a table with certified zeros
     bool operator==(const PlanPolicy&) const = default;
 };
 static_assert(sizeof(PlanPolicy) == 24);
@@ -83,10 +83,9 @@ constexpr uint32_t BOARDS = uint32_t(boardCount(STATES));
 // false: a field the tables do not hold. The key of the field among all is low + high * LOW.
 constexpr uint32_t LOW = uint32_t(STATES * STATES * SPAWN_STATES), HIGH = uint32_t(STATES * STATES * STATES);
 static_assert(W == 6 && DEATH_X == 2 && uint64_t(LOW) * HIGH == BOARDS);
-inline bool boardKey(const GameField& g, uint32_t& low, uint32_t& high) {
+inline bool boardStates(const GameField& g, uint32_t (&state)[W]) { // (of each column)
     uint16_t occ[W];
     g.f.occupied().columns(occ);
-    uint32_t state[W];
     for (int x = 0; x < W; ++x) {
         const unsigned column = occ[x];
         if (column & (column + 1)) return false; // (a hole)
@@ -97,6 +96,11 @@ inline bool boardKey(const GameField& g, uint32_t& low, uint32_t& high) {
         }
         if (state[x] >= uint32_t(x == DEATH_X ? SPAWN_STATES : STATES)) return false;
     }
+    return true;
+}
+inline bool boardKey(const GameField& g, uint32_t& low, uint32_t& high) {
+    uint32_t state[W];
+    if (!boardStates(g, state)) return false;
     low = state[0] + STATES * (state[1] + STATES * state[2]);
     high = state[3] + STATES * (state[4] + STATES * state[5]);
     return true;
@@ -126,7 +130,6 @@ struct Value {
 inline bool takenStraight(const Value& v, const Timing& t) { return t.firstOwnLanding || v.c == 0; }
 
 constexpr char MAGIC[8] = {'J', 'R', 'O', 'U', 'T', 'E', 'S', '1'};
-constexpr uint32_t VERSION = 1;
 
 struct FileHeader {
     char magic[8];
@@ -141,6 +144,17 @@ struct Header { // of a table, all of them after the FileHeader
     PlanPolicy policy; // Picture: the planner's settings (else all 0)
 };
 static_assert(sizeof(Header) == 56);
+constexpr uint32_t PACKED_VERSION = 3;
+constexpr uint32_t SET = 16;
+constexpr size_t ROW_NUMBERS = size_t(LOW / STATES) * PLACEMENTS;
+constexpr size_t COLUMN_NUMBERS = size_t(HIGH / STATES) * PLACEMENTS;
+static_assert(STATES <= SET && ROW_NUMBERS <= UINT16_MAX && COLUMN_NUMBERS <= UINT16_MAX);
+struct PackedHeader {
+    uint32_t kind, clock, speed, limit, cells, books, probes, rowSets, columnSets, zero;
+    PlanPolicy policy;
+    Header common() const { return {kind, clock, speed, limit, cells, books, probes, zero, policy}; }
+};
+static_assert(sizeof(PackedHeader) == 64);
 struct Probe {
     uint32_t board, id;
     int16_t v[4];
@@ -148,8 +162,9 @@ struct Probe {
 static_assert(sizeof(Probe) == 16);
 
 // Then the parts of each table, each part from a multiple of PART_ALIGN on (zeros between):
-//   rows    [LOW][PLACEMENTS]   uint32_t: where the row begins among the cells, and from CELL_BITS on the number of its book
-//   columns [HIGH][PLACEMENTS]  uint16_t
+//   rowNumbers[ROW_NUMBERS], columnNumbers[COLUMN_NUMBERS]: uint16_t indices of shared sets
+//   rows    [rowSets][SET]      uint32_t: cell offset and book number from CELL_BITS on
+//   columns [columnSets][SET]   uint16_t: offsets within a row
 //   books   [books][BOOK]       Value: the values of the codes of the rows of that book
 //   probes  [probes]            Probe
 //   cells   [cells]             uint8_t: the code (0: not held)
@@ -159,19 +174,114 @@ constexpr size_t PART_ALIGN = 64;
 constexpr size_t aligned(size_t at) { return (at + PART_ALIGN - 1) / PART_ALIGN * PART_ALIGN; }
 static_assert(sizeof(Value) == 6);
 
+// Optional source of spawn buttons. The owner publishes it after validating its tables.
+using SpawnWay = bool (*)(const GameField&, int, Value&, std::vector<uint8_t>*);
+inline std::atomic<SpawnWay> spawnWays{nullptr}, defaultSpawnWays{nullptr};
+
+inline bool spawnWay(const GameField& g, const PairControl& p, Placement target, const Timing& t,
+                     int speed, Value& v, std::vector<uint8_t>* buttons = nullptr) {
+    const auto get = (t.landThenLock ? spawnWays : defaultSpawnWays).load(std::memory_order_acquire);
+    if (!get || speed != SPEED || t.lockWait < 1 || p != spawnPair(t)) return false;
+    static const Timing recorded = gameClock(Clock::Recorded);
+    const Timing& game = t.landThenLock ? recorded : DEFAULT_TIMING;
+    if (t != game) {
+        Timing adjusted = t;
+        adjusted.lockWait = game.lockWait;
+        adjusted.nextFrames = game.nextFrames;
+        if (adjusted != game) return false;
+    }
+    if (t.lockWait == game.lockWait) return get(g, placementId(target), v, buttons);
+    // All ends are nondecreasing in the wait. Reuse the winner only if its own end stays fixed.
+    if (t.lockWait < game.lockWait || !get(g, placementId(target), v, nullptr) ||
+        v.b + t.lockWait > v.a) return false;
+    return !buttons || get(g, placementId(target), v, buttons);
+}
+
 inline uint64_t digestOf(const uint8_t* p, size_t n) {
     uint64_t h = 1469598103934665603ull;
     for (size_t i = 0; i < n; ++i) h = (h ^ p[i]) * 1099511628211ull;
     return h;
 }
 
+// A tree starts with the placement and the last two columns, then visits columns 4, 3, 2 and 1.
+// Each level shares identical lists of children. The last level indexes values, with 0 for absence.
+namespace tree {
+constexpr uint32_t PART_VERSION = 2;
+constexpr uint32_t VERSION = 3;
+constexpr uint32_t STATES = 28, SPAWN = 24, LOW = STATES * STATES * SPAWN, HIGH = STATES * STATES * STATES;
+constexpr uint32_t BOARDS = LOW * HIGH;
+constexpr uint32_t WIDTH[] = {STATES, STATES, SPAWN, STATES, STATES * STATES};
+struct Key {
+    uint32_t digit[W]{};
+    bool read(const GameField& g) {
+        uint16_t occ[W];
+        g.f.occupied().columns(occ);
+        for (int x = 0; x < W; ++x) {
+            const unsigned c = occ[x];
+            const uint32_t h = uint32_t(std::popcount(c));
+            if ((c & (c + 1)) || (x == DEATH_X && h > DEATH_Y)) return false;
+            digit[x] = h;
+            if (g.row14[size_t(x)]) digit[x] += x == DEATH_X ? SPAWN / 2 : h == ROW_14 ? 1u : 15u;
+        }
+        return true;
+    }
+    uint32_t index() const {
+        uint32_t n = 0;
+        for (int x = W; x-- > 0;) n = n * (x == DEATH_X ? SPAWN : STATES) + digit[x];
+        return n;
+    }
+};
+inline GameField boardOf(uint32_t index) {
+    GameField g;
+    for (int x = 0; x < W; ++x) {
+        const uint32_t radix = x == DEATH_X ? SPAWN : STATES;
+        const uint32_t d = index % radix;
+        index /= radix;
+        const bool top = d >= radix / 2;
+        const int h = int(!top ? d : x == DEATH_X ? d - SPAWN / 2 : d == 14 ? ROW_14 : d - 15);
+        for (int y = 0; y < h; ++y) detail::putCell(g, x, y, GARBAGE);
+        if (top) g.row14[size_t(x)] = GARBAGE;
+    }
+    return g;
+}
+struct Level {
+    const uint16_t* narrowValues = nullptr;
+    const uint32_t* large = nullptr;
+    uint32_t operator[](size_t n) const { return narrowValues ? narrowValues[n] : large[n]; }
+};
+} // namespace tree
+
+// One settled field, several placements. An unrepresentable field misses every placement too.
+struct BoardIndex {
+    tree::Key key;
+    bool read = false, valid = false;
+    uint32_t low = 0, high = 0, x = 0, y = 0;
+    bool ready = false, held = false;
+
+    bool find(const GameField& field) {
+        if (!ready) {
+            uint32_t state[W];
+            held = boardStates(field, state);
+            if (held) {
+                low = (state[1] + STATES * state[2]) * PLACEMENTS;
+                high = (state[4] + STATES * state[5]) * PLACEMENTS;
+                x = state[0], y = state[3];
+            }
+            ready = true;
+        }
+        return held;
+    }
+};
+
 class Table {
 public:
     // Takes the parts from `at` on of the `size` bytes at `data`, which stay where they are, and moves `at` behind them.
     // false: they do not fit, or a number in them is beyond what it numbers.
-    bool take(const Header& header, const uint8_t* data, size_t size, size_t& at) {
+    bool take(const PackedHeader& header, const uint8_t* data, size_t size, size_t& at) {
         close();
-        if (header.cells > MOST_CELLS || header.books < 1 || header.books > MOST_BOOKS || header.probes > MOST_PROBES) return false;
+        if (header.cells > MOST_CELLS || header.books < 1 || header.books > MOST_BOOKS || header.probes > MOST_PROBES ||
+            header.rowSets > ROW_NUMBERS || header.columnSets > COLUMN_NUMBERS)
+            return false;
         bool fits = true;
         const auto part = [&](auto*& to, size_t count) {
             const size_t bytes = count * sizeof *to;
@@ -179,6 +289,64 @@ public:
             fits = fits && at <= size && bytes <= size - at;
             if (fits) to = reinterpret_cast<std::remove_reference_t<decltype(to)>>(data + at), at += bytes;
         };
+        const uint32_t* r = nullptr;
+        part(rowNumbers, ROW_NUMBERS), part(columnNumbers, COLUMN_NUMBERS);
+        part(r, size_t(header.rowSets) * SET), part(columns, size_t(header.columnSets) * SET);
+        part(values, size_t(header.books) * BOOK), part(probes, header.probes), part(cells, header.cells);
+        if (!fits) return false;
+        // Every row with every column of its placement is a cell there is.
+        uint32_t last[PLACEMENTS]{};
+        for (size_t i = 0; i < COLUMN_NUMBERS; ++i) {
+            if (columnNumbers[i] >= header.columnSets) return false;
+            const uint16_t* const set = columns + size_t(columnNumbers[i]) * SET;
+            last[i % PLACEMENTS] = std::max<uint32_t>(last[i % PLACEMENTS], *std::max_element(set, set + STATES));
+        }
+        for (size_t i = 0; i < ROW_NUMBERS; ++i) {
+            if (rowNumbers[i] >= header.rowSets) return false;
+            for (const uint32_t *set = r + size_t(rowNumbers[i]) * SET, *end = set + STATES; set < end; ++set)
+                if ((*set & (MOST_CELLS - 1)) + last[i % PLACEMENTS] >= header.cells ||
+                    *set >> CELL_BITS >= header.books) return false;
+        }
+        head = header.common(), timing = clockTiming(Clock(header.clock)), game = gameClock(Clock(header.clock));
+        rows = r;
+        return true;
+    }
+    bool take(const Header& header, const uint8_t* data, size_t size, size_t& at,
+              bool expanded = false) {
+        close();
+        if (header.cells > MOST_CELLS || header.probes > MOST_PROBES) return false;
+        bool fits = true;
+        const auto part = [&](auto*& to, size_t count) {
+            const size_t bytes = count * sizeof *to;
+            at = aligned(at);
+            fits = fits && at <= size && bytes <= size - at;
+            if (fits) to = reinterpret_cast<std::remove_reference_t<decltype(to)>>(data + at), at += bytes;
+        };
+        if (expanded) {
+            // Header::cells counts values including the empty slot. Each level stores its node count.
+            if (!header.cells || header.cells > MOST_CELLS || header.books) return false;
+            part(values, header.cells);
+            part(probes, header.probes);
+            uint32_t limit = header.cells;
+            for (size_t i = 0; i < 5; ++i) {
+                const uint32_t* count = nullptr;
+                part(count, 1);
+                if (!fits || !*count || *count > MOST_CELLS / tree::WIDTH[i]) return false;
+                const size_t n = size_t(*count) * tree::WIDTH[i];
+                auto& level = levels[i];
+                if (limit <= 65536) part(level.narrowValues, n);
+                else part(level.large, n);
+                if (!fits) return false;
+                for (size_t k = 0; k < n; ++k) if (level[k] >= limit) return false;
+                limit = *count;
+            }
+            if (limit != PLACEMENTS) return false;
+            head = header;
+            timing = clockTiming(Clock(header.clock));
+            game = gameClock(Clock(header.clock));
+            return full = true;
+        }
+        if (header.books < 1 || header.books > MOST_BOOKS) return false;
         const uint32_t* r = nullptr;
         part(r, size_t(LOW) * PLACEMENTS), part(columns, size_t(HIGH) * PLACEMENTS), part(values, size_t(header.books) * BOOK);
         part(probes, header.probes), part(cells, header.cells);
@@ -192,25 +360,66 @@ public:
         rows = r;
         return true;
     }
-    void close() { rows = nullptr; }
-    bool loaded() const { return rows != nullptr; }
+    void close() {
+        rows = nullptr;
+        rowNumbers = columnNumbers = nullptr;
+        full = false;
+        for (auto& level : levels) level = {};
+    }
+    bool expanded() const { return full; }
+    bool loaded() const { return full || rows != nullptr; }
     const Header& header() const { return head; }
     const Probe& probe(uint32_t i) const { return probes[i]; }
     // The value held for placement `id` of the field of the numbers `low` and `high` (boardKey); false: not held.
     bool at(uint32_t low, uint32_t high, int id, Value& v) const {
+        if (full) return find(boardOf(low + high * LOW, STATES), id, v);
+        if (rowNumbers) return packed(low / STATES * PLACEMENTS, low % STATES,
+                                      high / STATES * PLACEMENTS, high % STATES, id, v);
         const uint32_t row = rows[size_t(low) * PLACEMENTS + size_t(id)];
         const uint8_t code = cells[size_t(row & (MOST_CELLS - 1)) + columns[size_t(high) * PLACEMENTS + size_t(id)]];
         if (!code) return false;
         v = values[size_t(row >> CELL_BITS) * BOOK + code];
         return true;
     }
-    bool find(const GameField& g, int id, Value& v) const {
+    bool find(const GameField& g, int id, Value& v, BoardIndex* index = nullptr) const {
+        if (full) {
+            BoardIndex local;
+            BoardIndex& board = index ? *index : local;
+            if (!board.read) board.valid = board.key.read(g), board.read = true;
+            if (!board.valid) return false;
+            const auto& d = board.key.digit;
+            uint32_t p = levels[4][(size_t(id) * tree::STATES + d[5]) * tree::STATES + d[4]];
+            for (int i = 4; i-- > 0;) p = levels[i][size_t(p) * tree::WIDTH[i] + d[i]];
+            if (!p) return false;
+            v = values[p];
+            return true;
+        }
         uint32_t low, high;
+        if (index && rowNumbers)
+            return index->find(g) && packed(index->low, index->x, index->high, index->y, id, v);
+        if (rowNumbers) {
+            uint32_t state[W];
+            return boardStates(g, state) &&
+                   packed((state[1] + STATES * state[2]) * PLACEMENTS, state[0],
+                          (state[4] + STATES * state[5]) * PLACEMENTS, state[3], id, v);
+        }
         return boardKey(g, low, high) && at(low, high, id, v);
     }
     Timing timing{}, game{}; // clockTiming, gameClock
 
 private:
+    const uint16_t *rowNumbers = nullptr, *columnNumbers = nullptr;
+    bool packed(uint32_t a, uint32_t x, uint32_t b, uint32_t y, int id, Value& v) const {
+        const size_t i = rowNumbers[size_t(a) + size_t(id)];
+        const size_t j = columnNumbers[size_t(b) + size_t(id)];
+        const uint32_t row = rows[i * SET + x];
+        const uint8_t code = cells[size_t(row & (MOST_CELLS - 1)) + columns[j * SET + y]];
+        if (!code) return false;
+        v = values[size_t(row >> CELL_BITS) * BOOK + code];
+        return true;
+    }
+    bool full = false;
+    tree::Level levels[5]{};
     Header head{};
     const uint32_t* rows = nullptr; // (none: not loaded)
     const uint16_t* columns = nullptr;
@@ -227,8 +436,9 @@ struct Loaded {
     bool count = false, check = false, bigCaches = false;
     std::atomic<uint64_t> hits{0}, misses{0}, wrong{0};
 };
+// Never destroyed: threads may still look a way up as the program ends.
 inline Loaded& loaded() {
-    static Loaded l;
+    static Loaded& l = *new Loaded;
     return l;
 }
 inline std::atomic<bool>& anyLoaded() {
@@ -272,9 +482,17 @@ inline void compared(bool same) {
 }
 
 inline const Table* tableFor(Kind kind, const Timing& timing, int speed) {
-    if (!anyLoaded().load(std::memory_order_relaxed) || speed != SPEED) return nullptr;
+    if (!anyLoaded().load(std::memory_order_acquire) || speed != SPEED) return nullptr;
+    if (timing.lockWait < 1 || timing.lockWait > 2) return nullptr;
     Loaded& l = loaded();
-    // (the clock of the game first, compared as it is: a Timing is a kilobyte, and a copy of it takes longer than the lookup)
+    static thread_local int last = 0;
+    for (int k = 0; k < 2; ++k) {
+        const Table& t = l.of(kind, last ^ k);
+        if (t.loaded() && !std::memcmp(&t.game, &timing, sizeof timing)) {
+            last ^= k;
+            return &t;
+        }
+    }
     for (int c = 0; c < 2; ++c) {
         const Table& t = l.of(kind, c);
         if (t.loaded() && t.game == timing) return &t;
@@ -287,11 +505,13 @@ inline const Table* tableFor(Kind kind, const Timing& timing, int speed) {
     return nullptr;
 }
 
-// Whether shortenPictureWay finds a way over sooner for placement `id` of `field`, the pair as it appears with `timing`,
-// by a planner of settings `policy`: 1 yes, 0 no, -1 not known (no table for these, or the field is not held).
+// A certified zero skips the search. Legacy entries always request a search.
 inline int pictureSooner(const GameField& field, int id, const Timing& timing, int speed, const PlanPolicy& policy) {
     const Table* t = tableFor(Kind::Picture, timing, speed);
-    if (!t || !policy.fits || !(t->header().policy == policy)) return -1;
+    if (!t || !policy.fits) return -1;
+    auto expected = policy;
+    expected.proof = 1;
+    if (t->header().policy != expected) return -1;
     Value v;
     const bool held = t->find(field, id, v);
     counted(held);

@@ -1,4 +1,5 @@
 #pragma once
+#include "english.h"
 // The mode in which Juraic plays 2P of the real game (play/realgame_win.h), the Windows build: the pad Juraic presses
 // the real game's buttons with. An Xbox 360 pad of the driver ViGEmBus (installed by the person; this program carries
 // only its client, ViGEmClient, third_party/), plugged in by the mode and pulled out when the mode is left or the
@@ -24,14 +25,19 @@ public:
     bool start(std::wstring& error) {
         stop();
         client = vigem_alloc();
-        if (!client) return error = L"仮想パッドを作成できません（メモリ不足）", false;
+        if (!client) return error = ui::tr(L"仮想パッドを作成できません（メモリ不足）"), false;
         VIGEM_ERROR e = vigem_connect(client);
-        if (e == VIGEM_ERROR_BUS_NOT_FOUND) return stop(), error = L"ViGEmBus ドライバーがインストールされていません（インストール後に、もう一度選択してください）", false;
-        if (!VIGEM_SUCCESS(e)) return stop(), error = L"ViGEmBus ドライバーに接続できません（" + code(e) + L"）", false;
+        if (e == VIGEM_ERROR_BUS_NOT_FOUND)
+            return stop(),
+                   error = ui::tr(
+                       L"ViGEmBus ドライバーがインストールされていません（インストール後に、もう一度選択してください）"),
+                   false;
+        if (!VIGEM_SUCCESS(e))
+            return stop(), error = ui::tr(L"ViGEmBus ドライバーに接続できません（") + code(e) + ui::tr(L"）"), false;
         pad = vigem_target_x360_alloc();
-        if (!pad) return stop(), error = L"仮想パッドを作成できません", false;
+        if (!pad) return stop(), error = ui::tr(L"仮想パッドを作成できません"), false;
         e = vigem_target_add(client, pad);
-        if (!VIGEM_SUCCESS(e)) return stop(), error = L"仮想パッドを接続できません（" + code(e) + L"）", false;
+        if (!VIGEM_SUCCESS(e)) return stop(), error = ui::tr(L"仮想パッドを接続できません（") + code(e) + ui::tr(L"）"), false;
         added = true;
         findSlot(GetTickCount64());
         last = 0xFFFF;

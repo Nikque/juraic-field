@@ -23,6 +23,7 @@ struct Setup {
     Rules rules;
     Timing timing;
     Physics physics = Physics::Real;
+    int dropSeat = -1; // Seat with a quick drop button.
     static Setup make(Physics p);
     // 対戦器・実機の観測が渡す規則と時計をそのまま使う（置く時刻は表から引けるかを確かめる）。
     static Setup of(const Rules& rules, const Timing& timing);
@@ -33,7 +34,8 @@ struct Way {
     int16_t check = 0, lock = 0, soft = 0; // check 0：道が無い
 };
 // 経路の表（ways.bin）を、folder から開く。置き場の既定は lv50。
-bool loadWays(const std::filesystem::path& folder, std::string& error);
+// searchAgain：この源の表でも、中の見本を探し直して確かめる。
+bool loadWays(const std::filesystem::path& folder, std::string& error, bool searchAgain = false);
 // 今の組を、出た瞬間から置き方 id へ最速で運ぶ道。表に無い時（表のどれとも違う時計など）だけ探して、結果を覚えておく（スレッドごと）。
 // timing.nextFrames・確定の規則など、経路に効かない値の違いでは表を外さない。
 Way wayOf(const GameField& field, int id, const Setup& setup);
@@ -60,6 +62,7 @@ struct World {
     Pair fan{};
     // 追加の読み取りが入の時だけ（切の時は、どれも空のまま）。
     bool knownOrder = false; // 網でも分かっている列を使う
+    bool fatalOrder = false; // knownOrder の時、欄 side::fatal も分かっている列で判じる。木の中では、使う重みの Evaluator::fatalOrder が決める（外から入れた値は使わない）
     bool beyond = false;              // known が窓より先まである。木の中では本物の組で進め、網と鍵には窓までしか見せない
     bool farShown = false; // beyond の時、窓の先の組（帯の8組まで）を網と鍵にも見せる。先の組を見て学んだ重みだけに使う
     std::optional<std::array<uint8_t, W>> order[2]; // その席に次に降る端数のおじゃまの列の順。redraw でも消さない
@@ -104,19 +107,30 @@ struct View {
     static constexpr int AHEAD = 64; // （攻めが降るまでに置ける組より多い数）
     Pair ahead[AHEAD];
     int aheadCount = 0;
+    // Public pairs from the first cycle, packed in deal order.
+    std::array<uint8_t, TSUMO_PAIRS> dealt{};
+    int past = 0;
     // 次に降る端数の列。ビームと、knownOrder が真の時だけ網も使う。
     std::optional<std::array<uint8_t, W>> order;
-    std::array<std::optional<ai::Duel::Columns>, 2> columns{};
+    // Subsequent drops use pub.columns.
     std::optional<std::array<uint8_t, W>> opOrder; // 相手に次に降る分の順
     bool knownOrder = false;
-    uint64_t orderKey() const {
+    bool fatalOrder = false; // World::fatalOrder の写し
+    // The tree plays known drops even when the evaluator cannot see them.
+    static uint64_t treeOrderKey(bool known, bool fatal, const std::optional<std::array<uint8_t, W>>& own,
+                                 const std::optional<std::array<uint8_t, W>>& other) {
+        const uint64_t key = orderKey(true, known && fatal, own, other);
+        return known || !key ? key : key | (1ull << 63);
+    }
+    uint64_t orderKey() const { return orderKey(knownOrder, fatalOrder, order, opOrder); }
+    static uint64_t orderKey(bool knownOrder, bool fatalOrder, const std::optional<std::array<uint8_t, W>>& order, const std::optional<std::array<uint8_t, W>>& opOrder) {
         if (!knownOrder || (!order && !opOrder)) return 0;
         uint64_t key = 1;
         for (const auto* o : {&order, &opOrder}) {
             key = key << 1 | uint64_t(o->has_value());
             if (*o) for (uint8_t x : **o) key = key << 3 | x;
         }
-        return key;
+        return fatalOrder ? key ^ 0x464154414C000000ull : key;
     }
     int8_t held = -1; // World::held の写し（網の入力の、空中の組の時刻に使う。木の鍵には入れない）
     int loose = 0;    // 相手がまだ次の組を持っていない時の、World::loose

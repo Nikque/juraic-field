@@ -2232,7 +2232,7 @@ static void testLevels() {
             check(b.lock[k] - b.spawn[k] >= a.lock[k] - a.spawn[k] && b.lock[k] - b.spawn[k] < a.lock[k] - a.spawn[k] + longWait, "slow hands on a high field: a pair locked earlier, or waited the whole wait");
         cut = slow.handWaited / int64_t(a.lock.size());
     }
-    // ... in the reading: the own pair locks later by the wait, the opponent's does not; and a move counts that much longer.
+    // ... in the reading: the pair falls during the wait, and the other seat does not wait.
     {
         Round r = situation(rules, GameField{}, GameField{}, Pair{Cell(1), Cell(2)});
         const Observation o = ai::observe(r, 0);
@@ -2240,7 +2240,24 @@ static void testLevels() {
         w.wait[0] = wait;
         check(ai::toPairOf(d, 0, o.frame + 100) && ai::toPairOf(w, 0, o.frame + 100), "the pair of the Duel does not appear");
         d.placeFast(0, placement(0), Pair{Cell(1), Cell(2)}), w.placeFast(0, placement(0), Pair{Cell(1), Cell(2)});
-        check(w.player[0].lockFrame == d.player[0].lockFrame + wait, "Duel::wait does not lock the own pair later by the wait");
+        const auto playedLock = [&](int pause) {
+            Round game = r;
+            PlayerEvents events[2];
+            const uint8_t none[2]{};
+            for (int i = 0; i < pause; ++i) game.step(none, events);
+            const auto from = pause ? game.player[0].pair : spawnPair(game.timing);
+            ai::InputPath path;
+            check(ai::InputPlanner{}.plan(game.player[0].field, from, placement(0), game.timing,
+                                          rules.speedPercent, path), "the placement after waiting is unreachable");
+            for (const auto button : path.buttons) {
+                const uint8_t buttons[2] = {button, 0};
+                game.step(buttons, events);
+                if (events[0].locked) return game.frame - 1;
+            }
+            throw std::runtime_error("the pair did not lock");
+        };
+        check(d.player[0].lockFrame == playedLock(0), "the immediate lock differs from the round");
+        check(w.player[0].lockFrame == playedLock(wait), "the lock after waiting differs from the round");
         ai::Duel d1(o), w1(o);
         w1.wait[0] = wait;
         if (d1.player[1].phase != ai::DuelPhase::Control) check(ai::toPairOf(d1, 1, o.frame + 200) && ai::toPairOf(w1, 1, o.frame + 200), "the opponent's pair of the Duel does not appear");
@@ -3019,7 +3036,8 @@ static void testExchangePoke() {
                 budgetNow = p.thinkBudget;
                 began = ai::Builder::Clock::now() - std::chrono::milliseconds(budgetNow);
             }
-            return exchangePoke(o, legal, o.rules.rateAt(o.frame), seed);
+            ai::RivalReplies answers;
+            return exchangePoke(o, legal, o.rules.rateAt(o.frame), seed, answers);
         }
     };
     auto p = ai::agentParams("lv37", {});
@@ -3117,7 +3135,10 @@ static void testMidgamePressure() {
             return fire;
         }
         bool extraReply() const { return !theirs.tactical.empty(); }
-        int pressure(const ai::Observation& o, unsigned legal) { return midgamePressure(o, legal, 7); }
+        int pressure(const ai::Observation& o, unsigned legal) {
+            ai::RivalReplies answers;
+            return midgamePressure(o, legal, 7, answers);
+        }
     };
     const ai::Params legacy;
     ai::Params midgame = ai::levelParams(legacy, 37);
@@ -4147,6 +4168,67 @@ static void testRivalAhead() {
     check(agent.beginRival(f, known, 2, rules, TM, p, 5, true) && agent.beginRival(other, known, 2, rules, TM, p, 5, true), "thinkRivalFull: a search for another field begun");
     check(!agent.takeRival(f, known, 2, p, 5, Clock::now() + std::chrono::seconds(60), got) && agent.takeRival(other, known, 2, p, 5, Clock::now() + std::chrono::seconds(60), got),
           "thinkRivalFull: the search of the field asked for last is the one at work");
+}
+
+// A search of X3Pace given up is not waited for: with one held up, the next are begun at once, and find what a search made
+// anew finds; once they have ended, their Builders are used again.
+static void testLeftSearches() {
+    struct Open : ai::X3Agent {
+        using ai::X3Agent::X3Agent;
+        using ai::X3Pace::airborne, ai::X3Pace::beginRival, ai::X3Pace::takeRival, ai::X3Pace::endSearches, ai::X3Pace::early, ai::X3Pace::leftSearches, ai::X3Pace::unitNs;
+        mutable std::atomic<int> waiting{0};
+        std::atomic<bool> open{false};
+        bool earlyFirst(const GameField&, Pair, const Rules&, const Timing&, int, std::array<int, PLACEMENTS>&) const override {
+            ++waiting;
+            while (!open) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            return false;
+        }
+    };
+    using Clock = ai::Builder::Clock;
+    ai::Params p;
+    p.beamWidth = p.thinkWidthMax = 30, p.beamDepth = 6, p.beamQueues = 3, p.searchThreads = 2;
+    p.thinkBudget = 180, p.thinkPonder = 1, p.thinkFit = 1, p.reach = 1;
+    Open agent(p);
+    agent.fastestWays = true, agent.unitNs = 1;
+    std::jthread late([&agent](std::stop_token stop) { // Unblock the search on timeout or stop.
+        for (int i = 0; i < 20000 && !stop.stop_requested(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        agent.open = true;
+    });
+    Round r;
+    Rules rules;
+    rules.cancel = true;
+    r.start(rules, 5, 2);
+    PlayerEvents events[2];
+    const uint8_t none[2]{};
+    while (r.player[0].phase != Phase::Control) r.step(none, events);
+    ai::Observation o;
+    ai::observe(r, 0, o);
+    for (int k = 0; k < 3; ++k) {
+        ++o.player[0].moves;
+        agent.airborne(o, o.self().colors, k, 30);
+        while (agent.waiting <= k) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        check(!agent.open && agent.early.on && agent.leftSearches.size() == size_t(k), "a search begun early waits for the one before it");
+    }
+    ai::BuildResult got;
+    const Pair known[2] = {{rules.palette[0], rules.palette[1]}, {rules.palette[2], rules.palette[2]}};
+    check(agent.beginRival(r.player[0].field, known, 2, rules, TM, p, 5, false) && agent.beginRival(r.player[0].field, known, 2, rules, TM, p, 6, true), "a search of the rival's field beside them");
+    check(agent.takeRival(r.player[0].field, known, 2, p, 6, Clock::now() + std::chrono::seconds(60), got) && !agent.open, "a search of the rival's field waits for those begun early");
+    late.request_stop(), late.join();
+    ai::Params q = p;
+    q.beamLastValues = 0, q.beamThirdMax = agent.early.thirdMax, q.beamWidth = agent.early.width;
+    const auto& e = agent.early;
+    ai::Builder anew;
+    const ai::BuildResult direct = anew.search(e.field, e.pair, e.pairs, rules, TM, q, e.seed, 1), kept = agent.early.job.get().first;
+    check(kept.best == direct.best && !kept.cut && std::equal(kept.sum, kept.sum + PLACEMENTS, direct.sum), "the search begun after those left is the search made anew");
+    const size_t had = agent.leftSearches.size();
+    for (int k = 0; k < 12; ++k) {
+        ++o.player[0].moves;
+        agent.airborne(o, o.self().colors, 3, 30);
+        while (!agent.leftSearches.empty() && !agent.leftSearches.front().over(false)) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    check(agent.leftSearches.size() <= had + 1, "the Builders of searches that have ended are not used again");
+    agent.endSearches(); // (they call earlyFirst above)
+    check(agent.leftSearches.empty(), "a search left at work as the agent goes");
 }
 
 static void testSwitches() {
@@ -6199,9 +6281,15 @@ static void testWinImmediateFire() {
         }
         bool won() const { return kind == Win; }
     };
+    // (the rival goes on getting pairs for the thousand frames of that chain: the sooner Win is not certain)
+    constexpr int chosen = 2;
     Probe active(p);
-    const int chosen = active.select(o);
-    check(chosen == 2 && active.won(), "a stronger immediate Win is chosen ahead of the delayed Win");
+    const int first = active.select(o);
+    auto ordinary = p;
+    ordinary.lv37EarlierWinFire = 0;
+    Probe baseline(ordinary);
+    check(first == baseline.select(o) && first != chosen && active.won(),
+          "an immediate chain the rival has time to answer must leave the delayed Win in place");
 
     const auto play = [&](const Observation& view, bool mirror) {
         Round round;
@@ -6232,7 +6320,7 @@ static void testWinImmediateFire() {
             for (int seat = 0; seat < 2; ++seat) finished[seat] |= events[seat].chainEnded;
         }
         check(finished[1] && round.player[1].chain.chains == 14 && round.frame == 2705,
-              "the selected immediate Win really fires and completes its 14-chain");
+              "the immediate alternative really fires and completes its 14-chain");
         if (mirror) {
             check(finished[0] && !round.player[0].incoming.total() && !round.player[1].incoming.total(),
                   "the visible mirrored reply offsets the immediate chain");
@@ -6257,8 +6345,123 @@ static void testWinImmediateFire() {
     fire.id[0] = int8_t(chosen);
     fire.chains = 14;
     const auto quiet = ai::playOut(counter, mine, &fire, rival, nullptr, p, seed, true);
-    check(!ai::knownWinFire(counter, mine, rival, fire, p, seed, quiet, [] { return false; }),
+    check(!ai::knownWinFire(counter, rival, fire, quiet, [] { return false; }),
           "the known-response check rejects the mirrored full offset");
+}
+
+// Check the decision against every placement and every colour combination of the first unseen pair.
+struct WinFirePosition {
+    Observation o;
+    ai::PlanSet mine, his;
+    ai::Plan fire;
+    ai::Params p = ai::levelParams(ai::agentParams("x3", {}), 37);
+
+    // The rival waits for the next pair or already holds it when wait is zero.
+    WinFirePosition(int waves, int rate, int wait, const GameField& field) {
+        o.timing = recordedRules(Timing{});
+        o.timing.quickDownDrag = 32;
+        o.rules.targetPoints = rate, o.rules.marginSteps = 0;
+        o.frame = 3000;
+        GameField& own = o.player[0].field;
+        for (int w = 0; w < waves; ++w) {
+            for (int y = 0; y < 3; ++y) own.f.set(1 + w, y, Cell(1 + w));
+            if (w + 1 < waves) own.f.set(1 + w, 3, Cell(2 + w));
+        }
+        own.f.set(5, 0, GARBAGE);
+        o.player[0].wait = 1, o.player[1].wait = wait, o.player[0].moves = o.player[1].moves = 30;
+        o.player[1].field = field;
+        if (!wait) o.player[1].phase = Phase::Control, o.player[1].pair = spawnPair(o.timing);
+        mine.who = 0, mine.pair[0] = {Cell(1), Cell(1)}, mine.pairCount = mine.knownCount = 1;
+        his.who = 1, his.pair[0] = {Cell(2), Cell(3)}, his.pairCount = his.knownCount = 1;
+        if (!wait) his.midAir = true, his.firstReach = legalPlacements(field);
+        fire.count = fire.fireDepth = 1, fire.chains = int8_t(waves);
+    }
+    ai::Duel quiet() const { return ai::playOut(o, mine, &fire, his, nullptr, p, 1, true); }
+    bool certain() const { return ai::knownWinFire(o, his, fire, quiet(), [] { return false; }); }
+
+    // Try immediate locks and locks near the confirmation frame.
+    bool survives(int64_t& steps, int64_t most) const {
+        ai::Duel d(o, 1);
+        d.tallPaths = p.x3TallPaths;
+        for (bool put = false; !(put && d.player[1].phase == ai::DuelPhase::Control);) {
+            const int spawned = d.run(o.frame + 6000);
+            if (!(spawned & 1)) continue;
+            const auto in = ai::tallSpawnInput(d.player[0].field, placement(0), o.timing, o.rules.speedPercent);
+            d.place(0, placement(0), mine.pair[0], d.player[0].spawnFrame + in.frames - 1, in.soft, in.rested);
+            put = true;
+        }
+        return lives(d, 0, ai::settledConfirmFrame(quiet().player[0]), steps, most);
+    }
+
+private:
+    bool lives(const ai::Duel& d, int k, int64_t confirmed, int64_t& steps, int64_t most) const {
+        const ai::DuelPlayer& p1 = d.player[1];
+        const int64_t soonest = p1.spawnFrame >= 0 ? p1.spawnFrame : d.frame;
+        const int64_t times[] = {soonest, std::max(soonest, confirmed - 3), std::max(soonest, confirmed + 1)};
+        const auto put = [&](Pair pair) {
+            for (unsigned ids = legalPlacements(p1.field); ids; ids &= ids - 1)
+                for (const int64_t lock : times) {
+                    if (++steps > most) return false;
+                    ai::Duel next = d;
+                    next.place(1, placement(std::countr_zero(ids)), pair, lock, 0, 255);
+                    const int64_t check = next.player[1].at;
+                    while (next.state == RoundState::Playing && !(next.run(lock + 20000) & 2)) {}
+                    if (next.state == RoundState::Won0) continue;
+                    if (next.state != RoundState::Playing || check >= confirmed ||
+                        lives(next, k + 1, confirmed, steps, most)) return true;
+                }
+            return false;
+        };
+        if (k < his.pairCount) return put(his.pair[k]);
+        for (int a = 0; a < o.rules.colorsInPlay(); ++a)
+            for (int b = 0; b < o.rules.colorsInPlay(); ++b)
+                if (put({o.rules.palette[size_t(a)], o.rules.palette[size_t(b)]})) return true;
+        return false;
+    }
+};
+
+static void testCertainWinFire() {
+    const auto field = [](int third, const char* top) {
+        GameField g;
+        for (int x = 0; x < W; ++x) {
+            addGarbage(g, x, x == DEATH_X ? third : 9);
+            if (x != DEATH_X && top[x] != '.') g.f.set(x, 9, Cell(top[x] - '0'));
+        }
+        return g;
+    };
+    const auto expect = [](const WinFirePosition& w, bool sure, const std::string& name) {
+        int64_t steps = 0;
+        check(w.survives(steps, 400000) == !sure && steps <= 400000, name + ": the other player's ways");
+        check(w.certain() == sure, name + (sure ? " is not called certain" : " is called certain"));
+    };
+    expect({2, 18, 170, field(8, "1..4.1")}, true, "the third column filled before a second pair nobody has seen");
+    expect({2, 1, 170, field(6, "1..4.1")}, false, "a third column six rows short, of which five fall");
+    expect({2, 18, 170, field(8, "11.4.1")}, false, "a field one pair not seen yet clears on");
+    expect({3, 18, 0, field(8, "1..4.1")}, false, "a chain that leaves time for more pairs");
+
+    Rng rng(20270102, 0x77696E);
+    int sure = 0, asked = 0;
+    for (; sure < 40 && asked < 20000; ++asked) {
+        GameField g;
+        Wave wave;
+        const uint64_t junk = 40 + rng.below(61);
+        do {
+            g = {};
+            for (int x = 0; x < W; ++x)
+                for (int y = 0, top = (x == DEATH_X ? 5 : 6) + int(rng.below(7)); y < top; ++y)
+                    g.f.set(x, y, rng.below(100) < junk ? GARBAGE : Cell(1 + rng.below(4)));
+        } while (g.dead() || findWaveFor(g.f, wave, 4));
+        WinFirePosition w(1 + int(rng.below(3)), 1 + int(rng.below(20)), rng.below(5) ? 2 + int(rng.below(260)) : 0, g);
+        if (rng.below(2)) w.o.timing = overNetwork(w.o.timing);
+        for (Pair& pair : w.his.pair) pair = {Cell(1 + rng.below(4)), Cell(1 + rng.below(4))};
+        if (!w.certain()) continue;
+        int64_t steps = 0;
+        check(!w.survives(steps, 4000000) && steps <= 4000000,
+              "a Win called certain is none (position " + std::to_string(asked) + ")");
+        ++sure;
+    }
+    check(sure == 40, "too few Wins called certain");
+    std::cout << "certain wins: " << sure << " of " << asked << ", no surviving reply found" << '\n';
 }
 
 static void testConfirmedOffsetCoverage() {
@@ -7573,6 +7776,16 @@ int main(int argc, char** argv) {
             std::cout << "picture37 checks passed\n";
             return 0;
         }
+        if (argc == 2 && std::string(argv[1]) == "left") {
+            testRivalAhead();
+            testLeftSearches();
+            return 0;
+        }
+        if (argc == 2 && std::string(argv[1]) == "win-fire") {
+            testWinImmediateFire();
+            testCertainWinFire();
+            return 0;
+        }
         if (argc == 2 && std::string(argv[1]) == "r4") {
             testR4Changes();
             return 0;
@@ -7694,6 +7907,7 @@ int main(int argc, char** argv) {
         testBudget();
         testChoiceBeforePair();
         testRivalAhead();
+        testLeftSearches();
         testSwitches();
         testSoonKeep();
         testEnough();
@@ -7702,6 +7916,7 @@ int main(int argc, char** argv) {
         testTactics();
         testSplitMainAttack();
         testWinImmediateFire();
+        testCertainWinFire();
         testConfirmedOffsetCoverage();
         testBuildKeepsVisibleMain();
         testKnownPokeReserve();

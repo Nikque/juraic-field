@@ -182,8 +182,22 @@ public:
     const SpareFill14& spareFill() const { return fill_; }
     bool enabled() const { return seat_ != nullptr; }
     bool returning() const { return returning_; }
-    bool farFallback() const { return seat_ && !returning_ && seat_->farFallback(); }
+    bool canUseFar() const { return seat_ && seat_->netLevel == 51; }
+    // 先の組を読み取れないので、普通の重みで打っている。1組目を待つ間は数えない（窓がそろう、1組目の出る前のフレームまでは、まだ読めないのが普通）。
+    bool farFallback() const {
+        if (!seat_ || returning_ || !seat_->farFallback()) return false;
+        const auto& mine = player_->observedSelf();
+        return mine.moves || mine.phase != juraic::Phase::Next;
+    }
+    bool usingFar() const { return seat_ && !returning_ && seat_->usingFar(); }
     int64_t farFallbackPairs() const { return seat_ ? seat_->farFallbackPairs() : 0; }
+    // 局の準備の間（両席とも時計が0のまま2秒あまり止まり、その間は新しい標本が来ないか、来ても同じ時計）に呼ぶ：席に読み続けさせる。last：最後の標本。
+    void waiting(const PrimarySample14& last) {
+        if (!seat_ || returning_ || !player_->playingRound()) return;
+        for (const auto& one : last.seat)
+            if (!one || !PrimaryObserver14::ready(one->pose)) return;
+        seat_->waiting();
+    }
     // 画面側の準備の後に呼ぶ。控えは、速さ測り（最初の startRound の中）を操作の糸が始まる前に済ませる。
     void begin(std::unique_ptr<Agent>& active, std::unique_ptr<Agent> spare, int me, bool cancel, int level = 50) {
         // 席を使わない始め方（別のレベル）では、止めた局の控えの印を残しておく
@@ -252,6 +266,7 @@ public:
                                       primaryInputSeat14.load() >= 0;
         const bool playingSeat = seat_ && !returning_;
         const auto buttons = player.frame(fresh.back(), waiting);
+        this->waiting(fresh.back()); // （同じ時計の標本では、席の frame は呼ばれない）
         const auto end = Clock::now();
         if (playingSeat && !returning_) {
             seat_->fastestOff = player.fastestOff;

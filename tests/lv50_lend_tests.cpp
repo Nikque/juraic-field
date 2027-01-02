@@ -17,6 +17,8 @@ static bool failColumns = false;
 #include "net/lnet.h"
 #undef LV50_COLUMNS_PROBE
 #include <type_traits>
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstring>
 #include <iostream>
@@ -38,6 +40,7 @@ static void check(bool ok, const std::string& message) {
 struct Things {
     std::atomic<int> made{0}, freed{0}, refused{0}, failing{0}, freeMillis{0};
     std::atomic<bool> there{false}, busy{false};
+    std::function<void()> beforeFree;
     void use() {
         if (!there.exchange(true)) ++made;
     }
@@ -50,6 +53,7 @@ struct Things {
         there = false;
         return std::shared_ptr<void>(this, [](void* p) {
             auto& t = *static_cast<Things*>(p);
+            if (t.beforeFree) t.beforeFree();
             std::this_thread::sleep_for(Millis(t.freeMillis.load()));
             ++t.freed;
         });
@@ -127,15 +131,34 @@ static void testInUse() {
 // A seat begins while the memory is given back: it does not wait for that.
 static void testSeatDuringReturn() {
     Things t;
-    t.freeMillis = 1500;
+    std::mutex mutex;
+    std::condition_variable event;
+    bool returning = false, release = false;
+    t.beforeFree = [&] {
+        std::unique_lock lock(mutex);
+        returning = true;
+        event.notify_all();
+        event.wait_for(lock, Millis(20000), [&] { return release; });
+    };
     auto lender = lenderOf(t, Millis(0));
-    lender->lend().reset();
-    check(comes([&] { return !t.there && !t.freed && t.made == 0; }), "not begun");
-    std::this_thread::sleep_for(Millis(50));
-    const auto from = Clock::now();
+    auto first = lender->lend();
+    t.use();
+    first.reset();
+    {
+        std::unique_lock lock(mutex);
+        check(event.wait_for(lock, Millis(20000), [&] { return returning; }), "not begun");
+    }
+    check(t.made == 1 && !t.there && !t.freed, "first seat did not use memory before return");
+    // (the memory is given back only once the new seat has it: a seat that waited for that would find it freed)
     auto card = lender->lend();
     t.use();
-    check(Clock::now() - from < Millis(1000), "a new seat waits for the memory of the last to be given back");
+    const bool overlapped = t.made == 2 && !t.freed;
+    {
+        std::lock_guard lock(mutex);
+        release = true;
+    }
+    event.notify_all();
+    check(overlapped, "a new seat waits for the memory of the last to be given back");
     check(comes([&] { return t.freed == 1; }) && t.there, "the memory of the new seat was given back");
     std::this_thread::sleep_for(Millis(100));
     check(t.freed == 1 && t.there, "the memory of the new seat was given back");
@@ -230,17 +253,13 @@ static void testMoveRounding() {
 }
 
 #if LV50_WIDE
-// A convolution whose weights are the same for the four colours: what the colours share, multiplied once, gives the integers of the
-// whole product, for inputs whose sum over the colours fits in 16 bits and for ones it does not fit.
-template <class T, class Conv, class Scratch> static void sameForColours(const char* name) {
-    using namespace juraic::net::lnet;
-    using G = typename T::G;
+// Weights of a convolution of 64 planes that are the same for the four colours, 12 planes each: [out][in][3 x 3].
+static std::vector<float> colourWeights(std::mt19937& rng) {
     constexpr int CP = 64, K = 12, SHARED = CP - 4 * K;
-    std::mt19937 rng(551);
     std::uniform_real_distribution<float> real(-1.0f, 1.0f);
     const auto some = [&](int n) { std::vector<float> v(size_t(n) * 9); for (float& x : v) x = real(rng); return v; };
     const std::vector<float> own = some(K * K), other = some(K * K), in = some(K * SHARED), out = some(SHARED * K), rest = some(SHARED * SHARED);
-    std::vector<float> raw(size_t(CP) * CP * 9), bias(CP);
+    std::vector<float> raw(size_t(CP) * CP * 9);
     for (int o = 0; o < CP; ++o)
         for (int i = 0; i < CP; ++i)
             for (int q = 0; q < 9; ++q) {
@@ -250,6 +269,48 @@ template <class T, class Conv, class Scratch> static void sameForColours(const c
                                                   : b      ? out[size_t(((o - 4 * K) * K + i % K) * 9 + q)]
                                                            : rest[size_t(((o - 4 * K) * SHARED + i - 4 * K) * 9 + q)];
             }
+    return raw;
+}
+// The same convolution with the planes in blocks (net/lnet_blocks.h): the same numbers, whether the sums over the colours fit
+// in 16 bits at every point, at some or at none.
+template <class T, class Blocks, class Conv, class Scratch, class Room> static void sameInBlocks(const char* name) {
+    using namespace juraic::net::lnet;
+    constexpr int CP = 64, K = 12;
+    std::mt19937 rng(552);
+    const std::vector<float> raw = colourWeights(rng);
+    std::uniform_real_distribution<float> real(0.0f, 1.0f);
+    std::vector<float> bias(CP);
+    for (int o = 0; o < CP; ++o) bias[size_t(o)] = o < 4 * K && o >= K ? bias[size_t(o % K)] : real(rng) - 0.5f;
+    std::vector<Conv> all(2); // (the second one has the weights and the bias of the first)
+    for (Conv& c : all) T::pack(c, raw.data(), bias.data(), CP, CP), T::split(c, K, CP);
+    if (!Blocks::fits(all, CP)) throw std::runtime_error(std::string(name) + ": the blocks refuse the weights");
+    const auto blocked = Blocks::pack(all);
+    Scratch plain;
+    Room room;
+    T::size(plain, CP), Blocks::size(room);
+    const size_t n = size_t(CELLS) * CP;
+    Buf<float> x(n), skip(n), want(n), got(n), back(n);
+    for (int k = 0; k < 60; ++k) {
+        const float dense = k % 5 * 0.25f, calm = k % 3 ? 1.0f : 0.05f;
+        for (size_t i = 0; i < n; ++i) x[i] = k == 0 ? 0.0f : k == 1 ? 2.5f : real(rng) < dense || i == 77 ? real(rng) * (i % 64 < 48 && k % 2 ? 3.0f : calm) : 0.0f, skip[i] = real(rng);
+        const auto bx = Blocks::ordered(x), bs = Blocks::ordered(skip);
+        for (const bool with : {false, true}) {
+            T::run(all[0], x.data(), with ? skip.data() : nullptr, want.data(), plain, CP);
+            const float most = Blocks::run(blocked, k % 2, bx.data(), Blocks::largest(bx.data()), with ? bs.data() : nullptr, got.data(), room);
+            Blocks::plain(got.data(), back.data());
+            if (std::memcmp(want.data(), back.data(), n * sizeof(float)) || most != *std::max_element(want.data(), want.data() + n))
+                throw std::runtime_error(std::string(name) + ": the convolution in blocks differs");
+        }
+    }
+}
+// A convolution whose weights are the same for the four colours: what the colours share, multiplied once, gives the integers of the
+// whole product, for inputs whose sum over the colours fits in 16 bits and for ones it does not fit.
+template <class T, class Conv, class Scratch> static void sameForColours(const char* name) {
+    using namespace juraic::net::lnet;
+    using G = typename T::G;
+    constexpr int CP = 64, K = 12;
+    std::mt19937 rng(551);
+    const std::vector<float> raw = colourWeights(rng), bias(CP);
     Conv whole, shared;
     T::pack(whole, raw.data(), bias.data(), CP, CP), T::pack(shared, raw.data(), bias.data(), CP, CP), T::split(shared, K, CP);
     if (shared.k != K) throw std::runtime_error(std::string(name) + ": the weights of the colours are not shared");
@@ -272,9 +333,15 @@ static void testColours() {
 #ifdef _MSC_VER
     if (has(caps, Isa::Avx2)) sameForColours<Wino<V256, F23, F23>, Conv, Scratch>("avx2");
     if (has(caps, Isa::Avx512)) sameForColours<Wino<V512, F23, F23>, Conv, Scratch>("avx512");
+    if (has(caps, Isa::Avx2)) sameInBlocks<Wino<V256, F23, F23>, Blocked<V256>, Conv, Scratch, BlockRoom>("avx2");
+    if (has(caps, Isa::AvxVnni)) sameInBlocks<Wino<V256n, F23, F23>, Blocked<V256n>, Conv, Scratch, BlockRoom>("avx-vnni");
+    if (has(caps, Isa::Avx512)) sameInBlocks<Wino<V512, F23, F23>, Blocked<V512>, Conv, Scratch, BlockRoom>("avx512");
 #else
     if (has(caps, Isa::Avx2)) sameForColours<avx2::Wino<avx2::V256, avx2::F23, avx2::F23>, avx2::Conv, avx2::Scratch>("avx2");
     if (has(caps, Isa::Avx512)) sameForColours<avx512::Wino<avx512::V512, avx512::F23, avx512::F23>, avx512::Conv, avx512::Scratch>("avx512");
+    if (has(caps, Isa::Avx2)) sameInBlocks<avx2::Wino<avx2::V256, avx2::F23, avx2::F23>, avx2::Blocked<avx2::V256>, avx2::Conv, avx2::Scratch, avx2::BlockRoom>("avx2");
+    if (has(caps, Isa::AvxVnni)) sameInBlocks<vnni::Wino<vnni::V256n, vnni::F23, vnni::F23>, vnni::Blocked<vnni::V256n>, vnni::Conv, vnni::Scratch, vnni::BlockRoom>("avx-vnni");
+    if (has(caps, Isa::Avx512)) sameInBlocks<avx512::Wino<avx512::V512, avx512::F23, avx512::F23>, avx512::Blocked<avx512::V512>, avx512::Conv, avx512::Scratch, avx512::BlockRoom>("avx512");
 #endif
 #endif
 }
@@ -339,6 +406,76 @@ static void testSixRows() {
 #endif
 }
 
+// The faces of the boards that the move head reads: whatever is remembered, in whichever order the colours are numbered, by every set
+// of instructions, and from the store of all threads, the answers are those of an engine that remembers nothing.
+static void testFaces() {
+    using namespace juraic::net::lnet;
+    Raw raw;
+    std::string error;
+    check(raw.read(weight(), error), error);
+    const size_t n = std::min<size_t>(raw.sample.size(), 24);
+    std::vector<juraic::net::Feat> in;
+    for (int lap = 0; lap < 3; ++lap)
+        for (const auto& to : {std::array<uint8_t, 7>{0, 1, 2, 3, 4, 5, 6}, std::array<uint8_t, 7>{0, 3, 1, 4, 2, 5, 6}, std::array<uint8_t, 7>{0, 2, 1, 3, 4, 5, 6}})
+            for (size_t i = 0; i < n; ++i) {
+                juraic::net::Feat f = raw.sample[i * 5 % n];
+                for (auto& board : f.board)
+                    for (uint8_t& c : board) c = to[std::min<int>(c, 6)];
+                for (auto& pair : f.band)
+                    for (auto& c : pair) c = to[std::min<int>(c, 6)];
+                if (lap) f.legal &= lap == 1 ? 0x2AAAAA : 0x155555; // (the boards again, with other placements to ask for)
+                in.push_back(f);
+            }
+    const auto same = [&](const juraic::net::Feat& f, const juraic::net::Eval& a, const juraic::net::Eval& b) {
+        bool ok = a.value == b.value;
+        for (int m = 0; m < juraic::PLACEMENTS; ++m) ok = ok && (!(f.legal >> m & 1) || (a.logit[m] == b.logit[m] && a.build[m] == b.build[m]));
+        return ok;
+    };
+    for (const bool policy : {false, true}) {
+        Options options;
+        options.int8 = true, options.int8Policy = policy, options.remember = 0;
+        Isa best = Isa::Sse41;
+        check(bestIsa(best), "no supported instructions");
+        const auto nothing = engineOf(best, raw, options);
+        std::vector<juraic::net::Eval> want(in.size());
+        for (size_t i = 0; i < in.size(); ++i) nothing->eval(&in[i], 1, &want[i], nullptr);
+        for (const Isa isa : {Isa::Sse41, Isa::Avx2, Isa::AvxVnni, Isa::Avx512, Isa::Neon}) {
+            if (!has(cpuCaps(), isa)) continue;
+            for (const int remember : {0, 8, 64}) {
+                options.remember = remember, options.rememberSide = remember / 2;
+                const auto engine = engineOf(isa, raw, options);
+                const auto run = [&](const char* how) {
+                    juraic::net::Eval got{};
+                    for (size_t i = 0; i < in.size(); ++i) engine->eval(&in[i], 1, &got, nullptr), check(same(in[i], got, want[i]), std::string("the faces of the boards, ") + isaName(isa) + ", " + std::to_string(remember) + ", " + how);
+                };
+                run("alone");
+                if (!remember) continue;
+                engine->strip().reset(), engine->share(2);
+                run("live owner");
+                for (const char* const how : {"the first of two threads", "the second of two threads"}) {
+                    std::string failed;
+                    const auto found = engine->shared()->found;
+                    std::thread([&] { // (with a workspace that has nothing yet)
+                        try {
+                            run(how);
+                        } catch (const std::exception& e) {
+                            failed = e.what();
+                        }
+                        engine->leave();
+                    }).join();
+                    check(failed.empty(), failed);
+                    const auto shared = engine->shared();
+                    check(shared && shared->found > found, "no board taken from the store of all threads");
+                }
+                std::thread([&] { run("departed owner"); }).join();
+                check(engine->workspaces() == 2, "missing stale workspace");
+                engine->leave();
+                check(!engine->workspaces() && !engine->shared() && !engine->sharedColumns(), "still lent");
+            }
+        }
+    }
+}
+
 static void testSampleMemory() {
     juraic::net::LNet model;
     juraic::net::lnet::Options options;
@@ -360,6 +497,40 @@ static void testSampleMemory() {
     direct->eval(raw.sample.data(), 1, &old, nullptr);
     model.eval(raw.sample.data(), 1, &got);
     check(!std::memcmp(&got, &old, sizeof old), "production engine bits");
+}
+
+// The layers of the placements by eight bits: the same answers to the bit by all instructions the processor has, with the fields
+// remembered or not, or taken over from another thread.
+static void testBytePolicy() {
+    using namespace juraic::net::lnet;
+    Raw raw;
+    std::string error;
+    check(raw.read(weight(), error), error);
+    const size_t n = raw.sample.size();
+    std::vector<juraic::net::Eval> want;
+    int ways = 0;
+    for (const Isa isa : {Isa::Sse41, Isa::Avx2, Isa::AvxVnni, Isa::Avx512, Isa::Neon}) {
+        if (!has(cpuCaps(), isa)) continue;
+        for (const int remember : {0, 8, 2048}) {
+            Options options;
+            options.int8 = options.int8Policy = true, options.remember = remember;
+            const auto engine = engineOf(isa, raw, options);
+            if (!engine) continue;
+            if (remember) engine->share(2);
+            std::vector<juraic::net::Eval> got[2];
+            const auto read = [&](int k) { // (every sample twice, the second time from the other end)
+                got[k].resize(n), std::memset(got[k].data(), 0, n * sizeof got[k][0]);
+                for (size_t i = 0; i < n; ++i) engine->eval(&raw.sample[i], 1, &got[k][i], nullptr);
+                for (size_t i = n; i-- > 0;) engine->eval(&raw.sample[i], 1, &got[k][i], nullptr);
+            };
+            read(0), std::thread(read, 1).join();
+            if (want.empty()) want = got[0];
+            for (const auto& all : got)
+                for (size_t i = 0; i < n; ++i) check(!std::memcmp(all[i].logit, want[i].logit, sizeof want[i].logit) && all[i].value == want[i].value, "eight bits for the placements: another answer");
+            ++ways;
+        }
+    }
+    check(ways >= 3, "no instructions tested");
 }
 
 // Many threads at once, each with a workspace of its own: the same answers to the bit, also while the workspaces are taken away between
@@ -467,12 +638,14 @@ int main(int argc, char** argv) {
     if (argc > 1) folder = argv[1];
     try {
         testSharedCounts();
+        testBytePolicy();
         testManyThreads();
         testTwoModels();
         testWatchFailure();
         testColumnRetry();
         testWideCounts();
         testSampleMemory();
+        testFaces();
         testMoveRounding();
         testSixRows();
         testColours();

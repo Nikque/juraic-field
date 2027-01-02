@@ -80,8 +80,8 @@ inline EditorWave editorClear(Board& b, int chain) {
     return editorClearOn<BitField, Wave>(b, chain, MASK_12);
 }
 inline std::vector<Frame> editorTimeline(Board b) {
-    std::vector<Frame> frames{{b, {}, {}, "編集盤面（開始前）"}};
-    if (settle(b)) frames.push_back({b, {}, {}, "初期落下後"});
+    std::vector<Frame> frames{{b, {}, {}, Frame::Stage::Ready}};
+    if (settle(b)) frames.push_back({b, {}, {}, Frame::Stage::Settled});
     int score = 0;
     // (a board of 6 x 13 cells has at most 19 waves; one of 10 x 19 at most 47 of four coloured pieces)
     const int maxWaves = b.wide() ? G10::W * G10::H / 4 : 19;
@@ -89,11 +89,10 @@ inline std::vector<Frame> editorTimeline(Board b) {
         const EditorWave wave = editorClear(b, n);
         if (!wave.colored) break;
         score += wave.score;
-        frames.push_back({b, {}, {}, std::to_string(n) + "連鎖: 消去・変化後", n, score});
+        frames.push_back({b, {}, {}, Frame::Stage::Cleared, n, score});
         settle(b);
-        frames.push_back({b, {}, {}, std::to_string(n) + "連鎖: 落下後", n, score});
+        frames.push_back({b, {}, {}, Frame::Stage::Dropped, n, score});
     }
-    frames.back().label += " / シミュレーション終了";
     return frames;
 }
 

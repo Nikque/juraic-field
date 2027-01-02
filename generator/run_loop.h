@@ -93,6 +93,7 @@ template <class Sol> struct RunParts {
 template <class Sol>
 int runLoop(const GeneratorConfig& config, const GeneratorHooks* hooks, const std::filesystem::path& outputDirectory,
             const RunParts<Sol>& parts) {
+    const bool english = hooks && hooks->english;
     const int threads = effectiveThreads(config);
     std::cout << "seed=" << config.initialSeed << ", colors=" << config.colorCount
               << ", beam_width=" << config.beamWidth << ", restarts=" << config.restarts
@@ -134,8 +135,9 @@ int runLoop(const GeneratorConfig& config, const GeneratorHooks* hooks, const st
             return;
         }
         std::ostringstream status;
-        status << "再試行 " << p.attempt << '/' << p.totalAttempts << " | 段階 " << p.depth << '/'
-               << p.targetChain << " | 生成 " << p.saved << '/' << p.target;
+        status << (english ? "Attempt " : "再試行 ") << p.attempt << '/' << p.totalAttempts
+               << (english ? " | Stage " : " | 段階 ") << p.depth << '/' << p.targetChain
+               << (english ? " | Saved " : " | 生成 ") << p.saved << '/' << p.target;
         writeProgressLine(status.str());
         progressShown = true;
     };
@@ -152,7 +154,8 @@ int runLoop(const GeneratorConfig& config, const GeneratorHooks* hooks, const st
                 const std::string key = parts.key(*solution);
                 if (!seenKeys.insert(key).second) {
                     ++duplicateCount;
-                    std::cout << "既存または今回の生成結果と重複したため保存をスキップします。\n";
+                    std::cout << (english ? "Duplicate board skipped.\n"
+                                          : "既存または今回の生成結果と重複したため保存をスキップします。\n");
                 } else {
                     const std::string problem = parts.verify(*solution);
                     if (!problem.empty()) throw std::logic_error("generated board failed verification: " + problem);
@@ -161,9 +164,15 @@ int runLoop(const GeneratorConfig& config, const GeneratorHooks* hooks, const st
                     parts.print(std::cout, *solution, config.initialSeed);
                     std::cout.flush();
                     if (parts.saved) parts.saved(*solution, config.initialSeed, successCount);
-                    std::cout << parts.keyName << "を" << parts.historyFile << "に追記しました。\n"
-                              << "今回のユニークな生成数: " << successCount << '/' << config.targetSuccessCount
-                              << "\n";
+                    if (english) {
+                        std::cout << "Appended " << (config.wide() ? "board code" : "URL") << " to "
+                                  << parts.historyFile << ".\nUnique boards saved: " << successCount << '/'
+                                  << config.targetSuccessCount << '\n';
+                    } else {
+                        std::cout << parts.keyName << "を" << parts.historyFile << "に追記しました。\n"
+                                  << "今回のユニークな生成数: " << successCount << '/' << config.targetSuccessCount
+                                  << "\n";
+                    }
                 }
             }
             if (successCount == config.targetSuccessCount || committed == config.restarts) stop = true;
@@ -200,18 +209,30 @@ int runLoop(const GeneratorConfig& config, const GeneratorHooks* hooks, const st
     if (progressShown) std::cout << '\n';
 
     if (successCount == config.targetSuccessCount) {
-        std::cout << "目標数 " << config.targetSuccessCount << " 件のユニークな" << config.targetChain
-                  << "連鎖盤面を生成しました。\n"
-                  << "試行数: " << committed << ", 重複スキップ数: " << duplicateCount << "\n";
+        if (english) {
+            std::cout << "Generated " << config.targetSuccessCount << " unique " << config.targetChain << "-chain board"
+                      << (successCount == 1 ? "" : "s") << ".\n"
+                      << "Attempts: " << committed << ", duplicates skipped: " << duplicateCount << '\n';
+        } else {
+            std::cout << "目標数 " << config.targetSuccessCount << " 件のユニークな" << config.targetChain
+                      << "連鎖盤面を生成しました。\n"
+                      << "試行数: " << committed << ", 重複スキップ数: " << duplicateCount << "\n";
+        }
         return 0;
     }
     if (cancelled()) {
         std::cout << "Cancelled; saved results are retained.\n" << std::flush;
         return 3;
     }
-    std::cerr << "試行上限に到達しました。ユニークな生成数: " << successCount << '/' << config.targetSuccessCount
-              << ", 試行数: " << committed << ", 重複スキップ数: " << duplicateCount << "\n"
-              << "config.iniのrestartsを増やすか、initial_seedを変更してください。\n";
+    if (english) {
+        std::cerr << "Attempt limit reached. Unique boards saved: " << successCount << '/' << config.targetSuccessCount
+                  << ", attempts: " << committed << ", duplicates skipped: " << duplicateCount << '\n'
+                  << "Increase restarts or change initial_seed in config.ini.\n";
+    } else {
+        std::cerr << "試行上限に到達しました。ユニークな生成数: " << successCount << '/' << config.targetSuccessCount
+                  << ", 試行数: " << committed << ", 重複スキップ数: " << duplicateCount << "\n"
+                  << "config.iniのrestartsを増やすか、initial_seedを変更してください。\n";
+    }
     return 1;
 }
 

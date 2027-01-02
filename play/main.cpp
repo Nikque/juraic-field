@@ -14,7 +14,8 @@
 //       n = -7: the screen of the mode that plays the real game's 2P (the Windows build; its rows are checked)
 //       n = -8: the screen before Juraic Arena; n = -9: a match of a running server of the arena as a person, n = -10: the
 //              arena watched (JURAIC_SELFTEST_ARENA = "address:port name token", JURAIC_SELFTEST_ARENA_FRAMES: App::screenshot)
-//       n = -11 to -14: the four parts of the settings
+//       n = -11 to -14: the first four parts of the settings; -17: language
+//       n = -16: a replay as it is opened, stopped some frames later (JURAIC_SELFTEST_REPLAY = "frames file"; result 7: not read)
 //              in 8: a match over a line inside the program that delays and loses, saved and played as a replay)
 //   JuraicField.exe --check-replay <file>   self test: play a replay without a window, write <file>.result, exit
 //   JuraicField.exe --check-replay-expected <file>   the same, and a missing <file>.expected is a failure (exit 9)
@@ -34,14 +35,17 @@
 #include <commdlg.h>
 #include <shellapi.h>
 #include <wincodec.h>
+#undef small
 #else
 #include "platform_sdl.h"
 #endif
 #include "../ai/agents.h"
 #include "../ai/route_tables.h"
+#include "../lv50/net/way_store.h"
 #include "../gui/gui_editor.h"
 #include "audio.h"
 #include "input.h"
+#include "english.h"
 #include "media.h"
 #include "arena_play.h"
 #include "netplay.h"
@@ -61,8 +65,8 @@
 #endif
 #include <chrono>
 #include <cstdio>
-#if JURAIC_NET_SEAT
 #include <future>
+#if JURAIC_NET_SEAT
 #if defined(_WIN32) && JURAIC_REALGAME_MEMORY
 #include "lv50_seat.h"
 #endif
@@ -78,6 +82,46 @@ using namespace juraic;
 using namespace play;
 
 namespace {
+
+bool japaneseSystem() {
+#ifdef _WIN32
+    return PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_JAPANESE;
+#else
+    int count = 0;
+    SDL_Locale** locales = SDL_GetPreferredLocales(&count);
+    const bool ja = locales && count && std::string_view(locales[0]->language) == "ja";
+    SDL_free(locales);
+    return ja;
+#endif
+}
+
+void useLanguage(int choice) {
+    ui::english = choice == 2 || (choice == 0 && !japaneseSystem());
+}
+
+int showUsage() {
+    const std::wstring text = std::wstring(L"JuraicField\n  --board <file>   ") +
+        ui::tr(L"盤面ファイルからとこを始めます。") + L"\n  --replay <file>  " + ui::tr(L"保存したリプレイを再生します。") +
+        L"\n  --help           " + ui::tr(L"この使い方を表示します。") + L"\n";
+    const auto bytes = toUtf8(text);
+#ifdef _WIN32
+    HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
+    if (!out || out == INVALID_HANDLE_VALUE) {
+        AttachConsole(ATTACH_PARENT_PROCESS);
+        out = GetStdHandle(STD_OUTPUT_HANDLE);
+    }
+    DWORD mode, written;
+    if (GetConsoleMode(out, &mode))
+        return WriteConsoleW(out, text.data(), DWORD(text.size()), &written, nullptr) ? 0 : 1;
+    return WriteFile(out, bytes.data(), DWORD(bytes.size()), &written, nullptr) ? 0 : 1;
+#else
+    return std::fputs(bytes.c_str(), stdout) < 0 ? 1 : 0;
+#endif
+}
+
+std::wstring shownReason(const std::string& reason) {
+    return fromUtf8(ui::diagnostic(reason));
+}
 
 enum class Screen {
     Menu, Toko, Versus, Replay, Settings, Bindings, NetLobby, Net,
@@ -98,19 +142,19 @@ constexpr MenuItem MENU_ITEMS[] = {MENU_TOKO, MENU_TWO, MENU_VS_AI, MENU_WATCH,
 constexpr int MENU_COUNT = int(sizeof MENU_ITEMS / sizeof MENU_ITEMS[0]);
 const wchar_t* menuText(MenuItem item) {
     switch (item) {
-    case MENU_TOKO: return L"とこ（1 人プレイ）";
-    case MENU_TWO: return L"対戦（2 人）";
-    case MENU_VS_AI: return L"対戦（人 対 AI）";
-    case MENU_WATCH: return L"観戦（AI 対 AI）";
-    case MENU_REAL_GAME: return L"実機の 2P を Juraic が操作";
-    case MENU_NET: return L"ネット対戦（人 対 人）";
-    case MENU_REPLAY: return L"リプレイを見る";
-    case MENU_SETTINGS: return L"設定";
-    case MENU_BINDINGS: return L"操作の割り当て";
-    case MENU_GENERATOR: return L"盤面ジェネレーター";
+    case MENU_TOKO: return ui::tr(L"とこ（1 人プレイ）");
+    case MENU_TWO: return ui::tr(L"対戦（2 人）");
+    case MENU_VS_AI: return ui::tr(L"対戦（人 対 AI）");
+    case MENU_WATCH: return ui::tr(L"観戦（AI 対 AI）");
+    case MENU_REAL_GAME: return ui::tr(L"実機の 2P を Juraic が操作");
+    case MENU_NET: return ui::tr(L"ネット対戦（人 対 人）");
+    case MENU_REPLAY: return ui::tr(L"リプレイを見る");
+    case MENU_SETTINGS: return ui::tr(L"設定");
+    case MENU_BINDINGS: return ui::tr(L"操作の割り当て");
+    case MENU_GENERATOR: return ui::tr(L"盤面ジェネレーター");
     case MENU_QUIT: break;
     }
-    return L"終了";
+    return ui::tr(L"終了");
 }
 
 // ---- the application --------------------------------------------------------------------
@@ -187,51 +231,145 @@ struct App {
     Versus versus;
     Viewer viewer;
     bool viewerHelp = true; // the keys of a replay are written on its screen (H)
-    std::shared_future<std::string> reading[3];
-    void readNet(int level) {
-        if (!lv50::BUILT || (!isNetLevel(level) && level != lv50::FAR_WEIGHT)) return;
+    std::shared_future<std::string> reading[lv50::WEIGHTS.size()]; // at [weight - 50]
+    // again: weights that could not be read are read anew (another program held the file, or the memory ran short just then).
+    // For a level that is chosen anew and a match that begins, not for every frame.
+    void readNet(int level, bool again = false) {
+        if (!lv50::BUILT || (!isNetLevel(level) && !lv50::isFarWeight(level))) return;
         auto& task = reading[level - 50];
+        if (again && netFailed(level)) {
+            lv50::forget(level), task = {}; // (what is known of the failure goes with them, and another one is told again)
+            if (lv50::isFarWeight(level)) farFailureShown = false;
+        }
         if (!task.valid())
-            task = std::async(std::launch::async, [folder = dataDirectory, level] {
-                auto why = lv50::prepare(folder, level);
-                if (level == lv50::FAR_WEIGHT) lv50::farFailed = !why.empty();
-                return why;
-            }).share();
+            task = std::async(std::launch::async, [folder = dataDirectory, level] { return lv50::prepare(folder, level); }).share();
     }
     // The weights of a level are read, or could not be.
     bool netRead(int level) const {
         const auto& task = reading[level - 50];
         return task.valid() && task.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
     }
-    void readLv50IfChosen(bool watching = true) {
-        for (int i = 0; i < 2; ++i) {
-            const int level = seatNetLevel(settings, i);
-            readNet(level);
-            if (watching && level == 51 && (i ? settings.aiPairs : settings.aiPairs1)) readNet(lv50::FAR_WEIGHT);
+    bool netFailed(int level) const { return netRead(level) && !reading[level - 50].get().empty(); }
+    std::array<bool, 2> farSeats() const { return {seatEx(settings, 0), seatEx(settings, 1)}; }
+    // (watching: both seats are played by an AI; else the one of 2P alone, which is told no more than the screen shows)
+    void readLv50IfChosen(bool watching = true, bool again = false) {
+        for (int i = watching ? 0 : 1; i < 2; ++i) {
+            readNet(seatNetLevel(settings, i), again);
+            if (watching && seatEx(settings, i)) readNet(lv50::FAR_WEIGHT, again);
         }
     }
-    void awaitLv50(bool watching = true) {
+    // The weights the two seats are set to play with; those of a seat that is set otherwise than before are read, anew if they could not be.
+    struct SeatNets {
+        std::array<int, 2> level;
+        std::array<bool, 2> ex;
+    };
+    SeatNets seatNets() const { return {{seatNetLevel(settings, 0), seatNetLevel(settings, 1)}, farSeats()}; }
+    void readChanged(const SeatNets& before, bool watching = true) {
+        const SeatNets now = seatNets();
+        for (size_t i = 0; i < 2; ++i) {
+            if (now.level[i] != before.level[i]) readNet(now.level[i], true);
+            if (watching && now.ex[i] && !before.ex[i]) readNet(lv50::FAR_WEIGHT, true);
+        }
         readLv50IfChosen(watching);
-        for (int i = 0; i < 2; ++i)
+    }
+    void awaitLv50(bool watching = true) { // (the self tests; a match on the screen waits by its frames: matchReady)
+        readLv50IfChosen(watching);
+        for (int i = watching ? 0 : 1; i < 2; ++i) {
             if (const int level = seatNetLevel(settings, i)) reading[level - 50].wait();
-        if (watching && reading[2].valid() && (seatFar(settings, 0) || seatFar(settings, 1))) reading[2].wait();
+            if (watching && seatEx(settings, i)) reading[lv50::FAR_WEIGHT - 50].wait();
+        }
+        dropUnusedFar();
+    }
+    // A match that was asked for (the menu: its item; the end of a match: another one) and whose weights are still being
+    // read: the window goes on meanwhile, says so (drawWaiting), and Esc takes it back.
+    enum class Wanted { None, FromMenu, Again } wanted = Wanted::None;
+    std::wstring wantedName; // what is being read
+    // Retry each missing table when a match starts or the real game opens.
+    void readRoutesAnew() {
+        play::retryRoutes(routesAsked, ai::route::anyLoaded(), ai::route::spawnWays.load() != nullptr,
+                          ai::route::defaultSpawnWays.load() != nullptr, [&](int index) {
+            std::string error;
+            if (!index) ai::route::load(dataDirectory / "route-tables", error);
+            if (index == 1) juraic::net::readWays(dataDirectory / "lv50", error);
+            if (index == 2) juraic::net::readDefaultWays(dataDirectory / "route-tables", error);
+        });
+    }
+    // All that the seats of a match need is read, or known to have failed (what is told next needs its end). asked: in the
+    // frame the match is asked for, when what had failed is read anew.
+    bool matchReady(bool watching, bool asked) {
+        readLv50IfChosen(watching, asked);
+        if (asked) readRoutesAnew();
+        for (int i = watching ? 0 : 1; i < 2; ++i) {
+            const int level = seatNetLevel(settings, i);
+            const bool ex = watching && seatEx(settings, i);
+            if (level && !netRead(level)) return wantedName = L"Lv" + std::to_wstring(level), false;
+            if (ex && !netRead(lv50::FAR_WEIGHT)) return wantedName = L"Lv51Ex", false;
+        }
+        dropUnusedFar();
+        return true;
+    }
+    void dropUnusedFar() {
+        const auto asked = farSeats();
+        bool real = false;
+#ifdef _WIN32
+        if (screen == Screen::RealGame) real = realChosenEx();
+#endif
+        if (!asked[0] && !asked[1] && !real && netRead(lv50::FAR_WEIGHT)) {
+            lv50::forget(lv50::FAR_WEIGHT);
+            reading[lv50::FAR_WEIGHT - 50] = {};
+            farFailureShown = false;
+        }
+    }
+    // ... while an AI plays, once a second: those of a level that was only passed may have been read to their end after the play began.
+    void dropUnusedFarInPlay() {
+        bool playing = screen == Screen::Versus && versus.state != Versus::MatchEnd;
+#if defined(_WIN32) && JURAIC_NET_SEAT && JURAIC_REALGAME_MEMORY
+        // (in the real game once the seat of the level chosen plays: before that, the one of the level before may yet take its weights)
+        if (screen == Screen::RealGame)
+            playing = realGame.playing && (!realGame.memoryFirst() ||
+                realGame.primary.status().canUseFar == realChosenEx());
+#endif
+        if (playing) dropUnusedFar();
     }
     void tellFarMissing() {
         if (!lv50::farFailed || !netRead(lv50::FAR_WEIGHT)) return;
         farFailureShown = true;
-        say(L"Lv51Ex の代わりに Lv51 が打ちます（" + fromUtf8(reading[2].get()) + L"）", 51);
+        const auto why = shownReason(reading[lv50::FAR_WEIGHT - 50].get());
+        bool real = false;
+#ifdef _WIN32
+        real = screen == Screen::RealGame;
+#endif
+        play::reportMissing(L"Lv51Ex", why, real,
+            [&](const auto& text, int level) { say(text, level); },
+            [&](const auto& text) {
+                (void)text;
+#ifdef _WIN32
+                realGame.note(toUtf8(text));
+#endif
+            });
+    }
+    void tellFarChanged(const std::array<bool, 2>& before) {
+        const auto asked = farSeats();
+        if ((asked[0] && !before[0]) || (asked[1] && !before[1])) tellFarMissing();
+    }
+    void tellFarFailure() {
+        if (farFailureShown || !lv50::farFailed || !netRead(lv50::FAR_WEIGHT)) return;
+        farFailureShown = true;
+        if (screen == Screen::Settings || (screen == Screen::Versus && versus.watching)) tellFarChanged({});
+#ifdef _WIN32
+        if (screen == Screen::RealGame && realEx()) tellFarMissing();
+#endif
     }
     void tellLv50Missing() {
-        if (versus.watching && lv50::farFailed)
-            for (int i : {0, 1})
-                if (seatNetLevel(settings, i) == 51 && versus.told[i].pairs) tellFarMissing();
+        if (versus.watching) tellFarChanged({});
         for (int i = 0; i < 2; ++i) {
             if (versus.lv50Missing[i].empty()) continue;
             const int level = seatNetLevel(settings, i);
             const auto& task = reading[level - 50];
             std::string why = task.valid() ? task.get() : std::string();
             if (why.empty()) why = versus.lv50Missing[i];
-            say(L"Lv" + std::to_wstring(level) + L" の代わりに Lv39Ex が打ちます（" + fromUtf8(why) + L"）", level);
+            say(ui::format(L"Lv{0} の代わりに Lv39Ex が打ちます（{1}）",
+                {std::to_wstring(level), shownReason(why)}), level);
             return;
         }
     }
@@ -267,12 +405,34 @@ struct App {
     // While Juraic plays a round of the real game: of the keyboard of this window only Esc (updateRealGame).
     bool roundKeysOnly = false;
     bool roundKeyWas[256]{};
+    // Keep normal priority on a single logical processor and during real-game control.
+    int threadLevel = THREAD_PRIORITY_NORMAL;
+    void holdThreadLevel() {
+        const bool boost = play::boostScreen(screen == Screen::RealGame, play::logicalCores());
+        const int level = boost ? THREAD_PRIORITY_ABOVE_NORMAL : THREAD_PRIORITY_NORMAL;
+        if (level != threadLevel && SetThreadPriority(GetCurrentThread(), level)) threadLevel = level;
+    }
 #endif
     bool focused = true;
     bool selfTest = false; // a self test (--screenshot): no key and no controller of the machine is read, and no settings file is written
     bool clicked = false; // the left mouse button went down since the last frame, at (clickX, clickY) of the canvas
     float clickX = 0, clickY = 0;
     unsigned navHeld = 0, navWas = 0; // menu actions from all controllers
+    // The end of a match comes on the screen while a hand that waits for the next round still presses the buttons that turn
+    // the pair, and on a controller those are OK and back: for END_HOLD frames they are not taken there (nav). The same for
+    // the word that the line to the other machine is gone, which comes in the middle of a round.
+    static constexpr int END_HOLD = 45;
+    enum class End { None, Match, Line } endOf = End::None;
+    int endShown = 0; // the frames the one of these on the screen has been there (0: none is)
+    void countEnd() {
+        const auto one = [](bool line, bool match) { return line ? End::Line : match ? End::Match : End::None; };
+        const End now = screen == Screen::Versus  ? one(false, versus.state == Versus::MatchEnd)
+                        : screen == Screen::Net   ? one(net.stage == NetPlay::Over, net.stage == NetPlay::MatchEnd)
+                        : screen == Screen::Arena ? one(arena.stage == ArenaPlay::Over, arena.match.matchOver)
+                                                  : End::None;
+        endShown = now == End::None ? 0 : now == endOf ? endShown + 1 : 1;
+        endOf = now;
+    }
     std::vector<uint64_t> padWas;
 
     void say(const std::wstring& text, int level = 0) { message = text, messageTimer = 240, messageLevel = level; }
@@ -338,11 +498,12 @@ struct App {
         for (int vk = 0; vk < 256; ++vk) keyWas[vk] = down(vk);
         navWas = navHeld = ~0u;
     }
-    // Menu input from the keyboard or any controller, true on the frame it goes down.
-    enum Nav { NAV_UP, NAV_DOWN, NAV_LEFT, NAV_RIGHT, NAV_OK, NAV_BACK, NAV_START };
+    // Menu input from the keyboard or any controller, true on the frame it goes down (NAV_START and NAV_UNDO: a controller's alone).
+    enum Nav { NAV_UP, NAV_DOWN, NAV_LEFT, NAV_RIGHT, NAV_OK, NAV_BACK, NAV_START, NAV_UNDO };
     bool nav(Nav n) {
         const unsigned bit = 1u << n;
-        const bool pad = ((navHeld & bit) && !(navWas & bit)) || ((selfNav & bit) && !(selfNavWas & bit));
+        const bool early = (n == NAV_OK || n == NAV_BACK) && endShown > 0 && endShown <= END_HOLD;
+        const bool pad = !early && (((navHeld & bit) && !(navWas & bit)) || ((selfNav & bit) && !(selfNavWas & bit)));
         switch (n) {
         case NAV_UP: return pressed(VK_UP) | pad;
         case NAV_DOWN: return pressed(VK_DOWN) | pad;
@@ -393,6 +554,7 @@ struct App {
             if (padHeld(raw, bind[ACT_MENU_OK])) navHeld |= 1u << NAV_OK;
             if (padHeld(raw, bind[ACT_MENU_BACK])) navHeld |= 1u << NAV_BACK;
             if (padHeld(raw, bind[ACT_START])) navHeld |= 1u << NAV_START;
+            if (padHeld(raw, input.replayUndo(layoutOf(2 + i, pads)))) navHeld |= 1u << NAV_UNDO;
         }
     }
 
@@ -434,6 +596,7 @@ struct App {
                 for (int a = 0; a < ACT_COUNT; ++a)
                     if (key == std::string(layoutKeys[l]) + "." + std::to_string(a) && InputConfig::fits(l, v)) input.bind[l][a] = v;
         });
+        useLanguage(settings.language);
         // Two actions on one button (possible in files of older versions) could
         // make a controller useless: such a layout starts again from the defaults.
         for (int l = 0; l < LAYOUT_COUNT; ++l)
@@ -443,14 +606,17 @@ struct App {
     // plays yet. Tables not there, or not right, leave the AI searching as without them.
     void startSpeed() {
         ai::route::setBigCaches(settings.aiReadCaches != 0);
-        if (settings.aiRouteTables) loadRouteTables(dataDirectory);
+        if (settings.aiRouteTables) routesAsked = true, loadRouteTables(dataDirectory);
         readLv50IfChosen();
     }
+    bool routesAsked = false; // (the tables were asked for as the game started: readRoutesAnew)
     // The tables of the folder "route-tables" in `folder`, that of the files that come with the game (none there or not right:
     // none taken, the ways searched).
     static void loadRouteTables(const std::filesystem::path& folder) {
         std::string error;
         ai::route::load(folder / "route-tables", error);
+        juraic::net::readWays(folder / "lv50", error);
+        juraic::net::readDefaultWays(folder / "route-tables", error);
     }
     void saveAll() {
         if (selfTest) return;
@@ -461,7 +627,7 @@ struct App {
             for (int l = 0; l < LAYOUT_COUNT; ++l)
                 for (int a = 0; a < ACT_COUNT; ++a) out << layoutKeys[l] << '.' << a << '=' << input.bind[l][a] << '\n';
         });
-        if (!saved) say(L"設定を保存できませんでした。");
+        if (!saved) say(ui::tr(L"設定を保存できませんでした。"));
     }
 
     // The scene the music is chosen for: a match and its replay, toko and its replay, everything
@@ -494,7 +660,7 @@ struct App {
             std::pair<std::wstring, MusicSamples> read = musicJob.get();
             if (read.second.pcm.empty()) {
                 musicFailed.insert(read.first);
-                say(L"BGM を読めませんでした: " + read.first);
+                say(ui::format(L"BGM を読めませんでした: {0}", {read.first}));
             } else {
                 musicKept[read.first] = KeptMusic{std::make_shared<const std::vector<uint8_t>>(std::move(read.second.pcm)), read.second.format};
             }
@@ -514,7 +680,7 @@ struct App {
             } else if (kept != musicKept.end()) {
                 if (!audio.startMusic(kept->second.pcm, kept->second.format, settings.bgmVolume)) {
                     musicFailed.insert(musicWanted);
-                    say(L"BGM を鳴らせませんでした: " + musicWanted);
+                    say(ui::format(L"BGM を鳴らせませんでした: {0}", {musicWanted}));
                 }
                 musicPlaying = musicWanted;
             } else if (!musicPlaying.empty()) {
@@ -576,17 +742,17 @@ struct App {
             // (a result of the generator: the board right after the last pair, without that pair)
             BitField f = juraic_gui::practiceField(path);
             f.drop();
-            if (f.hasClear()) say(L"この盤面は最初から消える形を含んでいます（最初の手で消えます）");
+            if (f.hasClear()) say(ui::tr(L"この盤面は最初から消える形を含んでいます（最初の手で消えます）"));
             toko.startField = GameField{};
             toko.startField.f = f;
             toko.hasBoard = true;
             toko.boardName = path.stem().wstring(); // (shown on the screen: the name without its extension)
             return true;
         } catch (const juraic_gui::WideBoardRefused&) {
-            say(L"10 × 18 の盤面は、とこでは使えません（6 × 13 だけ）: " + path.stem().wstring());
+            say(ui::format(L"10 × 18 の盤面は、とこでは使えません（6 × 13 だけ）: {0}", {path.stem().wstring()}));
             return false;
         } catch (const std::exception&) {
-            say(L"盤面ファイルを読めませんでした: " + path.stem().wstring());
+            say(ui::format(L"盤面ファイルを読めませんでした: {0}", {path.stem().wstring()}));
             return false;
         }
     }
@@ -629,13 +795,24 @@ struct App {
     void saveTokoReplay() {
         Replay r{settings, 1, TIMING_VERSION, {toko.game.log}};
         r.settings.rules = toko.game.round.rules;
+        r.rounds[0].result = soloResult(toko.game.round, roundSummary(toko.game.round));
         const std::filesystem::path path = replayPath(L"toko");
-        say(saveReplay(path, r) ? L"リプレイを保存しました: replays\\" + path.stem().wstring() : L"リプレイを保存できませんでした");
+        say(saveReplay(path, r) ? ui::format(L"リプレイを保存しました: replays\\{0}", {path.stem().wstring()})
+                                : ui::tr(L"リプレイを保存できませんでした"));
     }
     bool openReplay(const std::filesystem::path& path) {
         Replay r;
-        if (!loadReplay(path, r)) {
-            say(L"リプレイを読めませんでした: " + path.stem().wstring());
+        ReplayIssue issue;
+        if (!readReplayFile(path, r, issue)) {
+            const wchar_t* why = ui::tr(L"リプレイの内容を読み取れません");
+            switch (issue) {
+            case ReplayIssue::Open: why = ui::tr(L"リプレイを開けません"); break;
+            case ReplayIssue::Header: why = ui::tr(L"リプレイの先頭を確認できません"); break;
+            case ReplayIssue::Format: why = ui::tr(L"未対応のリプレイ形式です"); break;
+            case ReplayIssue::Old: why = ui::tr(L"古い版のリプレイのため再生できません"); break;
+            case ReplayIssue::Data: break;
+            }
+            say(std::wstring(why) + L": " + path.stem().wstring());
             return false;
         }
         viewer = Viewer{};
@@ -643,9 +820,8 @@ struct App {
         viewer.name = path.stem().wstring(); // (shown on the screen: the name without its extension)
         viewer.startRound();
         screen = Screen::Replay;
-        // (a later version may have other frame counts: the buttons are played with those of this program)
-        if (viewer.replay.timingVersion > TIMING_VERSION) say(L"このソフトより新しい版で保存したリプレイです。記録した時と違う進み方をするかもしれません");
-        if (viewer.replay.timingVersion < TIMING_VERSION) say(L"前の版で保存したリプレイです。記録した時と違う進み方をするかもしれません");
+        // (the file says how its rounds ended: played through once, a few milliseconds for a long match)
+        if (const auto* notice = viewer.openingNotice(asRecorded(viewer.replay))) say(notice);
         return true;
     }
     // A file dropped on the window: a replay is played, a board opens a game alone. Not during a match over a
@@ -653,11 +829,12 @@ struct App {
     // the screen of the arena (its line and match would stay on) or of the real game (its reading, its pad and the AI
     // would go on behind the new screen): those are left as they are, by their own way back.
     void openDropped(const std::filesystem::path& path) {
-        if (screen == Screen::Net) return say(L"ネット対戦の間は、ファイルを開けません（先に対戦を抜けてください）");
-        if (screen == Screen::Arena) return say(L"対戦場の画面では、ファイルを開けません（先に対戦場を抜けてください）");
+        if (screen == Screen::Net) return say(ui::tr(L"ネット対戦の間は、ファイルを開けません（先に対戦を抜けてください）"));
+        if (screen == Screen::Arena) return say(ui::tr(L"対戦場の画面では、ファイルを開けません（先に対戦場を抜けてください）"));
 #ifdef _WIN32
-        if (screen == Screen::RealGame) return say(L"実機モードの間は、ファイルを開けません（先に実機モードを抜けてください）");
+        if (screen == Screen::RealGame) return say(ui::tr(L"実機モードの間は、ファイルを開けません（先に実機モードを抜けてください）"));
 #endif
+        wanted = Wanted::None;
         if (path.extension() == L".jfreplay") openReplay(path);
         else if (loadBoardFile(path)) toko.start(settings), screen = Screen::Toko;
     }
@@ -675,7 +852,7 @@ struct App {
 #else
         if (!setClipboardText(s)) return;
 #endif
-        say(L"シード " + s + L" をコピーしました");
+        say(ui::format(L"シード {0} をコピーしました", {s}));
     }
     // The text on the clipboard (nothing when it holds none).
     std::wstring clipboardText() {
@@ -697,19 +874,19 @@ struct App {
         try {
             toko.seed = std::stoull(clipboardText());
             toko.start(settings);
-            say(L"シード " + std::to_wstring(toko.seed) + L" で開始しました");
+            say(ui::format(L"シード {0} で開始しました", {std::to_wstring(toko.seed)}));
         } catch (...) {
-            say(L"クリップボードに数字のシードがありません");
+            say(ui::tr(L"クリップボードに数字のシードがありません"));
         }
     }
     void launchGenerator() {
 #ifndef _WIN32
-        say(L"盤面ジェネレーターの窓は Windows 版だけです（コマンドの random_19_chain は同じフォルダーにあります）");
+        say(ui::tr(L"盤面ジェネレーターの窓は Windows 版だけです（コマンドの random_19_chain は同じフォルダーにあります）"));
         return;
 #endif
         const std::filesystem::path exe = exeDirectory / L"JuraicFieldGenerator.exe";
         if (!std::filesystem::exists(exe)) {
-            say(L"盤面ジェネレーターの exe が同じフォルダーにありません");
+            say(ui::tr(L"盤面ジェネレーターの exe が同じフォルダーにありません"));
             return;
         }
 #ifdef _WIN32
@@ -719,6 +896,7 @@ struct App {
     // A setting of the self tests (--screenshot), given in the environment: its text, nothing when it is not set.
     //   JURAIC_SELFTEST_ALL_CLEAR  the picture is taken with "all clear" on every field
     //   JURAIC_SELFTEST_WEAK       ... with the words for an AI short of time
+    //   JURAIC_SELFTEST_WAITING    ... with the words for a match that waits for its weights
     //   JURAIC_SELFTEST_PERSON     n ending in 6 or 7: the 1P seat is left to the script, and the picture is that of the match
     //   JURAIC_SELFTEST_NET        n ending in 8: the line of the match and where it stops (see there)
     //   JURAIC_SELFTEST_WINS       "rounds sets won0 won1 sets0 sets1": the picture of a match is taken with these numbers of rounds
@@ -752,7 +930,33 @@ struct App {
     }
 
     // ---- one game frame (1/60 s) ----
+    // A match chosen in the menu: two people, a person against an AI, or two AIs.
+    void startVersus(MenuItem item) {
+        for (auto& before : versus.chance) before.reset(); // (of the match before: not another seat of Lv50 now)
+        versus.watching = item == MENU_WATCH;
+        versus.seat(0, item == MENU_WATCH ? aiOfLevel(settings.aiLevel1, settings.aiStyle1) : "", settings);
+        versus.seat(1, item == MENU_TWO ? "" : aiOfLevel(settings.aiLevel, settings.aiStyle), settings);
+        tellLv50Missing();
+        chooseDevices(input, pads, item == MENU_TWO ? 2 : 1, versus.device);
+        versus.startMatch(settings, newSeed());
+        beginGame();
+        screen = Screen::Versus;
+    }
+    // While a match waits for its weights (Wanted): true until it can begin, or is taken back.
+    bool waitsForMatch(bool watching) {
+        if (nav(NAV_BACK)) {
+            wanted = Wanted::None;
+            audio.play(SND_SELECT);
+            say(ui::tr(L"対戦の開始を取り消しました"));
+            return true;
+        }
+        return !matchReady(watching, false);
+    }
     void updateMenu() {
+        if (wanted == Wanted::FromMenu) { // (the cursor stays on the item that was chosen)
+            if (!waitsForMatch(MENU_ITEMS[menuIndex] == MENU_WATCH)) wanted = Wanted::None, startVersus(MENU_ITEMS[menuIndex]);
+            return;
+        }
         const int count = MENU_COUNT;
         if (heldStep(NAV_UP, 6, 6)) menuIndex = (menuIndex + count - 1) % count, audio.play(SND_MOVE);
         if (heldStep(NAV_DOWN, 6, 6)) menuIndex = (menuIndex + 1) % count, audio.play(SND_MOVE);
@@ -772,16 +976,8 @@ struct App {
         case MENU_WATCH: // two AIs to watch
             // (the AI of a seat: its level - the AI settings aiLevel and aiLevel1, ai/level.h - and, at the top level,
             //  Juraic as it is or the one that does not poke, aiStyle and aiStyle1)
-            if (item != MENU_TWO) awaitLv50(item == MENU_WATCH);
-            for (auto& before : versus.chance) before.reset(); // (of the match before: not another seat of Lv50 now)
-            versus.watching = item == MENU_WATCH;
-            versus.seat(0, item == MENU_WATCH ? aiOfLevel(settings.aiLevel1, settings.aiStyle1) : "", settings);
-            versus.seat(1, item == MENU_TWO ? "" : aiOfLevel(settings.aiLevel, settings.aiStyle), settings);
-            tellLv50Missing();
-            chooseDevices(input, pads, item == MENU_TWO ? 2 : 1, versus.device);
-            versus.startMatch(settings, newSeed());
-            beginGame();
-            screen = Screen::Versus;
+            if (item == MENU_TWO || matchReady(item == MENU_WATCH, true)) startVersus(item);
+            else wanted = Wanted::FromMenu;
             break;
         case MENU_REAL_GAME: {
 #ifdef _WIN32
@@ -793,7 +989,7 @@ struct App {
                 realGame.selectedNet = RealGameMode::lv50Offered() ? seatNetLevel(settings, 1) : 0;
                 realLevelSettings = current;
             }
-            readNet(realGame.playedLevel()), netStartWanted = false, realFarAway = false;
+            readRealNet(), netStartWanted = false, realFarAway = false;
 #if JURAIC_REALGAME_MEMORY
             loadRealGameWay();
 #endif
@@ -804,7 +1000,8 @@ struct App {
         case MENU_NET: screen = Screen::NetLobby, lobbyEditing = false; break;
         case MENU_REPLAY: {
             std::filesystem::path path;
-            if (openDialog(L"リプレイ\0*.jfreplay\0すべてのファイル\0*.*\0", userDirectory / L"replays", path)) openReplay(path);
+            if (openDialog(ui::tr(L"リプレイ\0*.jfreplay\0すべてのファイル\0*.*\0"), userDirectory / L"replays", path))
+                openReplay(path);
             break;
         }
         case MENU_SETTINGS:
@@ -824,49 +1021,71 @@ struct App {
 #ifdef _WIN32
     // The screen of the mode that plays the real game's 2P: the AI and its level, and the reading of the real game's
     // screen (play/realgame_win.h).
-    bool realGameNetReady() const {
-        const int level = realGame.playedLevel();
-        if (!isNetLevel(level)) return true;
-        if (!netRead(level)) return false;
+    // The level of the net that plays there (0: another AI). By the pictures alone none does: no weights are read for it.
+    int realNetLevel() const {
 #if JURAIC_REALGAME_MEMORY
-        if (level == 51 && realGame.listedPairs && !netRead(lv50::FAR_WEIGHT)) return false;
+        if (const int level = realGame.playedLevel(); realGame.sourceFirst() && isNetLevel(level)) return level;
 #endif
-        return true;
+        return 0;
     }
-    void syncRealGameFar(bool farOut) {
+    bool realChosenEx() const { return realNetLevel() == 51; }
+    bool realEx() const { return realChosenEx() && realGame.readsPairs(); }
+    // The weights of what plays there, and the route tables, as the mode is opened or begun by hand: anew if they could not be read.
+    void readRealNet() {
+        readRoutesAnew();
+        readNet(realNetLevel(), true);
+        if (realEx()) readNet(lv50::FAR_WEIGHT, true);
+    }
+    std::wstring realLevelText() const {
+        const RealGameMode& m = realGame;
+        if (const int level = m.playedLevel(); isNetLevel(level)) return netRowText(level, realEx());
+        return levelText(m.shownLevel(), m.cancels(), m.style != 0);
+    }
+    bool realGameNetReady() const {
+        return (!realNetLevel() || netRead(realNetLevel())) && (!realEx() || netRead(lv50::FAR_WEIGHT));
+    }
+    // farIn: that Lv51Ex plays with the pairs to come (before the first pair of a round neither is so, and nothing is told).
+    void syncRealGameFar(bool farOut, bool farIn) {
+        const bool available = lv50::farAvailable;
+        const std::wstring name = L"Lv51Ex";
         if (farOut && !realFarAway) {
-            say(lv50::farAvailable ? L"先の組を読み取れないため、Lv51 で打っています" : L"Lv51Ex を準備しているため、Lv51 で打っています", 51);
-            realGame.note(lv50::farAvailable ? "Lv51Ex fallback: unreadable future pairs" : "Lv51Ex fallback: waiting for weights");
-        } else if (!farOut && realFarAway) {
-            say(L"Lv51Ex に戻りました", 51);
-            realGame.note("Lv51Ex restored");
+            say(available ? ui::tr(L"先の組を読み取れないため、Lv51 で打っています")
+                          : ui::format(L"{0} を準備しているため、Lv51 で打っています", {name}), 51);
+            realGame.note(toUtf8(name) + (available ? " fallback: unreadable future pairs" : " fallback: waiting for weights"));
+        } else if (farIn && realFarAway) {
+            say(ui::format(L"{0} に戻りました", {name}), 51);
+            realGame.note(toUtf8(name) + " restored");
         }
-        realFarAway = farOut;
+        realFarAway = farOut || (realFarAway && !farIn);
     }
     void updateRealGame() {
         RealGameMode& m = realGame;
         m.pump();
 #if JURAIC_NET_SEAT && JURAIC_REALGAME_MEMORY
         if (m.playing && m.memoryFirst() && !m.primaryFallback.load() && m.seatReason().empty() &&
-            m.playedLevel() == 51 && m.listedPairs && !lv50::farFailed) {
-            syncRealGameFar(m.primary.status().farFallback);
+            exShown(realEx())) {
+            const auto seat = m.primary.status();
+            if (seat.canUseFar) syncRealGameFar(seat.farFallback, seat.usingFar);
         } else {
             realFarAway = false;
         }
 #endif
         if (!selfTest && m.autoRead) findRealGame();
         if (m.reading == RealGameMode::Reading::Choosing) chooseRealGame();
-        if (m.reading == RealGameMode::Reading::On && !IsWindow(m.capture.window())) m.stopReading("the real game's window was closed"), say(L"読み取り中のウィンドウが閉じられました");
+        if (m.reading == RealGameMode::Reading::On && !IsWindow(m.capture.window()))
+            m.stopReading("the real game's window was closed"), say(ui::tr(L"読み取り中のウィンドウが閉じられました"));
         if (netStartWanted) {
             if (m.playing || m.reading != RealGameMode::Reading::On) netStartWanted = false;
             else if (realGameNetReady()) startRealGameAI();
         }
         // (a level of the net chosen while the AI plays: such a seat begins with a round, so the play is begun anew as soon as
         //  no round is under way - until then the level that stands in for it plays, RealGameMode::replaceAgent)
+#if JURAIC_NET_SEAT && JURAIC_REALGAME_MEMORY
         if (netAfterRound) {
-            if (!m.playing || !m.sourceFirst() || !isNetLevel(m.playedLevel())) netAfterRound = false;
+            if (!m.playing || !realNetLevel()) netAfterRound = false;
             else if (!m.roundUnderway() && realGameNetReady()) netAfterRound = false, m.stopPlaying(), startRealGameAI();
         }
+#endif
         std::vector<uint8_t> pixels;
         int w = 0, h = 0;
         if (m.savedPicture(pixels, w, h)) {
@@ -875,7 +1094,7 @@ struct App {
             std::error_code ignored;
             std::filesystem::create_directories(userDirectory / L"realgame", ignored);
             const bool saved = realgame::saveBmp(userDirectory / L"realgame" / name, {pixels.data(), w, h, w * 4});
-            say(saved ? L"実機の画面を保存しました: realgame\\" + name.wstring() : L"実機の画面を保存できませんでした");
+            say(saved ? ui::format(L"実機の画面を保存しました: realgame\\{0}", {name.wstring()}) : ui::tr(L"実機の画面を保存できませんでした"));
         }
         // The pad: while reading the thread of the play drives it after each picture; otherwise a press asked for is made
         // here, by the frames of this program. Its own pad is not read here.
@@ -919,15 +1138,14 @@ struct App {
             m.row == RealGameMode::ROW_RANDOM || m.row == RealGameMode::ROW_OPPONENT_INPUT)
             change = (right && dirHeld[NAV_RIGHT] == 1 ? 1 : 0) - (left && dirHeld[NAV_LEFT] == 1 ? 1 : 0);
 #endif
+        const bool farBefore = realEx();
+        const int netBefore = realNetLevel();
         if (change && m.change(change)) {
-            readNet(m.playedLevel());
-#if JURAIC_REALGAME_MEMORY
-            const bool farRow = m.row == RealGameMode::ROW_LEVEL || m.row == RealGameMode::ROW_LISTED || m.row == RealGameMode::ROW_SOURCE;
-            if (farRow && m.playedLevel() == 51 && m.listedPairs) {
-                readNet(lv50::FAR_WEIGHT);
-                tellFarMissing();
+            readNet(realNetLevel(), realNetLevel() != netBefore);
+            if (realEx()) {
+                readNet(lv50::FAR_WEIGHT, !farBefore);
+                if (!farBefore) tellFarMissing();
             }
-#endif
             if (heard) audio.play(SND_ROTATE);
 #if JURAIC_REALGAME_MEMORY
             if (m.row == RealGameMode::ROW_WAY) saveRealGameWay();
@@ -935,8 +1153,8 @@ struct App {
             // (the AI plays as soon as the window is read: changed now, it plays so from its next pair on)
             if ((m.row == RealGameMode::ROW_LEVEL) && m.playing) {
                 startRealGameAI();
-#if JURAIC_NET_SEAT
-                netAfterRound = m.sourceFirst() && isNetLevel(m.playedLevel());
+#if JURAIC_NET_SEAT && JURAIC_REALGAME_MEMORY
+                netAfterRound = realNetLevel() != 0;
 #endif
             }
 #if JURAIC_REALGAME_MEMORY
@@ -954,8 +1172,8 @@ struct App {
         if (ok && m.row == RealGameMode::ROW_PLAY) {
             audio.play(SND_SELECT);
             if (m.playing) m.stopPlaying();
-            else if (netStartWanted) netStartWanted = false, say(L"操作の開始を取り消しました");
-            else startRealGameAI();
+            else if (netStartWanted) netStartWanted = false, say(ui::tr(L"操作の開始を取り消しました"));
+            else readRealNet(), startRealGameAI();
         }
         if (ok && m.row == RealGameMode::ROW_PRESS) {
             audio.play(SND_SELECT);
@@ -973,7 +1191,7 @@ struct App {
                 if (m.roundKeys.escape(RealGameMode::clockFrame())) m.note("Esc again in the round: the mode is left");
                 else {
                     back = false;
-                    say(L"もう一度 Esc で止めます");
+                    say(ui::tr(L"もう一度 Esc で止めます"));
                     m.note("Esc in the round: a second Esc within 2 seconds leaves the mode");
                 }
             }
@@ -991,70 +1209,166 @@ struct App {
         if (auto* x3 = dynamic_cast<ai::X3Agent*>(v.agent[m.seat].get())) x3->noting = false;
     }
 
+    // Check that leaving a match clears the level selection before a person takes the seat.
+    bool checkLeftMatch(const std::filesystem::path& folder, std::ostream& report) {
+        const bool tested = std::exchange(selfTest, true), front = std::exchange(focused, false);
+        const auto frame = [&](unsigned bits) { selfNav = bits, update(), selfNavWas = bits; };
+        const auto enter = [&](MenuItem item) {
+            screen = Screen::Menu, selfNavWas = 0;
+            for (menuIndex = 0; MENU_ITEMS[menuIndex] != item;) ++menuIndex;
+            frame(1u << NAV_OK), frame(0);
+        };
+        Replay one{Settings{}, 1, TIMING_VERSION, {}};
+        one.rounds.emplace_back().frames.assign(60, 0);
+        const auto file = folder / "left.jfreplay";
+        bool good = saveReplay(file, one);
+        for (const MenuItem next : {MENU_TWO, MENU_VS_AI})
+            for (const bool dropped : {false, true}) {
+                settings = Settings{}, settings.aiLevel = settings.aiLevel1 = 10;
+                enter(MENU_WATCH);
+                versus.state = Versus::MatchEnd;
+                const RectF box = pickBox(0, 2);
+                clicked = true, clickX = (box.left + box.right) / 2, clickY = (box.top + box.bottom) / 2;
+                frame(0);
+                const bool changed = settings.aiLevel1 == 11 && versus.picked[0];
+                if (dropped) openDropped(file), frame(0);
+                else for (int i = 0; i < 60 && screen == Screen::Versus; ++i) frame(0), frame(1u << NAV_BACK);
+                const bool left = screen == (dropped ? Screen::Replay : Screen::Menu);
+                enter(next);
+                const bool person = !versus.agent[0];
+                versus.state = Versus::MatchEnd;
+                for (int i = 0; i < 60 && versus.state == Versus::MatchEnd; ++i) frame(0), frame(1u << NAV_OK);
+                const bool stays = !versus.agent[0] && !versus.agent[1] == (next == MENU_TWO) &&
+                                   versus.state == Versus::Ready;
+                report << "a match left " << (dropped ? "by a file" : "by its own way") << ", then "
+                       << (next == MENU_TWO ? "two people" : "a person against an AI")
+                       << ": changed " << changed << " left " << left << " person " << person
+                       << " stays " << stays << std::endl;
+                good = good && changed && left && person && stays;
+            }
+        settings = Settings{}, screen = Screen::Menu, menuIndex = 0, selfNav = selfNavWas = 0;
+        versus.leave();
+        selfTest = tested, focused = front;
+        return good;
+    }
+
     // Exercise the on-screen controls and their normal save/load path in a new, isolated folder.
     bool checkLocalLevels(const std::filesystem::path& folder) {
         if (!std::filesystem::create_directory(folder)) return false;
         std::ofstream report(folder / "results.txt");
+        if (!checkLeftMatch(folder, report)) return false;
+#ifdef _WIN32
+        for (const Screen s : {Screen::Menu, Screen::Versus, Screen::RealGame, Screen::Versus, Screen::RealGame, Screen::Menu}) {
+            screen = s, holdThreadLevel();
+            const bool normal = s == Screen::RealGame || logicalCores() <= 1;
+            if (GetThreadPriority(GetCurrentThread()) !=
+                (normal ? THREAD_PRIORITY_NORMAL : THREAD_PRIORITY_ABOVE_NORMAL)) return false;
+        }
+        report << "screen priority matches the mode and processor count" << std::endl;
+#endif
+        [[maybe_unused]] const std::filesystem::path shipped = dataDirectory;
         if (lv50::BUILT) {
             Settings pending;
             pending.aiPairs = pending.aiPairs1 = 1;
             SettingsTable table(pending);
             int wrong = 0;
-            for (int seat : {0, 1}) {
-                const bool ok = seatLevelText(pending, seat) == netLevelText(51, true) &&
-                                seatLevelText(pending, seat, false) == netLevelText(51);
+            for (const bool ex : {false, true}) for (int seat : {0, 1}) {
+                const int level = !ex ? 50 : 51; // (Lv50 is no Ex, whatever it is shown)
+                (seat ? pending.aiEx : pending.aiEx1) = level == 50 ? 2 : 3;
+                const bool ok = seatLevelText(pending, seat) == netLevelText(level, ex) &&
+                                seatLevelText(pending, seat, false) == netLevelText(level);
                 const std::string key = seat ? "aiLevel" : "aiLevel1";
                 bool rowOk = false;
                 for (const auto& item : table.items)
-                    if (item.key == key) rowOk = item.show(ai::LAST_LEVEL) == netLevelText(51, true);
-                report << "pending seat " << seat+1 << " " << (ok && rowOk) << std::endl;
+                    if (item.key == key) rowOk = item.show(ai::LAST_LEVEL) == netLevelText(level, ex);
+                report << "pending seat " << seat+1 << " " << toUtf8(netLevelText(level, ex)) << " " << (ok && rowOk) << std::endl;
                 wrong += !(ok && rowOk);
             }
 #if defined(_WIN32) && JURAIC_NET_SEAT && JURAIC_REALGAME_MEMORY
-            // Waiting for the extra weight in real-game mode keeps the Lv51Ex label and does not re-trigger every frame.
-            std::promise<std::string> done51, waitFar;
-            done51.set_value("");
-            reading[1] = done51.get_future().share();
-            reading[2] = waitFar.get_future().share();
-            realGame.open(0, ai::LAST_LEVEL);
-            realGame.source = RealGameMode::SOURCE_FIRST_CANCEL;
-            realGame.useSettingsEx(true);
-            realGame.selectedNet = 51;
-            realGame.listedPairs = true;
-            realGame.autoRead = false;
-            realGame.reading = RealGameMode::Reading::On;
-            message.clear();
-            startRealGameAI();
-            const bool waitMsgOk = netStartWanted && message == L"Lv51Ex を準備しています";
-            const bool stillWaiting = !realGameNetReady();
-            waitFar.set_value("");
-            const bool readyAfter = realGameNetReady();
-            realGame.reading = RealGameMode::Reading::Off;
-            netStartWanted = false;
-            reading[1] = {};
-            reading[2] = {};
-            report << "pending realgame wait " << waitMsgOk << " waiting " << stillWaiting << " ready " << readyAfter << std::endl;
-            wrong += !(waitMsgOk && stillWaiting && readyAfter);
+            // Waiting for the extra weight in real-game mode keeps the label of that Lv51Ex and does not re-trigger every frame.
+            {
+                std::promise<std::string> doneOwn, waitFar;
+                doneOwn.set_value("");
+                reading[1] = doneOwn.get_future().share();
+                reading[lv50::FAR_WEIGHT - 50] = waitFar.get_future().share();
+                realGame.open(0, ai::LAST_LEVEL);
+                realGame.source = RealGameMode::SOURCE_FIRST_CANCEL;
+                realGame.useSettingsEx(true);
+                realGame.selectedNet = 51;
+                realGame.listedPairs = true;
+                realGame.autoRead = false;
+                realGame.reading = RealGameMode::Reading::On;
+                message.clear();
+                startRealGameAI();
+                const bool waitMsgOk = netStartWanted && message == ui::tr(L"Lv51Ex を準備しています");
+                const bool stillWaiting = !realGameNetReady();
+                waitFar.set_value("");
+                const bool readyAfter = realGameNetReady();
+                realGame.reading = RealGameMode::Reading::Off;
+                netStartWanted = false;
+                for (auto& task : reading) task = {};
+                report << "pending realgame lv51ex wait " << waitMsgOk
+                       << " waiting " << stillWaiting << " ready " << readyAfter << std::endl;
+                wrong += !(waitMsgOk && stillWaiting && readyAfter);
+            }
 #endif
             if (wrong) return false;
         }
-        for (int level : {50, 51, lv50::FAR_WEIGHT}) readNet(level); // (from the folder of the program, before that of the files is another)
+        if (lv50::BUILT) {
+            // Only the weights that play are read: those of the levels chosen, and those of the Lv51Ex chosen where its seat is shown every pair.
+            const auto read = [&] { return std::array{reading[0].valid(), reading[1].valid(), reading[2].valid()}; };
+            settings = Settings{};
+            settings.aiEx1 = 2; // (1P: Lv50)
+            settings.aiPairs = 1;
+            readLv50IfChosen(false); // (against a person: the AI of 2P alone, and it is shown no more than the screen)
+            bool good = read() == std::array{false, true, false};
+            settings.aiPairs = 0, settings.aiPairs1 = 1;
+            readLv50IfChosen(); // (Lv50 that is shown every pair has no weights for it)
+            good = good && read() == std::array{true, true, false};
+            settings.aiPairs = 1;
+            readLv50IfChosen();
+            good = good && read() == std::array{true, true, true};
+            awaitLv50();
+            good = good && lv50::ready(lv50::FAR_WEIGHT);
+            settings.aiEx1 = 3;
+            awaitLv50();
+            good = good && read() == std::array{true, true, true} && lv50::ready(lv50::FAR_WEIGHT);
+            settings.aiPairs = settings.aiPairs1 = 0;
+            awaitLv50();
+            good = good && read() == std::array{true, true, false} && !lv50::ready(lv50::FAR_WEIGHT);
+            report << "only the weights in use " << good << std::endl;
+            if (!good) return false;
+            std::filesystem::create_directory(folder / "data"); // (the weights of Lv51Ex are read again further on, when the folder of the files is another)
+            std::filesystem::copy(dataDirectory / "lv50", folder / "data" / "lv50");
+        }
+        for (int weight : lv50::WEIGHTS) readNet(weight); // (from the folder of the program, before that of the files is another)
         for (const auto& task : reading)
             if (task.valid()) task.wait();
-        const auto press = [&](Nav key) {
-            const auto frame = [&](unsigned bits) {
-                selfNav = bits;
-                ++uiFrame;
-                if (screen == Screen::Menu) updateMenu();
-                else if (screen == Screen::Settings) updateSettings();
-                else if (screen == Screen::Versus) updateVersus();
+        const auto frame = [&](unsigned bits) {
+            selfNav = bits;
+            ++uiFrame;
+            if (screen == Screen::Menu) updateMenu();
+            else if (screen == Screen::Settings) updateSettings();
+            else if (screen == Screen::Versus) updateVersus();
 #ifdef _WIN32
-                else if (screen == Screen::RealGame) updateRealGame();
+            else if (screen == Screen::RealGame) updateRealGame();
 #endif
-                selfNavWas = bits;
-            };
+            selfNavWas = bits;
+        };
+        const auto press = [&](Nav key) {
             frame(1u << key);
             frame(0);
+            // (a match that waits for its weights: a minute at most)
+            for (int i = 0; wanted != Wanted::None && i < 60000; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1)), frame(0);
+#ifdef _WIN32
+            if (screen != Screen::Settings && screen != Screen::RealGame) return;
+#else
+            if (screen != Screen::Settings) return;
+#endif
+            // (what was chosen there is read, anew where it could not be: told as it turns out, by update)
+            for (const auto& task : reading)
+                if (task.valid()) task.wait();
+            tellFarFailure();
         };
         const auto enter = [&](MenuItem target) {
             screen = Screen::Menu;
@@ -1168,12 +1482,14 @@ struct App {
         }
         versus.leave();
 #if JURAIC_NET_SEAT
+        dataDirectory = folder / "data";
         for (int seat : {0, 1}) for (int level : {50, 51}) for (int on : {0, 1}) {
             settings = Settings{};
             (seat ? settings.aiEx : settings.aiEx1) = level == 51 ? 3 : 2;
             (seat ? settings.aiPairs : settings.aiPairs1) = on;
             settings.aiColumns = settings.aiRival = 1;
-            userDirectory = folder / ("far-" + std::to_string(seat) + "-" + std::to_string(level) + "-" + std::to_string(on));
+            userDirectory = folder / ("far-" + std::to_string(seat) + "-" + std::to_string(level) + "-"
+                                      + std::to_string(on));
             if (!std::filesystem::create_directory(userDirectory)) return false;
             saveAll();
             settings = Settings{};
@@ -1181,7 +1497,7 @@ struct App {
             if ((seat ? settings.aiPairs : settings.aiPairs1) != on) return false;
             enter(MENU_WATCH);
             const bool ex = level == 51 && on;
-            const auto name = "lv" + std::to_string(level) + (ex ? "ex" : "");
+            const auto name = !ex ? "lv" + std::to_string(level) : std::string("lv51ex");
             if (versus.seatLog[seat].name != name || versus.seatLog[1-seat].name != "lv51" ||
                 seatLevelText(settings, seat) != netLevelText(level, ex) || !versus.chance[seat]) return false;
             const auto file = userDirectory / "test.jfreplay";
@@ -1193,10 +1509,31 @@ struct App {
             if (seat == 1) {
                 enter(MENU_VS_AI);
                 if (versus.seatLog[seat].name != "lv" + std::to_string(level) ||
-                    seatLevelText(settings, seat, versus.watching) != netLevelText(level, false)) return false;
+                    seatLevelText(settings, seat, versus.watching) != netLevelText(level)) return false;
             }
             report << "seat " << seat+1 << " " << name << " listed " << on << " saved and active\n";
             versus.leave();
+        }
+        {
+            settings = Settings{};
+            settings.aiPairs = settings.aiPairs1 = 1;
+            enter(MENU_WATCH);
+            versus.game.log.frames.push_back(0);
+            versus.keepRound();
+            viewer.replay = versus.replay, viewer.round = 0;
+            bool good = lv50::ready(lv50::FAR_WEIGHT);
+            for (int seat : {0, 1}) {
+                good = good && versus.seatLog[seat].name == "lv51ex" &&
+                       versusShownAiName(seat) == versus.seatLog[seat].name &&
+                       versusShownSeatName(seat) == std::wstring(L"Lv51Ex") + ui::tr(L"＋先の組") &&
+                       viewer.seatName(seat) == versusShownSeatName(seat) &&
+                        seatLevelText(settings, seat) == netLevelText(51, true) &&
+                       seatNameColor(versus.seatLog[seat].name) == netLevelColor(51) &&
+                       !lv50::farFallenBack(versus.agent[seat].get());
+            }
+            report << versus.seatLog[0].name << " against " << versus.seatLog[1].name << " " << good << "\n";
+            versus.leave();
+            if (!good) return false;
         }
         // Order independence across settings, post-match rematch, and loading failure.
         for (int seat : {0, 1}) {
@@ -1219,69 +1556,138 @@ struct App {
                     if (it.key == levelKey) return it.show(it.value(settings));
                 return std::wstring();
             };
+            const std::wstring level50 = netLevelText(50), level51 = netLevelText(51);
+            const std::wstring exText = netLevelText(51, true), lv1 = levelText(1);
             settings = Settings{};
             // Order 1: Lv51 first, then pairs ON and OFF.
             if (!selectSetting(SEC_AI, pairsKey)) return false;
             press(NAV_RIGHT);
-            if (rowText() != netLevelText(51, true)) return false;
+            if (rowText() != exText) return false;
             press(NAV_LEFT);
-            if (rowText() != netLevelText(51, false)) return false;
-            // Order 2: pairs ON while at Lv50, then step to Lv51.
+            if (rowText() != level51) return false;
+            // Order 2: pairs ON while at Lv50, then step: Lv51Ex, Lv1, and back.
             (seat ? settings.aiEx : settings.aiEx1) = 2;
-            if (!selectSetting(SEC_AI, pairsKey)) return false;
+            if (rowText() != level50) return false;
             press(NAV_RIGHT);
-            if (rowText() != netLevelText(50)) return false;
+            if (rowText() != level50) return false;
             if (!selectSetting(SEC_AI, levelKey)) return false;
-            press(NAV_RIGHT);
-            if (rowText() != netLevelText(51, true)) return false;
-            // Order 3: pairs ON at Lv51 -> Lv50 -> back to Lv51.
-            press(NAV_LEFT);
-            if (rowText() != netLevelText(50)) return false;
-            press(NAV_RIGHT);
-            if (rowText() != netLevelText(51, true)) return false;
-            // Order 4: cancel OFF -> Lv39 -> cancel ON -> Lv51Ex.
-            if (!selectSetting(SEC_CONTROLS, "cancel")) return false;
-            press(NAV_LEFT);
-            if (rowText() != levelText(39, false)) return false;
-            press(NAV_RIGHT);
-            if (rowText() != netLevelText(51, true)) return false;
+            for (const auto& [key, text] : {std::pair{NAV_RIGHT, exText}, {NAV_RIGHT, lv1},
+                                            {NAV_LEFT, exText}, {NAV_LEFT, level50}, {NAV_RIGHT, exText}}) {
+                press(key);
+                if (rowText() != text) return false;
+            }
+            // Toggle both settings and reopen the saved selection.
+            const auto switched = [&](int section, const std::string& key, const std::wstring& off, const std::wstring& on) {
+                if (!selectSetting(section, key)) return false;
+                press(NAV_LEFT);
+                if (rowText() != off) return false;
+                press(NAV_RIGHT);
+                return rowText() == on;
+            };
+            if (!switched(SEC_AI, pairsKey, level51, exText) ||
+                !switched(SEC_CONTROLS, "cancel", levelText(39, false), exText)) return false;
             saveAll();
             settings = Settings{};
             loadAll();
-            if (rowText() != netLevelText(51, true)) return false;
-            // Rematch in watch mode: Lv51Ex -> Lv50 -> Lv51Ex.
+            if (rowText() != exText) return false;
+            if (!selectSetting(SEC_AI, pairsKey)) return false;
+            press(NAV_LEFT);
+            if (!selectSetting(SEC_AI, levelKey)) return false;
+            press(NAV_LEFT);
+            if (rowText() != level50) return false;
+            press(NAV_RIGHT);
+            if (rowText() != level51 || !selectSetting(SEC_AI, pairsKey)) return false;
+            press(NAV_RIGHT);
+            if (rowText() != exText) return false;
+            // Order 4: cancel OFF -> Lv39 -> cancel ON -> Lv51Ex.
+            if (!switched(SEC_CONTROLS, "cancel", levelText(39, false), exText)) return false;
+            saveAll();
+            settings = Settings{};
+            loadAll();
+            if (rowText() != exText) return false;
+            // A direction held down goes through the same list.
+            if (!selectSetting(SEC_AI, levelKey)) return false;
+            const auto heldList = [&](const std::function<void()>& frame, const std::function<std::wstring()>& text) {
+                std::vector<std::wstring> met;
+                for (std::wstring was = text(); met.size() < 3;) {
+                    for (int k = 0; k < 60 && text() == was; ++k) frame();
+                    if (text() == was) break;
+                    met.push_back(was = text());
+                }
+                return met;
+            };
+            const auto heldKey = [&](Nav key) {
+                auto met = heldList([&] { selfNav = 1u << key, ++uiFrame, updateSettings(), selfNavWas = 1u << key; }, rowText);
+                selfNav = 0, ++uiFrame, updateSettings(), selfNavWas = 0;
+                return met;
+            };
+            if (heldKey(NAV_LEFT) != std::vector{level50, levelText(39, true), levelText(39, false)}) return false;
+            press(NAV_RIGHT);
+            if (heldKey(NAV_RIGHT) != std::vector{level50, exText, lv1}) return false;
+            press(NAV_LEFT);
+            // Rematch in watch mode, with the mouse: the same list, a click at a time and held down, and then on the seat.
             enter(MENU_WATCH);
-            if (versus.seatLog[seat].name != "lv51ex" || seatLevelText(settings, seat, versus.watching) != netLevelText(51, true)) return false;
+            const auto picked = [&] { return seatLevelText(settings, seat, versus.watching); };
+            if (versus.seatLog[seat].name != "lv51ex" || picked() != exText) return false;
             versus.state = Versus::MatchEnd;
-            const auto clickPick = [&](int dir) {
+            const auto mouseAt = [&](int dir) {
                 const RectF box = pickBox(seat, dir > 0 ? 2 : 0);
                 clickX = mouseX = (box.left + box.right) / 2;
                 clickY = mouseY = (box.top + box.bottom) / 2;
                 mouseDown = clicked = true;
-                updateVersus();
-                mouseDown = clicked = false;
-                updateVersus();
             };
-            clickPick(-1);
-            if (seatLevelText(settings, seat, versus.watching) != netLevelText(50)) return false;
+            const auto mouseUp = [&] { mouseDown = clicked = false, updateVersus(); };
+            const auto clickPick = [&](int dir) { mouseAt(dir), updateVersus(), mouseUp(); };
+            const auto heldPick = [&](int dir) {
+                mouseAt(dir);
+                auto met = heldList([&] { updateVersus(), clicked = false; }, picked);
+                mouseUp();
+                return met;
+            };
+            for (const auto& [dir, text] : {std::pair{-1, level50}, {1, exText}, {1, lv1}, {-1, exText}}) {
+                clickPick(dir);
+                if (picked() != text) return false;
+            }
+            if (heldPick(-1) != std::vector{level50, levelText(39, true), levelText(39, false)}) return false;
             clickPick(1);
-            if (seatLevelText(settings, seat, versus.watching) != netLevelText(51, true)) return false;
+            if (heldPick(1) != std::vector{level50, exText, lv1}) return false;
+            clickPick(-1);
             press(NAV_OK);
             if (versus.state == Versus::MatchEnd || versus.seatLog[seat].name != "lv51ex") return false;
+            for (const auto& [dir, text, name] : {std::tuple{-1, level50, "lv50"}, {1, exText, "lv51ex"}}) {
+                versus.state = Versus::MatchEnd;
+                clickPick(dir);
+                press(NAV_OK);
+                if (versus.state == Versus::MatchEnd || versus.seatLog[seat].name != name || picked() != text) return false;
+            }
+            // Against a person the AI cannot see future pairs.
+            if (seat == 1) {
+                enter(MENU_VS_AI);
+                versus.state = Versus::MatchEnd;
+                if (picked() != level51) return false;
+                for (const auto& [dir, text] : {std::pair{-1, level50}, {1, level51}, {1, lv1}, {-1, level51}}) {
+                    clickPick(dir);
+                    if (picked() != text) return false;
+                }
+            }
             versus.leave();
             report << "order seat " << seat + 1 << " ok\n";
         }
         // Failed load of the extra weight: falls back to Lv51, notifies on selection and start, not on unrelated rows.
         {
-            const auto savedTask = reading[2];
-            const bool savedAvail = lv50::farAvailable.load();
-            const bool savedFailed = lv50::farFailed.load();
+            auto& farTask = reading[lv50::FAR_WEIGHT - 50];
+            auto &available = lv50::farAvailable, &failed = lv50::farFailed;
+            auto& told = farFailureShown;
+            const std::wstring notice = ui::tr(L"Lv51Ex の代わりに Lv51 が");
+            lv50::forget(lv50::FAR_WEIGHT);
+            const auto file = dataDirectory / "lv50" / "net51ex.lbin", away = folder / "away.lbin";
+            std::filesystem::rename(file, away); // (read anew, as the level is chosen and a match begins, it fails again)
             std::promise<std::string> failPromise;
             failPromise.set_value("test missing far weight");
-            reading[2] = failPromise.get_future().share();
-            lv50::farAvailable = false;
-            lv50::farFailed = true;
-            farFailureShown = true;
+            farTask = failPromise.get_future().share();
+            available = false;
+            failed = true;
+            told = true;
             settings = Settings{};
             settings.aiPairs = 0;
             settingInside = false;
@@ -1292,8 +1698,8 @@ struct App {
             for (size_t i = 0; i < table.items.size() && table.items.at(settingIndex).key != "aiPairs"; ++i) press(NAV_DOWN);
             message.clear();
             press(NAV_RIGHT);
-            const bool selectNotified = message.find(L"Lv51Ex の代わりに Lv51") != std::wstring::npos;
-            const bool textReverted = seatLevelText(settings, 1) == netLevelText(51, false);
+            const bool selectNotified = message.find(notice) != std::wstring::npos;
+            const bool textReverted = seatLevelText(settings, 1) == netLevelText(51, true, true);
             // Changing an unrelated setting (volume) must not repeat the missing-weight notice.
             settingInside = false;
             settingSection = SEC_VIEW;
@@ -1305,18 +1711,233 @@ struct App {
             const bool noUnrelatedSpam = message.empty();
             message.clear();
             enter(MENU_WATCH);
-            const bool startNotified = message.find(L"Lv51Ex の代わりに Lv51") != std::wstring::npos;
+            const bool startNotified = message.find(notice) != std::wstring::npos;
             const bool fallbackSeated = versus.seatLog[1].name == "lv51";
             versus.leave();
-            reading[2] = savedTask;
-            lv50::farAvailable = savedAvail;
-            lv50::farFailed = savedFailed;
+            settings.aiPairs1 = 1;
+            message.clear();
+            enter(MENU_WATCH);
+            const bool bothFallback = versus.seatLog[0].name == "lv51" && versus.seatLog[1].name == "lv51" &&
+                                      message.find(notice) != std::wstring::npos;
+            versus.leave();
+            // A change of the other seat does not repeat it either; the seat that asks for the weights anew does.
+            settings = Settings{};
+            settings.aiPairs1 = 1;
+            settingInside = false, settingSection = SEC_AI, screen = Screen::Settings;
+            press(NAV_OK);
+            SettingsTable aiTable(settings);
+            for (size_t i = 0; i < aiTable.items.size() && aiTable.items.at(settingIndex).key != "aiLevel"; ++i) press(NAV_DOWN);
+            message.clear();
+            press(NAV_LEFT), press(NAV_RIGHT), press(NAV_LEFT);
+            bool otherSeat = message.empty() && seatNetLevel(settings, 1) == 50;
+            for (size_t i = 0; i < aiTable.items.size() && aiTable.items.at(settingIndex).key != "aiLevel1"; ++i) press(NAV_DOWN);
+            press(NAV_LEFT);
+            otherSeat = otherSeat && message.empty() && seatNetLevel(settings, 0) == 50;
+            press(NAV_RIGHT);
+            otherSeat = otherSeat && message.find(notice) != std::wstring::npos && seatEx(settings, 0);
+            // The failure as it turns out: told where a seat on the screen asks for the weights, and there alone.
+            const auto turnsOut = [&](Screen on, bool watching, int pairs) {
+                settings = Settings{};
+                settings.aiPairs = pairs;
+                screen = on, versus.watching = watching, told = false;
+                message.clear();
+                tellFarFailure();
+                return !message.empty();
+            };
+            const bool failureTold = turnsOut(Screen::Versus, true, 1) && turnsOut(Screen::Settings, false, 1) && !turnsOut(Screen::Versus, false, 1) &&
+                                     !turnsOut(Screen::Versus, true, 0) && !turnsOut(Screen::Settings, false, 0) && !turnsOut(Screen::Menu, false, 1);
+            // Known to have failed a moment before the task that read them is over: a match waits for it, and tells.
+            std::promise<std::string> late;
+            farTask = late.get_future().share();
+            told = false;
+            settings = Settings{};
+            settings.aiPairs = 1;
+            message.clear();
+            std::thread ending([&] { std::this_thread::sleep_for(std::chrono::milliseconds(200)), late.set_value("test missing far weight"); });
+            enter(MENU_WATCH);
+            const bool lateNotified = message.find(notice) != std::wstring::npos;
+            ending.join();
+            versus.leave();
+            // Against a person the AI of the other seat does not play: its weights are not waited for.
+            const auto savedLower = reading[0];
+            std::promise<std::string> lower;
+            reading[0] = lower.get_future().share();
+            settings = Settings{};
+            settings.aiEx1 = 2;
+            std::promise<void> entered;
+            std::thread reader([&] { entered.get_future().wait_for(std::chrono::seconds(60)), lower.set_value(""); }); // (were they waited for, the match would begin only then)
+            enter(MENU_VS_AI);
+            const bool notWaited = !netRead(50) && versus.seatLog[1].name == "lv51";
+            entered.set_value();
+            reader.join();
+            versus.leave();
+            reading[0] = savedLower;
+            report << "far failed lv51ex bothFallback=" << bothFallback << " otherSeat=" << otherSeat
+                   << " turnsOut=" << failureTold << " late=" << lateNotified
+                   << " unusedSeat=" << notWaited << std::endl;
+            std::filesystem::rename(away, file);
+            lv50::forget(lv50::FAR_WEIGHT), farTask = {}; // (read again where a seat asks for them)
             report << "far failed select=" << selectNotified << " revert=" << textReverted
                    << " nospam=" << noUnrelatedSpam << " start=" << startNotified << " seated=" << fallbackSeated << "\n";
-            if (!selectNotified || !textReverted || !noUnrelatedSpam || !startNotified || !fallbackSeated) return false;
+            if (!selectNotified || !textReverted || !noUnrelatedSpam || !startNotified || !fallbackSeated ||
+                !bothFallback || !otherSeat || !failureTold || !lateNotified || !notWaited) return false;
         }
-        // Unreadable future pairs during a Lv51Ex watch match: notifies on fallback and recovery, updates nametag and count.
+        // While the weights of a match are read the window goes on: the match waits, in the menu and after another match, can be
+        // taken back, and begins as soon as they are read.
+        for (const bool rematch : {false, true}) {
+            settings = Settings{};
+            screen = Screen::Menu;
+            if (rematch) {
+                enter(MENU_VS_AI);
+                versus.state = Versus::MatchEnd;
+                settings.aiEx = 2, versus.picked[1] = true; // (Lv50 chosen for the next match)
+            } else {
+                while (MENU_ITEMS[menuIndex] != MENU_VS_AI) press(NAV_DOWN);
+            }
+            auto& task = reading[rematch ? 0 : 1];
+            const auto read = task;
+            std::promise<std::string> slow;
+            task = slow.get_future().share();
+            const int index = menuIndex;
+            const auto stays = [&] {
+                for (int i = 0; i < 30; ++i) frame(i % 7 == 3 ? 1u << NAV_DOWN : 0);
+                return wanted == (rematch ? Wanted::Again : Wanted::FromMenu) && wantedName == (rematch ? L"Lv50" : L"Lv51") && menuIndex == index &&
+                       (rematch ? screen == Screen::Versus && versus.state == Versus::MatchEnd : screen == Screen::Menu);
+            };
+            frame(1u << NAV_OK);
+            bool good = stays();
+            message.clear();
+            frame(1u << NAV_BACK), frame(0);
+            good = good && wanted == Wanted::None && message == ui::tr(L"対戦の開始を取り消しました") &&
+                   (rematch ? screen == Screen::Versus && versus.state == Versus::MatchEnd : screen == Screen::Menu);
+            frame(1u << NAV_OK);
+            good = good && stays();
+            slow.set_value("");
+            frame(0);
+            good = good && wanted == Wanted::None && screen == Screen::Versus && versus.state == Versus::Ready && versus.seatLog[1].name == (rematch ? "lv50" : "lv51");
+            task = read;
+            versus.leave();
+            report << "a match waits for its weights, " << (rematch ? "after another " : "from the menu ") << good << std::endl;
+            if (!good) return false;
+        }
+        // Both seats use the same file. Report its failure once and retry on the next match.
         {
+            std::promise<std::string> missing;
+            missing.set_value("a");
+            reading[2] = missing.get_future().share();
+            lv50::farFailed = true;
+            settings = Settings{};
+            settings.aiPairs = settings.aiPairs1 = 1;
+            farFailureShown = false, screen = Screen::Settings;
+            message.clear();
+            tellFarFailure();
+            bool good = message == ui::tr(L"Lv51Ex の代わりに Lv51 が打ちます（a）");
+            message.clear();
+            tellFarFailure();
+            good = good && message.empty();
+            const auto anew = [&] { lv50::forget(lv50::FAR_WEIGHT), reading[2] = {}; };
+            report << "both missing " << good;
+            for (const bool broken : {false, true}) {
+                anew();
+                const auto file = dataDirectory / "lv50" / "net51ex.lbin", away = folder / "away.lbin";
+                std::filesystem::rename(file, away);
+                if (broken) std::ofstream(file, std::ios::binary) << "BADMAGIC12345678";
+                message.clear();
+                enter(MENU_WATCH);
+                const bool now = versus.seatLog[0].name == "lv51" && versus.seatLog[1].name == "lv51" &&
+                                 message.starts_with(ui::tr(L"Lv51Ex の代わりに Lv51 が打ちます（")) &&
+                                 (broken || message.find(file.filename().wstring()) != std::wstring::npos) &&
+                                 seatLevelText(settings, 0) == netLevelText(51, true, true) &&
+                                 seatLevelText(settings, 1) == netLevelText(51, true, true);
+                report << ", lv51ex" << (broken ? " broken " : " missing ") << now << " " << toUtf8(message);
+                good = good && now;
+                if (!broken) versus.leave();
+                std::filesystem::remove(file), std::filesystem::rename(away, file);
+                // The file is there again: the next match reads it, one from the menu and one after this, with nothing chosen anew.
+                message.clear();
+                if (broken) versus.state = Versus::MatchEnd, press(NAV_OK);
+                else enter(MENU_WATCH);
+                const bool again = versus.seatLog[0].name == "lv51ex" && versus.seatLog[1].name == "lv51ex" &&
+                                   versus.state != Versus::MatchEnd && message.empty();
+                report << " read anew " << again;
+                good = good && again;
+                versus.leave();
+            }
+            anew();
+            report << "\n";
+            if (!good) return false;
+            // The weights of a level: read anew as the level is chosen anew.
+            {
+                lv50::forget(50), reading[0] = {};
+                const auto file = dataDirectory / "lv50" / "net.lbin", away = folder / "away.lbin";
+                std::filesystem::rename(file, away);
+                settings = Settings{};
+                settings.aiEx = 2;
+                message.clear();
+                enter(MENU_VS_AI);
+                good = versus.seatLog[1].name == "lv39ex" && message.starts_with(ui::tr(L"Lv50 の代わりに Lv39Ex が打ちます（"));
+                versus.leave();
+                std::filesystem::rename(away, file);
+                settingInside = false, settingSection = SEC_AI, screen = Screen::Settings;
+                press(NAV_OK);
+                SettingsTable table(settings);
+                for (size_t i = 0; i < table.items.size() && table.items.at(settingIndex).key != "aiLevel"; ++i) press(NAV_DOWN);
+                good = good && !lv50::ready(50);
+                press(NAV_RIGHT);
+                good = good && seatNetLevel(settings, 1) == 51 && !lv50::ready(50);
+                press(NAV_LEFT);
+                good = good && seatNetLevel(settings, 1) == 50 && lv50::ready(50);
+                enter(MENU_VS_AI);
+                good = good && versus.seatLog[1].name == "lv50";
+                versus.leave();
+                report << "Lv50 read anew as it is chosen anew " << good << "\n";
+                if (!good) return false;
+            }
+            // The tables of the ways of the levels up to Lv39Ex: tried again as a match begins, from the menu and after another one, and as
+            // the mode of the real game is opened, where they were asked for.
+            if (std::filesystem::exists(shipped / "route-tables" / ai::route::FILE_NAME)) {
+                routesAsked = true;
+                enter(MENU_VS_AI);
+                good = !ai::route::anyLoaded();
+                std::filesystem::copy(shipped / "route-tables", dataDirectory / "route-tables");
+                enter(MENU_VS_AI);
+                good = good && ai::route::anyLoaded();
+                ai::route::unload();
+                versus.state = Versus::MatchEnd, press(NAV_OK);
+                good = good && versus.state == Versus::Ready && ai::route::anyLoaded();
+                versus.leave();
+#ifdef _WIN32
+                ai::route::unload();
+                enter(MENU_REAL_GAME);
+                good = good && screen == Screen::RealGame && ai::route::anyLoaded();
+                realLevelSettings.reset();
+#endif
+                routesAsked = false;
+                report << "the tables of the ways read anew " << good << "\n";
+                if (!good) return false;
+            }
+        }
+        // The weights of a level that was only passed: let go of as they are read to their end during a match, not while the levels are chosen after it.
+        {
+            settings = Settings{};
+            enter(MENU_WATCH);
+            const int passed = lv50::FAR_WEIGHT;
+            readNet(passed), reading[passed - 50].wait();
+            const auto state = versus.state;
+            versus.state = Versus::MatchEnd;
+            dropUnusedFarInPlay();
+            const bool chosen = lv50::ready(passed);
+            versus.state = state;
+            dropUnusedFarInPlay();
+            const bool good = chosen && !lv50::ready(passed) && !reading[passed - 50].valid();
+            versus.leave();
+            report << "passed weights let go of in a match " << good << "\n";
+            if (!good) return false;
+        }
+        // Unreadable future pairs during a watch match of Lv51Ex: notifies on fallback and recovery, updates nametag and count.
+        {
+            const std::wstring plain = L"Lv51", named = L"Lv51Ex";
+            const std::string own = "lv51", ex = "lv51ex";
             settings = Settings{};
             settings.aiLevel1 = 1;
             settings.aiEx1 = 0;
@@ -1327,7 +1948,7 @@ struct App {
             versus.timer = 0;
             // Let pair 0 spawn and be decided with full pairs visible.
             for (int f = 0; f < 120 && versus.game.round.player[1].phase != Phase::Control; ++f) updateVersus();
-            const bool startTagOk = versusShownAiName(1) == "lv51ex" && versusShownSeatName(1).find(L"Lv51Ex") != std::wstring::npos;
+            const bool startTagOk = versusShownAiName(1) == ex && versusShownSeatName(1).find(named) != std::wstring::npos;
             // Simulate future pairs becoming unreadable until the next pair is decided, then recovering.
             message.clear();
             versus.told[1].pairs = false;
@@ -1335,10 +1956,12 @@ struct App {
             const int startPair = versus.game.round.player[1].nextPair;
             for (int f = 0; f < 240 && versus.game.round.state == RoundState::Playing; ++f) {
                 updateVersus();
-                if (message.find(L"先の組を読み取れないため、Lv51 で打っています") != std::wstring::npos) fallbackNotified = true;
-                if (versus.farAway[1] && versusShownAiName(1) == "lv51" &&
+                if (message.find(ui::tr(L"先の組を読み取れないため、") + plain + ui::tr(L" で打っています")) !=
+                    std::wstring::npos)
+                    fallbackNotified = true;
+                if (versus.farAway[1] && versusShownAiName(1) == own &&
                     versusShownSeatName(1).find(L"Lv51Ex") == std::wstring::npos &&
-                    versusShownSeatName(1).find(L"Lv51") != std::wstring::npos) fallbackTagOk = true;
+                    versusShownSeatName(1).find(plain) != std::wstring::npos) fallbackTagOk = true;
                 if (fallbackNotified && versus.game.round.player[1].nextPair > startPair) break;
             }
             message.clear();
@@ -1346,30 +1969,33 @@ struct App {
             bool recoveredNotified = false, recoveredTagOk = false;
             for (int f = 0; f < 30 && versus.game.round.state == RoundState::Playing; ++f) {
                 updateVersus();
-                if (message.find(L"Lv51Ex に戻りました") != std::wstring::npos) recoveredNotified = true;
-                if (!versus.farAway[1] && versusShownAiName(1) == "lv51ex" &&
-                    versusShownSeatName(1).find(L"Lv51Ex") != std::wstring::npos) recoveredTagOk = true;
+                if (message.find(ui::format(L"{0} に戻りました", {named})) != std::wstring::npos) recoveredNotified = true;
+                if (!versus.farAway[1] && versusShownAiName(1) == ex &&
+                    versusShownSeatName(1).find(named) != std::wstring::npos) recoveredTagOk = true;
                 if (recoveredNotified && recoveredTagOk) break;
             }
             judgeThinking();
-            const bool countOk = versus.farAwayRound >= 1 && versus.farAwayMatch >= 1;
+            const bool countOk = versus.farAwayRound[1] >= 1 && versus.farAwayMatch[1] >= 1 && !versus.farAwayMatch[0];
             versus.leave();
             // Real-game fallback and recovery notices (unreadable and weight-pending paths).
             realFarAway = false;
             message.clear();
-            syncRealGameFar(true);
-            const bool realUnreadable = message == L"先の組を読み取れないため、Lv51 で打っています";
+            syncRealGameFar(true, false);
+            const bool realUnreadable = message == ui::tr(L"先の組を読み取れないため、") + plain + ui::tr(L" で打っています");
             message.clear();
-            syncRealGameFar(false);
-            const bool realRecovered = message == L"Lv51Ex に戻りました";
-            const bool savedAvail = lv50::farAvailable.load();
-            lv50::farAvailable = false;
+            syncRealGameFar(false, false); // (the next round before its first pair, or Lv39Ex plays: not back yet)
+            const bool realWaits = message.empty();
+            syncRealGameFar(false, true);
+            const bool realRecovered = realWaits && message == ui::format(L"{0} に戻りました", {named});
+            auto& available = lv50::farAvailable;
+            const bool savedAvail = available.load();
+            available = false;
             message.clear();
-            syncRealGameFar(true);
-            const bool realPending = message == L"Lv51Ex を準備しているため、Lv51 で打っています";
-            lv50::farAvailable = savedAvail;
-            syncRealGameFar(false);
-            report << "watch far startTag=" << startTagOk << " fallback=" << fallbackNotified << " tag=" << fallbackTagOk
+            syncRealGameFar(true, false);
+            const bool realPending = message == named + ui::tr(L" を準備しているため、") + plain + ui::tr(L" で打っています");
+            available = savedAvail;
+            syncRealGameFar(false, true);
+            report << "watch far " << ex << " startTag=" << startTagOk << " fallback=" << fallbackNotified << " tag=" << fallbackTagOk
                    << " recovered=" << recoveredNotified << " rtag=" << recoveredTagOk << " count=" << countOk
                    << " real=" << (realUnreadable && realRecovered && realPending) << "\n";
             if (!startTagOk || !fallbackNotified || !fallbackTagOk || !recoveredNotified || !recoveredTagOk || !countOk ||
@@ -1403,6 +2029,7 @@ struct App {
         if (realGame.playedLevel() != 1 || realGame.cancels()) return false;
         report << "real game Lv1 from settings\n";
         // The mode of the real game too: the level of the settings, and the one stepped to on its row, is the seat made.
+        readNet(lv50::FAR_WEIGHT), reading[lv50::FAR_WEIGHT - 50].wait();
         for (int level : {51, 50}) for (int stepped : {0, 1}) {
             settings = Settings{};
             realLevelSettings.reset(); // Each case begins with a fresh launch.
@@ -1419,7 +2046,7 @@ struct App {
             realGame.change(1);
             const auto listed = newNetSeat();
             const auto* more = dynamic_cast<const realgame::RealSeat14*>(listed.get());
-            if (!more || more->netLevel != level || more->farWeight != (level == 51)) return false;
+            if (!more || more->netLevel != level || real->farWeight || more->farWeight != (level == 51)) return false;
             realGame.change(1);
             realGame.row = RealGameMode::ROW_LEVEL;
             if (netLevelColor(realGame.playedLevel()) != netLevelColor(50)) return false;
@@ -1437,64 +2064,137 @@ struct App {
         }
         // Real-game level row order independence and failed-load notification without unrelated-row spam.
         {
-            const auto realLabel = [&]() {
-                const bool ai = isNetLevel(realGame.playedLevel());
-                const bool farNet = realGame.playedLevel() == 51 && realGame.listedPairs && !lv50::farFailed;
-                return ai ? std::wstring(netLevelText(realGame.playedLevel(), farNet))
-                          : levelText(realGame.shownLevel(), realGame.cancels(), realGame.style != 0);
-            };
+            const auto realLabel = [&] { return realLevelText(); };
             settings = Settings{};
             realLevelSettings.reset();
             screen = Screen::Menu;
             enter(MENU_REAL_GAME);
             realGame.autoRead = false;
+            const std::wstring level50 = netLevelText(50), level51 = netLevelText(51), exText = netLevelText(51, true);
+            const auto steps = [&](RealGameMode::Row row, std::initializer_list<std::pair<Nav, std::wstring>> wanted) {
+                realGame.row = row;
+                for (const auto& [key, text] : wanted) {
+                    press(key);
+                    if (realLabel() != text) return false;
+                }
+                return true;
+            };
             // Order 1: Lv51 -> listed ON -> OFF.
-            if (realLabel() != netLevelText(51, false)) return false;
-            realGame.row = RealGameMode::ROW_LISTED;
-            press(NAV_RIGHT);
-            if (realLabel() != netLevelText(51, true)) return false;
-            press(NAV_LEFT);
-            if (realLabel() != netLevelText(51, false)) return false;
-            // Order 2 & 3: listed ON -> Lv50 -> Lv51Ex.
-            realGame.row = RealGameMode::ROW_LEVEL;
-            press(NAV_LEFT);
-            realGame.row = RealGameMode::ROW_LISTED;
-            press(NAV_RIGHT);
-            if (realLabel() != netLevelText(50)) return false;
-            realGame.row = RealGameMode::ROW_LEVEL;
-            press(NAV_RIGHT);
-            if (realLabel() != netLevelText(51, true)) return false;
+            if (realLabel() != level51 ||
+                !steps(RealGameMode::ROW_LISTED, {{NAV_RIGHT, exText}, {NAV_LEFT, level51}})) return false;
+            // Order 2 & 3: Lv50 -> listed ON -> Lv51Ex, Lv1, and back.
+            if (!steps(RealGameMode::ROW_LEVEL, {{NAV_LEFT, level50}}) || !steps(RealGameMode::ROW_LISTED, {{NAV_RIGHT, level50}}) ||
+                !steps(RealGameMode::ROW_LEVEL, {{NAV_RIGHT, exText}, {NAV_RIGHT, levelText(1)},
+                                                 {NAV_LEFT, exText}, {NAV_LEFT, level50}, {NAV_RIGHT, exText}}))
+                return false;
+            if (!steps(RealGameMode::ROW_LISTED, {{NAV_RIGHT, level51}, {NAV_RIGHT, exText}})) return false;
+            press(NAV_BACK);
+            enter(MENU_REAL_GAME);
+            realGame.autoRead = false;
+            if (realLabel() != level51 ||
+                !steps(RealGameMode::ROW_LISTED, {{NAV_RIGHT, exText}, {NAV_RIGHT, level51}}) ||
+                !steps(RealGameMode::ROW_LEVEL, {{NAV_LEFT, level50}, {NAV_RIGHT, level51}}) ||
+                !steps(RealGameMode::ROW_LISTED, {{NAV_RIGHT, exText}})) return false;
             // Order 4: cancel OFF -> Lv39 -> cancel ON -> Lv51Ex.
-            realGame.row = RealGameMode::ROW_SOURCE;
-            realGame.source = RealGameMode::SOURCE_FIRST;
-            if (realLabel() != levelText(39, false)) return false;
-            realGame.source = RealGameMode::SOURCE_FIRST_CANCEL;
-            if (realLabel() != netLevelText(51, true)) return false;
+            {
+                realGame.row = RealGameMode::ROW_SOURCE;
+                realGame.source = RealGameMode::SOURCE_FIRST;
+                if (realLabel() != levelText(39, false)) return false;
+                realGame.source = RealGameMode::SOURCE_FIRST_CANCEL;
+                if (realLabel() != exText) return false;
+            }
+            press(NAV_BACK);
+            enter(MENU_REAL_GAME);
+            realGame.autoRead = false;
+            if (realLabel() != level51 || !steps(RealGameMode::ROW_LISTED, {{NAV_RIGHT, exText}})) return false;
             // Failed extra-weight load: reverts label, notifies on relevant row, not on ROW_PRESS.
-            const auto savedTask = reading[2];
-            const bool savedAvail = lv50::farAvailable.load();
-            const bool savedFailed = lv50::farFailed.load();
-            std::promise<std::string> failPromise;
-            failPromise.set_value("test missing far weight");
-            reading[2] = failPromise.get_future().share();
-            lv50::farAvailable = false;
-            lv50::farFailed = true;
-            farFailureShown = true;
-            if (realLabel() != netLevelText(51, false)) return false;
-            realGame.listedPairs = false;
+            {
+                realGame.selectedNet = 51;
+                auto& farTask = reading[lv50::FAR_WEIGHT - 50];
+                auto &available = lv50::farAvailable, &failed = lv50::farFailed;
+                const bool wasRead = farTask.valid();
+                const auto file = dataDirectory / "lv50" / "net51ex.lbin", away = folder / "away.lbin";
+                std::filesystem::rename(file, away); // (read anew, as it is chosen, it fails again)
+                std::promise<std::string> failPromise;
+                failPromise.set_value("test missing far weight");
+                farTask = failPromise.get_future().share();
+                available = false;
+                failed = true;
+                farFailureShown = true;
+                if (realLabel() != netLevelText(51, true, true)) return false;
+                realGame.listedPairs = false;
+                realGame.row = RealGameMode::ROW_LISTED;
+                message.clear();
+                press(NAV_RIGHT);
+                const bool realSelectNotified = message.find(ui::tr(L"Lv51Ex の代わりに Lv51 ")) != std::wstring::npos;
+                realGame.row = RealGameMode::ROW_PRESS;
+                message.clear();
+                press(NAV_RIGHT);
+                const bool realNoSpam = message.empty();
+                // The pairs it was not told are those of Lv51Ex alone: not those of Lv51, which plays as its weights could not be read.
+                realgame::PrimaryDrive14::Status seat;
+                seat.canUseFar = true, seat.farFallbackPairs = 3;
+                bool lostOk = realFarLost(seat).empty();
+                failed = false;
+                lostOk = lostOk && realFarLost(seat) == farLostText(3);
+                realGame.listedPairs = false;
+                lostOk = lostOk && realFarLost(seat).empty();
+                realGame.listedPairs = true;
+                seat.canUseFar = false;
+                lostOk = lostOk && realFarLost(seat).empty();
+                seat.canUseFar = true, realGame.selectedNet = 50;
+                lostOk = lostOk && realFarLost(seat).empty();
+                std::filesystem::rename(away, file);
+                lv50::forget(lv50::FAR_WEIGHT), farTask = {};
+                if (wasRead) readNet(lv50::FAR_WEIGHT), farTask.wait();
+                report << "real game order & fail lv51ex select=" << realSelectNotified
+                       << " nospam=" << realNoSpam << " lost=" << lostOk << "\n";
+                if (!realSelectNotified || !realNoSpam || !lostOk) return false;
+            }
+            // The screen alone is read: neither Lv51 nor Lv51Ex can play so, and no weights are read for them.
+            std::shared_future<std::string> keep[lv50::WEIGHTS.size()];
+            for (size_t i = 0; i < std::size(keep); ++i) keep[i] = std::exchange(reading[i], {});
+            settings = Settings{};
+            realLevelSettings.reset();
+            screen = Screen::Menu;
+            realGame.source = RealGameMode::SOURCE_SCREEN;
+            enter(MENU_REAL_GAME);
+            realGame.autoRead = false;
             realGame.row = RealGameMode::ROW_LISTED;
-            message.clear();
             press(NAV_RIGHT);
-            const bool realSelectNotified = message.find(L"Lv51Ex の代わりに Lv51") != std::wstring::npos;
-            realGame.row = RealGameMode::ROW_PRESS;
-            message.clear();
-            press(NAV_RIGHT);
-            const bool realNoSpam = message.empty();
-            reading[2] = savedTask;
-            lv50::farAvailable = savedAvail;
-            lv50::farFailed = savedFailed;
-            report << "real game order & fail select=" << realSelectNotified << " nospam=" << realNoSpam << "\n";
-            if (!realSelectNotified || !realNoSpam) return false;
+            bool screenOnly = realGame.playedLevel() == 51 && realGame.listedPairs && realLabel() == netLevelText(51) && realGameNetReady();
+            for (const auto& task : reading) screenOnly = screenOnly && !task.valid();
+            realGame.row = RealGameMode::ROW_SOURCE;
+            press(NAV_LEFT); // (by the memory again: now they are read)
+            screenOnly = screenOnly && realGame.source == RealGameMode::SOURCE_FIRST_CANCEL && realLabel() == exText &&
+                         !reading[0].valid() && reading[1].valid() && reading[2].valid();
+            for (size_t i = 0; i < std::size(keep); ++i) {
+                if (reading[i].valid()) reading[i].wait();
+                reading[i] = keep[i];
+            }
+            report << "real game by the pictures: no weights " << screenOnly << "\n";
+            if (!screenOnly) return false;
+            // The weights of a level that was only passed are let go of once the seat of the level chosen plays; those chosen stay, the pairs to come being read or not.
+            const auto load = [&] { readNet(lv50::FAR_WEIGHT), reading[lv50::FAR_WEIGHT - 50].wait(); };
+            const auto kept = [&] { dropUnusedFarInPlay(); return lv50::ready(lv50::FAR_WEIGHT); };
+            load();
+            settings = Settings{};
+            realGame.selectedNet = 51, realGame.listedPairs = false;
+            bool letGo = screen == Screen::RealGame && realChosenEx() && kept();
+            realGame.playing = realGame.primaryPlaying = true;
+            letGo = letGo && kept();
+            realGame.primaryPlaying = false;
+            letGo = letGo && kept();
+            realGame.listedPairs = true;
+            letGo = letGo && kept();
+            realGame.selectedNet = 50, settings.aiPairs1 = 1;
+            letGo = letGo && kept();
+            settings = Settings{};
+            letGo = letGo && !kept();
+            realGame.playing = false, realGame.selectedNet = 51;
+            load();
+            report << "real game: passed weights let go of " << letGo << "\n";
+            if (!letGo) return false;
         }
 #endif
         return bool(report.flush());
@@ -1537,18 +2237,18 @@ struct App {
     // The AI begins to play 2P of the real game: as in a match against it, its search and its thinking as the settings
     // say (ai/level.h). (It waits for the pairs of 2P: in the menus nothing is pressed but what they need.) Playing
     // already, the AI of the level and style now chosen takes over from the next pair on.
-#if JURAIC_NET_SEAT
+#if JURAIC_NET_SEAT && JURAIC_REALGAME_MEMORY
     std::unique_ptr<ai::Agent> newNetSeat() {
         auto& m = realGame;
         const int level = m.playedLevel();
         if (!isNetLevel(level)) return {};
         const auto& task = reading[level - 50];
-        const auto name = "Lv" + std::to_string(level) + (level == 51 && m.listedPairs && lv50::farAvailable ? "Ex" : "");
-        const bool ready = netRead(level);
-        std::string reason = ready ? task.get() : name + " の準備中です";
-        if (reason.empty() && !m.sourceFirst()) reason = "メモリ読み取りの時だけ使えます";
+        const bool ex = realEx();
+        const auto name = ex && lv50::farAvailable ? "Lv51Ex" : "Lv" + std::to_string(level);
+        std::string reason = !m.sourceFirst() ? "メモリ読み取りの時だけ使えます" : netRead(level) ? task.get() : name + " の準備中です";
         if (reason.empty()) {
-            if (auto seat = realgame::makeNetSeat14(reason, level, level == 51 && m.listedPairs)) {
+            lv50::fireLost = settings.aiFireLost != 0;
+            if (auto seat = realgame::makeNetSeat14(reason, level, ex)) {
                 m.note("席　" + name + "　設定 " + realgame::netSeatSettings14(level));
                 return seat;
             }
@@ -1563,17 +2263,18 @@ struct App {
     bool netAfterRound = false; // (a level of the net chosen while the AI plays: it plays from the next round on)
     void startRealGameAI() {
         RealGameMode& m = realGame;
-#if JURAIC_NET_SEAT
-        if (const int level = m.playedLevel(); !m.playing && isNetLevel(level) && m.reading == RealGameMode::Reading::On) {
+#if JURAIC_NET_SEAT && JURAIC_REALGAME_MEMORY
+        if (const int level = realNetLevel(); !m.playing && level && m.reading == RealGameMode::Reading::On) {
             readNet(level);
-            if (level == 51 && m.listedPairs) {
+            const bool ex = realEx();
+            if (ex) {
                 readNet(lv50::FAR_WEIGHT);
                 tellFarMissing();
             }
-            if (!netRead(level) || (level == 51 && m.listedPairs && !netRead(lv50::FAR_WEIGHT))) {
+            if (!realGameNetReady()) {
                 netStartWanted = true;
-                const bool farNet = level == 51 && m.listedPairs && !lv50::farFailed;
-                return say(L"Lv" + std::to_wstring(level) + (farNet ? L"Ex" : L"") + L" を準備しています", level);
+            return say(ui::format(L"{0} を準備しています",
+                                   {exShown(ex) ? L"Lv51Ex" : L"Lv" + std::to_wstring(level)}), level);
             }
         }
 #endif
@@ -1583,7 +2284,9 @@ struct App {
         // (with the settings the mode lays over the AI's: none unless it has some)
         ai::Params tried;
         std::string wrong;
-        if (!realgame::overlayParams(tried, m.aiSettings, wrong)) return say(L"実機モードの AI の設定が読めません: " + std::wstring(wrong.begin(), wrong.end()));
+        if (!realgame::overlayParams(tried, m.aiSettings, wrong))
+            return say(
+                ui::format(L"実機モードの AI の設定が読めません: {0}", {std::wstring(wrong.begin(), wrong.end())}));
         {
             // (the settings laid over keep their values over those of the level: ai/agents.h configuredParams)
             std::string lines(m.aiSettings);
@@ -1614,12 +2317,14 @@ struct App {
             seatRealAgent(spare);
         }
 #endif
-#if JURAIC_NET_SEAT
+        realgame::Driver::measure({made.agent[m.seat].get(), spare.agent[m.seat].get()}, m.seat);
+#if JURAIC_NET_SEAT && JURAIC_REALGAME_MEMORY
         // 対局中の変更では、次の組から選んだレベルの担当に戻す。
         auto netSeat = m.playing ? nullptr : newNetSeat();
         if (m.playing) return m.replaceAgent(std::move(made.agent[m.seat]), std::move(spare.agent[m.seat]),
                                              std::move(netSeat));
 #else
+        std::unique_ptr<ai::Agent> netSeat;
         if (m.playing) return m.replaceAgent(std::move(made.agent[m.seat]), std::move(spare.agent[m.seat]));
 #endif
         std::wstring error;
@@ -1681,7 +2386,7 @@ struct App {
 #endif
             m.notTheGame = m.capture.window();
             m.stopReading("no picture of the real game in the window");
-            say(L"読み取り中のウィンドウに実機の画面が見つからないため、別のウィンドウを検索します");
+            say(ui::tr(L"読み取り中のウィンドウに実機の画面が見つからないため、別のウィンドウを検索します"));
         }
     }
     // Only the window of the real game's build is read, with or without the memory read: looked for twice a second until
@@ -1717,7 +2422,9 @@ struct App {
             m.userSelectedWindow=userSelected;
             m.windowWatchNoted=false;
 #endif
-            say(!m.padError.empty() ? m.padError : m.recordError.empty() ? L"実機のウィンドウの読み取りを開始しました" : m.recordError);
+            say(!m.padError.empty()     ? m.padError
+                : m.recordError.empty() ? ui::tr(L"実機のウィンドウの読み取りを開始しました")
+                                        : m.recordError);
             // (from the menus on: 2P is picked there by its pad, and the AI plays the pairs of 2P when they come)
             if (m.padError.empty()) startRealGameAI();
         } else {
@@ -1768,6 +2475,7 @@ struct App {
         if (change) {
             SettingItem& item = table.items[size_t(settingIndex)];
             int& v = item.value(settings);
+            const SeatNets before = seatNets();
             // (past either end the value comes in again at the other: Lv 36 → Lv 1; the levels of the AI step by their
             //  own rule, SettingItem::change)
             if (item.change) item.change(settings, change);
@@ -1775,10 +2483,13 @@ struct App {
             if (v > item.high) v = item.low;
             else if (v < item.low) v = item.high;
             table.apply(settings);
-            readLv50IfChosen();
-            const bool farRelevant = item.key == "aiLevel" || item.key == "aiLevel1" || item.key == "aiPairs" || item.key == "aiPairs1" || item.key == "cancel";
-            if (farRelevant && lv50::farFailed && ((seatNetLevel(settings, 0) == 51 && settings.aiPairs1) ||
-                                                   (seatNetLevel(settings, 1) == 51 && settings.aiPairs))) tellFarMissing();
+            if (item.key == "language") {
+                useLanguage(settings.language);
+                messageTimer = 0;
+                message.clear();
+            }
+            readChanged(before);
+            tellFarChanged(before.ex);
             audio.setVolume(settings.volume);
             mediaChanged();
             if (heard) audio.play(SND_ROTATE);
@@ -1864,17 +2575,19 @@ struct App {
         const unsigned fresh = held & ~tokoHeld;
         tokoHeld = held;
         if (fresh >> ACT_UNDO & 1) toko.undo(), audio.play(SND_SELECT);
-        if (fresh >> ACT_RETRY & 1) toko.start(settings), say(L"同じツモでやり直します");
+        if (fresh >> ACT_RETRY & 1) toko.start(settings), say(ui::tr(L"同じツモでやり直します"));
         if (fresh >> ACT_NEW & 1) {
             toko.seed = newSeed();
             toko.start(settings);
-            say(L"新しいツモで開始しました");
+            say(ui::tr(L"新しいツモで開始しました"));
         }
         if (pressed('O')) {
             std::filesystem::path path;
-            if (openDialog(L"盤面\0*.jfchain;*.jfboard;*.txt\0すべてのファイル\0*.*\0", {}, path) && loadBoardFile(path)) toko.start(settings);
+            if (openDialog(ui::tr(L"盤面\0*.jfchain;*.jfboard;*.txt\0すべてのファイル\0*.*\0"), {}, path) &&
+                loadBoardFile(path))
+                toko.start(settings);
         }
-        if (pressed('E') && toko.hasBoard) toko.hasBoard = false, toko.start(settings), say(L"空の盤面に戻しました");
+        if (pressed('E') && toko.hasBoard) toko.hasBoard = false, toko.start(settings), say(ui::tr(L"空の盤面に戻しました"));
         if (pressed('C') && ctrl) copySeed();
         if (pressed('V') && ctrl) pasteSeed();
         if (pressed(VK_F5)) saveTokoReplay();
@@ -1907,6 +2620,7 @@ struct App {
             // (the buttons of the people are not taken in the countdown, but one let go in it counts once pressed again)
             for (int i = 0; i < 2; ++i)
                 if (!v.agent[i]) heldAtStart[i].watch(heldButtons(actionsOf(v.device[i], input, pads, focused), upHeld(v.device[i], pads, focused), settings.quickDrop != 0));
+            v.countdown();
             if (--v.timer <= 0) v.state = Versus::Play;
             beat(v.timer + v.game.round.timing.firstSpawn + 1); // (the frames of the countdown left, then the round's)
             return;
@@ -1924,7 +2638,9 @@ struct App {
                     v.state = Versus::MatchEnd;
                     v.keepNotes();
                     const std::filesystem::path path = replayPath(L"versus");
-                    say(saveReplay(path, v.replay) ? L"リプレイを保存しました: replays\\" + path.stem().wstring() : L"リプレイを保存できませんでした");
+                    say(saveReplay(path, v.replay)
+                            ? ui::format(L"リプレイを保存しました: replays\\{0}", {path.stem().wstring()})
+                            : ui::tr(L"リプレイを保存できませんでした"));
                 } else {
                     v.state = Versus::SetEnd, v.timer = 150;
                 }
@@ -1954,23 +2670,47 @@ struct App {
             } else pickHeld = 0;
             if (pick >= 0) {
                 const int seat = pick / 2;
+                const SeatNets before = seatNets();
                 stepAiLevel(settings, seat, pick % 2 ? 1 : -1);
-                readLv50IfChosen(v.watching);
-                if (v.watching && seatNetLevel(settings, seat) == 51 && (seat ? settings.aiPairs : settings.aiPairs1)) tellFarMissing();
+                readChanged(before, v.watching);
+                if (v.watching) tellFarChanged(before.ex);
                 v.picked[seat] = true;
                 if (heard) audio.play(SND_ROTATE);
             }
-            const bool again = nav(NAV_OK) | start;
+            bool again = nav(NAV_OK) | start;
+            if (wanted == Wanted::Again) { // (the weights of an AI chosen just now are being read)
+                if (back) {
+                    wanted = Wanted::None;
+                    audio.play(SND_SELECT);
+                    return say(ui::tr(L"対戦の開始を取り消しました"));
+                }
+                again = true;
+            }
+            // (an AI whose weights could not be read for the match before: tried anew, and the seat with them)
+            for (int i = v.watching ? 0 : 1; again && i < 2; ++i) {
+                const int level = seatNetLevel(settings, i);
+                const bool ex = v.watching && seatEx(settings, i);
+                if (v.agent[i] && ((level && netFailed(level)) || (ex && netFailed(lv50::FAR_WEIGHT))))
+                    v.picked[i] = true;
+            }
+            if (again && (v.picked[0] || v.picked[1])) {
+                if (!matchReady(v.watching, wanted == Wanted::None)) {
+                    wanted = Wanted::Again;
+                    return;
+                }
+            } else if (again) {
+                readRoutesAnew();
+            }
+            wanted = Wanted::None;
             if ((again || back) && (v.picked[0] || v.picked[1])) {
                 saveAll();
-                if (again) awaitLv50(v.watching);
                 for (int i = 0; i < 2; ++i) {
                     if (v.picked[i] && again) v.seat(i, aiOfLevel(i ? settings.aiLevel : settings.aiLevel1, i ? settings.aiStyle : settings.aiStyle1), settings);
                     v.picked[i] = false;
                 }
                 if (again) tellLv50Missing();
             }
-            if (again) v.startMatch(settings, newSeed()), beginGame();
+            if (again) v.startMatch(settings, selfTest ? 4242 : newSeed()), beginGame();
             if (back) screen = Screen::Menu;
             return;
         }
@@ -1984,11 +2724,13 @@ struct App {
         for (int i = 0; i < 2; ++i) sounds(e[i], v.game.round.player[i]);
         for (int i = 0; i < 2; ++i) {
             const bool away = lv50::replaced(v.agent[i].get());
-            if (away && !v.lv50Away[i]) say(v.agentName[i] + L" が答えを出せないため、このラウンドの残りは Lv39Ex が打ちます", seatNetLevel(settings, i));
+            if (away && !v.lv50Away[i])
+                say(ui::format(L"{0} が答えを出せないため、このラウンドの残りは Lv39Ex が打ちます", {v.agentName[i]}),
+                    seatNetLevel(settings, i));
             v.lv50Away[i] = away;
             const bool farOut = !away && lv50::farFallenBack(v.agent[i].get());
-            if (farOut && !v.farAway[i]) say(L"先の組を読み取れないため、Lv51 で打っています", 51);
-            else if (!farOut && v.farAway[i] && !away) say(L"Lv51Ex に戻りました", 51);
+            if (farOut && !v.farAway[i]) say(ui::tr(L"先の組を読み取れないため、Lv51 で打っています"), 51);
+            else if (!farOut && v.farAway[i] && !away) say(ui::format(L"{0} に戻りました", {L"Lv51Ex"}), 51);
             v.farAway[i] = farOut;
         }
         if (v.game.round.state != RoundState::Playing) {
@@ -2006,9 +2748,8 @@ struct App {
     void judgeThinking() {
         Versus& v = versus;
         v.weak = false;
-        v.farAwayRound = 0;
         for (int i = 0; i < 2; ++i) {
-            v.farAwayRound += lv50::takeFarFallbackPairs(v.agent[i].get());
+            v.farAwayMatch[i] += v.farAwayRound[i] = lv50::takeFarFallbackPairs(v.agent[i].get());
             if (lv50::shortOfTime(v.agent[i].get())) v.weak = true;
             const ai::X3Agent* x3 = dynamic_cast<const ai::X3Agent*>(v.agent[i].get());
             if (!x3 || !x3->thinkCount || x3->budgetMs() <= 0) continue; // (not in a self-test, which plays without the clock)
@@ -2019,7 +2760,6 @@ struct App {
             for (int k = 0; k < 5; ++k) round[k] = now[k] - v.logged[i][k], v.logged[i][k] = now[k];
             if (round[0] >= 5 && ((round[1] + round[2]) * 5 >= round[0] || round[3] * 2 >= round[0] || round[4] >= round[0])) v.weak = true;
         }
-        v.farAwayMatch += v.farAwayRound;
     }
     // Each AI seat has a previous button, a value (click to advance), and a next button.
     RectF pickBox(int seat, int k) const {
@@ -2047,7 +2787,7 @@ struct App {
             // (a port from 1 to 65535; otherwise the one before is kept)
             const int port = netPortText.empty() || netPortText.size() > 5 ? 0 : std::stoi(netPortText);
             if (port >= 1 && port <= 65535) netPort = port;
-            else say(L"ポートは 1 から 65535 までの数で入れてください（" + std::to_wstring(netPort) + L" のままです）");
+            else say(ui::format(L"ポートは 1 から 65535 までの数で入れてください（{0} のままです）", {std::to_wstring(netPort)}));
         }
         forgetKeys();
         saveAll();
@@ -2089,7 +2829,9 @@ struct App {
         auto line = std::make_unique<UdpLine>();
         if (lobbyIndex == 2) {
             if (!line->listen(netPort)) {
-                say(L"ポート " + std::to_wstring(netPort) + L" で待ち受けられませんでした（ほかのソフトが使っているか、Windows が予約しているかもしれません）");
+                say(ui::format(
+                    L"ポート {0} で待ち受けられませんでした（ほかのソフトが使っているか、Windows が予約しているかもしれません）",
+                    {std::to_wstring(netPort)}));
                 return;
             }
             ownAddressList = ownAddresses();
@@ -2104,7 +2846,7 @@ struct App {
             int port = netPort;
             splitAddress(toUtf8(netAddress), host, port);
             if (host.empty() || !line->call(host, port)) {
-                say(host.empty() ? L"相手のアドレスを入れてください" : L"そのアドレスは見つかりませんでした");
+                say(host.empty() ? ui::tr(L"相手のアドレスを入れてください") : ui::tr(L"そのアドレスは見つかりませんでした"));
                 return;
             }
             net.join(std::move(line), settings, toUtf8(netName));
@@ -2145,7 +2887,9 @@ struct App {
         if (net.matchEnded) {
             net.matchEnded = false;
             const std::filesystem::path path = replayPath(L"net");
-            say(saveReplay(path, net.replay) ? L"リプレイを保存しました: replays\\" + path.stem().wstring() : L"リプレイを保存できませんでした");
+            say(saveReplay(path, net.replay)
+                    ? ui::format(L"リプレイを保存しました: replays\\{0}", {path.stem().wstring()})
+                    : ui::tr(L"リプレイを保存できませんでした"));
         }
     }
     // ---- Juraic Arena ----
@@ -2192,8 +2936,9 @@ struct App {
         std::string host;
         int port = ARENA_DEFAULT_PORT;
         splitAddress(toUtf8(arenaServer), host, port);
-        if (host.empty()) return say(L"サーバーのアドレスを入れてください");
-        if (arenaIndex == 3 && (arenaName.empty() || arenaToken.empty())) return say(L"名前とトークンを入れてください（対戦場の運営者が登録したもの）");
+        if (host.empty()) return say(ui::tr(L"サーバーのアドレスを入れてください"));
+        if (arenaIndex == 3 && (arenaName.empty() || arenaToken.empty()))
+            return say(ui::tr(L"名前とトークンを入れてください（対戦場の運営者が登録したもの）"));
         // (no server is told on the screen of the arena: ArenaPlay::Over)
         if (arenaIndex == 3) arena.play(host, port, toUtf8(arenaName), toUtf8(arenaToken));
         else arena.watch(host, port);
@@ -2238,32 +2983,42 @@ struct App {
             screen = Screen::Menu;
             return;
         }
-        if (pressed(VK_SPACE) | nav(NAV_OK)) w.paused = !w.paused;
+        // (while it is stopped: a frame back or on, and after HELD_WAIT frames one after another)
+        const bool left = heldStep(NAV_LEFT, 2, 1), right = heldStep(NAV_RIGHT, 2, 1);
+        const bool toggle = pressed(VK_SPACE) | nav(NAV_OK);
+        if (toggle) w.paused = !w.paused, dirHeld[NAV_LEFT] = dirHeld[NAV_RIGHT] = 0;
         if (pressed('R')) w.restart();
         if (pressed('H')) viewerHelp = !viewerHelp;
-        if (w.paused || w.finished) return;
-        const int speed = down(VK_RIGHT) || (navHeld >> NAV_RIGHT & 1) ? 4 : 1;
-        for (int i = 0; i < speed && !w.finished; ++i) {
-            const RoundLog& log = w.replay.rounds[w.round];
+        // One frame on. rest: a round that is over stays for its time first.
+        const auto on = [&](bool rest, bool heard) {
             if (w.played()) {
-                if (w.round + 1 >= w.replay.rounds.size()) w.finished = true;
-                else if (w.rested()) w.nextRound();
-                continue;
+                if (w.round + 1 >= w.replay.rounds.size()) {
+                    if (const auto* notice = w.finish()) say(notice);
+                } else if (!rest || w.rested()) w.nextRound();
+                return;
             }
-            const uint8_t buttons[2] = {uint8_t(log.frames[w.frame] & 255), uint8_t(log.frames[w.frame] >> 8)};
-            ++w.frame;
             PlayerEvents e[2];
-            w.game.step(buttons, e);
-            w.countRound();
-            if (speed == 1)
-                for (int p = 0; p < w.replay.players; ++p) sounds(e[p], w.game.round.player[p]);
+            w.step(e);
+            for (int p = 0; heard && p < w.replay.players; ++p) sounds(e[p], w.game.round.player[p]);
+        };
+        const bool undo = pressed(input.replayUndo(LAYOUT_KEYS1)) | nav(NAV_UNDO);
+        if (toggle && w.paused) return;
+        if (undo && !toggle) {
+            if (w.backPair(navDown(NAV_RIGHT) ? 4 : 1)) audio.hush();
+        } else if (w.paused ? left : navDown(NAV_LEFT)) {
+            if (w.back(w.paused ? 1 : 4)) audio.hush();
+        } else if (w.paused) {
+            if (right && !w.finished) w.lastUndo.reset(), on(false, true);
+        } else {
+            const int speed = navDown(NAV_RIGHT) ? 4 : 1;
+            for (int i = 0; i < speed && !w.finished; ++i) on(true, speed == 1);
         }
     }
     void update() {
 #if JURAIC_NET_SEAT
-        if (uiFrame % 60 == 0) lv50::retryWatches();
+        if (uiFrame % 60 == 0) lv50::retryWatches(), dropUnusedFarInPlay();
         if (!lv50::automaticShown[0]) lv50::countThreads();
-        lv50::wantedThreads = settings.aiNetThreads;
+        lv50::wantedThreads = settings.aiNetThreads, lv50::fireLost = settings.aiFireLost != 0;
 #endif
         ++uiFrame;
 #ifdef _WIN32
@@ -2271,14 +3026,7 @@ struct App {
 #endif
         if (!(screen == Screen::Versus && versus.state == Versus::MatchEnd)) pickHeld = 0; // (the mouse holds a level only at the end of a match)
         if (messageTimer) --messageTimer;
-        if (lv50::farFailed && !farFailureShown && netRead(lv50::FAR_WEIGHT)) {
-            farFailureShown = true;
-            bool shown = screen == Screen::Settings || screen == Screen::Versus;
-#ifdef _WIN32
-            shown = shown || screen == Screen::RealGame;
-#endif
-            if (shown) tellFarMissing();
-        }
+        tellFarFailure();
         updateMedia();
 #ifdef _WIN32
         // (The keys are read wherever the window stands (keyboard.h), so they are taken only while it is in front. The
@@ -2289,6 +3037,7 @@ struct App {
         else if (!selfTest && !focused && GetForegroundWindow() == window && GetFocus() == window) focused = true;
 #endif
         readPads();
+        countEnd();
         switch (screen) {
         case Screen::Menu: updateMenu(); break;
         case Screen::Settings: updateSettings(); break;
@@ -2304,7 +3053,14 @@ struct App {
         case Screen::RealGame: updateRealGame(); break;
 #endif
         }
-        if (screen != Screen::Versus) versus.leave(); // (by whichever way; a match cannot be gone back to)
+        if (screen != Screen::Versus) { // (by whichever way; a match cannot be gone back to)
+            if (versus.picked[0] || versus.picked[1]) saveAll(); // (a level changed at its end stays in the settings)
+            versus.leave();
+        }
+#ifdef _WIN32
+        holdThreadLevel();
+#endif
+        if (screen != (wanted == Wanted::Again ? Screen::Versus : Screen::Menu)) wanted = Wanted::None; // (a file was dropped on the window meanwhile)
         typed.clear();   // (what was typed is for the frame it came in)
         clicked = false; // (a click is for the frame it came in)
         padWas.assign(size_t(pads.count()), 0);
@@ -2321,19 +3077,22 @@ struct App {
             if (i == menuIndex) gfx.round(rectF(410, y - 1, 870, y + 43), 12, rgb(84, 104, 190));
             gfx.fitText(menuText(MENU_ITEMS[i]), 420, y, 440, 44, 2, i == menuIndex ? rgb(255, 255, 255) : rgb(170, 178, 204), 0);
         }
-        gfx.text(L"↑↓ で選ぶ　Enter で決定　（コントローラー: 方向と決定ボタン。「操作の割り当て」で変えられます）", 0, 640, CANVAS_W, 30, 0, rgb(150, 158, 186), 0);
-        gfx.text(pads.count() ? L"コントローラー " + std::to_wstring(pads.count()) + L" 台を認識しています" : L"コントローラーは接続されていません", 0, 668,
-                 CANVAS_W, 26, 0, pads.count() ? rgb(160, 220, 170) : rgb(120, 126, 150), 0);
+        gfx.text(
+            ui::tr(L"↑↓ で選ぶ　Enter で決定　（コントローラー: 方向と決定ボタン。「操作の割り当て」で変えられます）"),
+            0, 640, CANVAS_W, 30, 0, rgb(150, 158, 186), 0);
+        gfx.text(pads.count() ? ui::format(L"コントローラー {0} 台を認識しています", {std::to_wstring(pads.count())})
+                              : ui::tr(L"コントローラーは接続されていません"),
+                 0, 668, CANVAS_W, 26, 0, pads.count() ? rgb(160, 220, 170) : rgb(120, 126, 150), 0);
     }
     void drawSettings() {
         SettingsTable table(settings);
-        gfx.fitText(L"設定", 0, 40, CANVAS_W, 60, 2, rgb(255, 255, 255), 0);
+        gfx.fitText(ui::tr(L"設定"), 0, 40, CANVAS_W, 60, 2, rgb(255, 255, 255), 0);
         // The parts.
         for (int k = 0; k < SETTING_SECTIONS; ++k) {
             const float y = 132 + float(k) * 58;
             const bool on = k == settingSection;
             if (on) gfx.round(rectF(96, y - 6, 316, y + 40), 8, settingInside ? rgb(52, 62, 104) : rgb(84, 104, 190));
-            gfx.fitText(SETTING_SECTION_NAMES[k], 96, y, 220, 34, 1, on ? rgb(255, 255, 255) : rgb(180, 188, 212), 0);
+            gfx.fitText(SETTING_SECTION_NAMES[k].get(), 96, y, 220, 34, 1, on ? rgb(255, 255, 255) : rgb(180, 188, 212), 0);
         }
         // The settings of the part chosen (fourteen rows fit: the list moves with the row chosen).
         std::vector<int> shown;
@@ -2357,12 +3116,12 @@ struct App {
             gfx.level((on && usable ? L"◀  " : L"") + item.show(item.value(settings)) + (on && usable ? L"  ▶" : L""), 744, y, 408, 30, 1,
                      usable ? levelTint(tint) : rgb(98, 104, 128), 1, uiFrame);
         }
-        gfx.fitText(settingInside ? L"↑↓ で選ぶ　←→ で変更（押したままで続けて変わります）　Esc / Enter で左の一覧へ　（灰色の項目は、今の設定では使われません）"
-                               : L"↑↓ で選ぶ　Enter / → で開く　Esc で保存して戻る　（ルールの変更は次のゲームから）",
+        gfx.fitText(settingInside ? ui::tr(L"↑↓ で選ぶ　←→ で変更（押したままで続けて変わります）　Esc / Enter で左の一覧へ　（灰色の項目は、今の設定では使われません）")
+                               : ui::tr(L"↑↓ で選ぶ　Enter / → で開く　Esc で保存して戻る　（ルールの変更は次のゲームから）"),
                  0, 660, CANVAS_W, 30, 0, rgb(150, 158, 186), 0);
     }
     void drawBindings() {
-        gfx.fitText(L"操作の割り当て", 0, 40, CANVAS_W, 60, 2, rgb(255, 255, 255), 0);
+        gfx.fitText(ui::tr(L"操作の割り当て"), 0, 40, CANVAS_W, 60, 2, rgb(255, 255, 255), 0);
         const auto row = [&](int index, const std::wstring& name, const std::wstring& value, bool arrows) {
             const float y = 112 + float(index) * 34 + (index >= 2 ? 14 : 0) + (index >= 3 ? 8 : 0) + (index >= 3 + GAME_ACTIONS ? 10 : 0);
             const bool on = index == bindIndex;
@@ -2371,12 +3130,17 @@ struct App {
             gfx.fitText((on && arrows ? L"◀  " : L"") + value + (on && arrows ? L"  ▶" : L""), 600, y, 360, 30, 1, rgb(255, 255, 255), 1);
         };
         for (int i = 0; i < 2; ++i)
-            row(i, std::to_wstring(i + 1) + L"P の操作", input.device[i] < 0 ? L"自動（コントローラー優先）" : deviceName(input.device[i]), true);
-        row(2, L"割り当てを変えるもの", layoutNames[bindLayout], true);
+            row(i, ui::amount(L"{0}P の操作", i + 1),
+                input.device[i] < 0 ? ui::tr(L"自動（コントローラー優先）") : deviceName(input.device[i]), true);
+        row(2, ui::tr(L"割り当てを変えるもの"), layoutNames[bindLayout].get(), true);
         for (int a = 0; a < bindActions(); ++a)
-            row(3 + a, actionNames[a], binding && bindIndex == 3 + a ? L"キーかボタンを押してください" : codeName(bindLayout, input.bind[bindLayout][a]), false);
-        gfx.fitText(L"↑↓ で選ぶ　←→ で変更　Enter で割り当てを変更（Esc で取り消し）　Esc で保存して戻る", 0, 640, CANVAS_W, 30, 0, rgb(150, 158, 186), 0);
-        gfx.fitText(L"とこは、キーボード 1 と 1P の操作の両方で動かせます。メニューの決定と戻るは、対戦の操作とは別に割り当てます。", 0, 668, CANVAS_W, 26,
+            row(3 + a, actionNames[a].get(),
+                binding && bindIndex == 3 + a ? ui::tr(L"キーかボタンを押してください")
+                                              : codeName(bindLayout, input.bind[bindLayout][a]),
+                false);
+        gfx.fitText(ui::tr(L"↑↓ で選ぶ　←→ で変更　Enter で割り当てを変更（Esc で取り消し）　Esc で保存して戻る"), 0,
+                    640, CANVAS_W, 30, 0, rgb(150, 158, 186), 0);
+        gfx.fitText(ui::tr(L"とこは、キーボード 1 と 1P の操作の両方で動かせます。メニューの決定と戻るは、対戦の操作とは別に割り当てます。"), 0, 668, CANVAS_W, 26,
                  0, rgb(120, 126, 150), 0);
     }
     // Garbage waiting above a field: the count, and the usual symbols for it.
@@ -2396,7 +3160,11 @@ struct App {
             for (; n >= s.value && shown < 6; n -= s.value, ++shown, cx += 44) {
                 gfx.circle(cx, y + 20, s.size, s.size * 0.92f, rgb(20, 24, 40));
                 gfx.circle(cx, y + 20, s.size - 2, (s.size - 2) * 0.92f, in.confirmed ? s.color : colorF(s.color.r, s.color.g, s.color.b, 0.6f));
-                if (s.value >= 180) gfx.text(s.value == 720 ? L"王" : s.value == 360 ? L"月" : L"星", cx - 14, y + 7, 28, 24, 0, rgb(60, 40, 20), 0);
+                if (s.value >= 180)
+                    gfx.text(s.value == 720   ? ui::tr(L"王")
+                             : s.value == 360 ? ui::tr(L"月")
+                                              : ui::tr(L"星"),
+                             cx - 14, y + 7, 28, 24, 0, rgb(60, 40, 20), 0);
             }
 #ifdef _WIN32
         gfx.text(std::to_wstring(in.total()), x + W * CELL - 80, y + 4, 80, 30, 1, rgb(255, 255, 255), 1);
@@ -2417,7 +3185,7 @@ struct App {
         if (!p.scoring.allClear) return;
         const bool edge = gfx.shadow;
         gfx.shadow = true;
-        gfx.text(L"全消し！", x, y + CELL * 1.5f, W * CELL, 40, 2, rgb(255, 236, 120), 0);
+        gfx.text(ui::tr(L"全消し！"), x, y + CELL * 1.5f, W * CELL, 40, 2, rgb(255, 236, 120), 0);
         gfx.shadow = edge;
     }
     // Two fields side by side with everything between them. needed: the stars of a seat (the rounds a match is won with).
@@ -2438,9 +3206,9 @@ struct App {
             drawScore(p, x0[i], y0 + CLEAR_H * CELL + 10);
             const ColorF nameColor = levelTint(seatNameColor(aiNames[i]));
             // (wider than the field: the AI of a seat is named with what it is told)
-            constexpr float NAME_W = 440;
+            constexpr float NAME_W = 520;
             const float nameX = x0[i] + (W * CELL - NAME_W) / 2;
-            if (aiNames[i] == "lv51ex" || aiNames[i] == "Lv51Ex")
+            if (netExOf(aiNames[i]))
                 gfx.level(names[i], nameX, 8, NAME_W, 30, 1, nameColor, 0, uiFrame);
             else gfx.fitText(names[i], nameX, 8, NAME_W, 30, 1, nameColor, 0);
             drawAllClear(p, x0[i], y0);
@@ -2461,7 +3229,8 @@ struct App {
         swprintf_s(time, L"%d:%02d", int(frame / 3600), int(frame / 60 % 60));
         gfx.text(time, 540, 300, 200, 50, 2, rgb(255, 255, 255), 0);
         const int rate = r.rules.rateAt(frame);
-        gfx.text(L"おじゃまレート " + std::to_wstring(rate), 490, 356, 300, 30, 1, rate < r.rules.targetPoints ? rgb(255, 150, 120) : rgb(170, 178, 204), 0);
+        gfx.text(ui::tr(L"おじゃまレート ") + std::to_wstring(rate), 490, 356, 300, 30, 1,
+                 rate < r.rules.targetPoints ? rgb(255, 150, 120) : rgb(170, 178, 204), 0);
     }
     // The dark band across the lower middle of a match: a title and a line below it. size: the font of the title;
     // bottom: where the band ends (further down when rows follow below the line).
@@ -2469,6 +3238,13 @@ struct App {
         gfx.round(rectF(340, 470, 940, bottom), 14, rgb(20, 24, 44, 0.9f));
         gfx.text(title, 340, size == 2 ? 480.f : 490.f, 600, 60, size, rgb(255, 236, 120), 0);
         gfx.text(note, 340, 550, 600, 30, 0, rgb(200, 206, 226), 0);
+    }
+    // Over the menu, or the end of a match: the match that was asked for waits for its weights.
+    void drawWaiting() {
+        if (wanted == Wanted::None) return;
+        gfx.round(rectF(340, 296, 940, 412), 14, rgb(20, 24, 44, 0.94f));
+        gfx.fitText(ui::format(L"{0} を準備しています", {wantedName}), 350, 308, 580, 54, 2, rgb(255, 236, 120), 0);
+        gfx.text(ui::tr(L"終わると対戦を始めます　左回転 / Esc で取り消し"), 340, 372, 600, 30, 0, rgb(200, 206, 226), 0);
     }
     // The win chance as Lv50 reads it: the value now, and its run through the round (above the line: Lv50 is ahead).
     void drawChance(std::span<const lv50::Chance::Point> points, const RectF& box, const std::wstring& title, unsigned tint) {
@@ -2479,9 +3255,12 @@ struct App {
         gfx.level(title, box.left + 6, box.top + 8, words - 8, 22, 0, levelTint(tint), 0, uiFrame);
         const float last = points.back().value;
         gfx.fitText(fromUtf8(lv50::chanceText(last)), box.left + 6, box.top + tall * 0.27f, words - 8, 42, 2, last >= 0.5f ? rgb(255, 150, 172) : rgb(150, 196, 255), 0);
-        std::wstring count = std::to_wstring(points.back().reads);
-        for (int i = int(count.size()) - 3; i > 0; i -= 3) count.insert(size_t(i), L",");
-        gfx.fitText(L"探索 " + count + L" 回", box.left + 6, box.bottom - 32, words - 8, 22, 0, rgb(180, 188, 212), 0);
+        if (points.back().reads >= 0) {
+            std::wstring count = std::to_wstring(points.back().reads);
+            for (int i = int(count.size()) - 3; i > 0; i -= 3) count.insert(size_t(i), L",");
+            gfx.fitText(ui::format(L"探索 {0} 回", {count}), box.left + 6, box.bottom - 32, words - 8, 22, 0,
+                        rgb(180, 188, 212), 0);
+        }
         const int64_t span = std::max<int64_t>(60 * FPS, points.back().frame + 5 * FPS); // (a minute wide; a longer round is drawn narrower)
         const auto yOf = [&](float v) { return gy + (1 - v) * gh; };
         size_t at = 0;
@@ -2497,7 +3276,7 @@ struct App {
         }
         gfx.fill(rectF(gx, mid - 0.5f, gx + gw, mid + 0.5f), rgb(255, 255, 255, 0.35f));
         gfx.fitText(L"Juraic", gx + gw + 4, gy - 4, 54, 20, 0, rgb(255, 150, 172));
-        gfx.fitText(L"相手", gx + gw + 4, gy + gh - 18, 54, 20, 0, rgb(150, 196, 255));
+        gfx.fitText(ui::tr(L"相手"), gx + gw + 4, gy + gh - 18, 54, 20, 0, rgb(150, 196, 255));
     }
     // The win chances of the seats that read one, between the fields below the stars; two of them: one above the other.
     void drawChances(const std::array<std::span<const lv50::Chance::Point>, 2>& points, const std::array<bool, 2>& reads, const std::array<std::string_view, 2>& aiNames) {
@@ -2506,9 +3285,15 @@ struct App {
             if (!reads[i]) continue;
             const float top = both ? 474.f + 106.f * float(i) : 480.f;
             const RectF box = rectF(446, top, 834, top + (both ? 100.f : 120.f));
-            if (aiNames[i] == "lv51ex") drawChance(points[i], box, L"Lv51Ex", netLevelColor(51));
-            else drawChance(points[i], box, both ? (i ? L"2P の勝率予測" : L"1P の勝率予測") : L"勝率予測", seatNameColor(aiNames[i]));
+            if (netExOf(aiNames[i])) drawChance(points[i], box, L"Lv51Ex", netLevelColor(51));
+            else
+                drawChance(points[i], box,
+                           both ? (i ? ui::tr(L"2P の勝率予測") : ui::tr(L"1P の勝率予測")) : ui::tr(L"勝率予測"),
+                           seatNameColor(aiNames[i]));
         }
+    }
+    static std::wstring farLostText(int64_t pairs) {
+        return ui::format(L"{1} 外れ: {0} 組（Lv51 で打ちました）", {std::to_wstring(pairs), L"Lv51Ex"});
     }
     std::wstring versusShownSeatName(int i) const {
         const Versus& v = versus;
@@ -2516,14 +3301,15 @@ struct App {
         if (v.lv50Away[i]) return L"Lv39Ex";
         std::wstring text = v.agentName[i];
         if (v.farAway[i]) {
-            if (const auto pos = text.find(L"Lv51Ex"); pos != std::wstring::npos) text.replace(pos, 6, L"Lv51");
+            const std::wstring name = L"Lv51Ex";
+            if (const auto pos = text.find(name); pos != std::wstring::npos) text.replace(pos, name.size(), L"Lv51");
         }
         return text;
     }
     std::string_view versusShownAiName(int i) const {
         const Versus& v = versus;
         if (v.lv50Away[i]) return "lv39ex";
-        if (v.farAway[i] && v.seatLog[i].name == "lv51ex") return "lv51";
+        if (v.farAway[i] && netExOf(v.seatLog[i].name)) return "lv51";
         return v.seatLog[i].name;
     }
     void drawVersus() {
@@ -2533,20 +3319,22 @@ struct App {
         const std::array<std::string_view, 2> shownAi = {versusShownAiName(0), versusShownAiName(1)};
         drawTwo(v.game.round, v.game.view, v.game.round.frame, v.wins, names, settings.rules.winsNeeded, v.sets, settings.rules.setsNeeded, shownAi);
         // (an AI was short of time in the round before, or Lv51Ex fell back to Lv51: between the fields at the top)
-        const int64_t farLost = v.state == Versus::MatchEnd ? v.farAwayMatch : v.farAwayRound;
-        if (v.weak || farLost > 0) {
-            const float boxBottom = v.weak && farLost > 0 ? 104.f : 86.f;
+        int64_t farLost = 0;
+        for (int i = 0; i < 2; ++i)
+            if (netExOf(v.seatLog[i].name))
+                farLost += v.state == Versus::MatchEnd ? v.farAwayMatch[i] : v.farAwayRound[i];
+        if (v.weak || farLost) {
+            const float boxBottom = v.weak && farLost ? 104.f : 86.f;
             gfx.round(rectF(446, 46, 834, boxBottom), 10, rgb(20, 24, 44, 0.9f));
             float ny = 50.f;
             if (v.weak) {
-                gfx.fitText(L"処理落ち: AI が弱くなった可能性", 446, ny, 388, 26, 1, rgb(255, 170, 110), 0);
+                gfx.fitText(ui::tr(L"処理落ち: AI が弱くなった可能性"), 446, ny, 388, 26, 1, rgb(255, 170, 110), 0);
                 ny += 26.f;
             }
-            if (farLost > 0) {
-                gfx.fitText(L"Lv51Ex 外れ: " + std::to_wstring(farLost) + L" 組（Lv51 で打ちました）", 446, ny, 388, 26, 1, rgb(255, 170, 110), 0);
-            }
+            if (farLost)
+                gfx.fitText(farLostText(farLost), 446, ny, 388, 26, 1, rgb(255, 170, 110), 0);
         }
-        if (v.state == Versus::Play || v.state == Versus::RoundEnd) {
+        if ((v.state == Versus::Play || v.state == Versus::RoundEnd) && showLiveChances(settings, v.watching)) {
             std::vector<lv50::Chance::Point> read[2];
             int64_t reads = 0;
             for (int i = 0; i < 2; ++i)
@@ -2555,14 +3343,22 @@ struct App {
         }
         const int picks = v.state == Versus::MatchEnd ? (v.agent[0] ? 1 : 0) + (v.agent[1] ? 1 : 0) : 0;
         const RoundState s = v.game.round.state;
-        if (v.paused) banner(L"一時停止", L"一時停止ボタンで再開　左回転 / Esc でメニューへ");
-        else if (v.state == Versus::Ready) banner(v.timer > 30 ? L"レディ…" : L"ゴー！", L"");
-        else if (v.state == Versus::RoundEnd) banner(s == RoundState::Draw ? L"引き分け" : s == RoundState::Won0 ? L"1P の勝ち" : L"2P の勝ち", L"");
+        if (v.paused)
+            banner(ui::inEnglish() ? ui::tr(L"一時停止中") : ui::tr(L"一時停止"),
+                   ui::tr(L"一時停止ボタンで再開　左回転 / Esc でメニューへ"));
+        else if (v.state == Versus::Ready) banner(v.timer > 30 ? ui::tr(L"レディ…") : ui::tr(L"ゴー！"), L"");
+        else if (v.state == Versus::RoundEnd)
+            banner(s == RoundState::Draw   ? ui::tr(L"引き分け")
+                   : s == RoundState::Won0 ? ui::tr(L"1P の勝ち")
+                                           : ui::tr(L"2P の勝ち"),
+                   L"");
         else if (v.state == Versus::SetEnd)
-            banner(v.wins[0] > v.wins[1] ? L"1P がセットを取りました" : L"2P がセットを取りました", L"セット  " + std::to_wstring(v.sets[0]) + L" － " + std::to_wstring(v.sets[1]));
+            banner(v.wins[0] > v.wins[1] ? ui::tr(L"1P がセットを取りました") : ui::tr(L"2P がセットを取りました"),
+                   ui::tr(L"セット  ") + std::to_wstring(v.sets[0]) + L" － " + std::to_wstring(v.sets[1]));
         else if (v.state == Versus::MatchEnd) {
             // (the band reaches down over the rows of the AI seats and the line below them)
-            banner(v.sets[0] > v.sets[1] ? L"1P の優勝！" : L"2P の優勝！", L"決定 / 一時停止ボタンでもう一度　左回転 / Esc でメニューへ", 2,
+            banner(v.sets[0] > v.sets[1] ? ui::tr(L"1P の優勝！") : ui::tr(L"2P の優勝！"),
+                   ui::tr(L"決定 / 一時停止ボタンでもう一度　左回転 / Esc でメニューへ"), 2,
                    picks ? 586 + float(picks) * 32 + 28 : 600);
             // (the AI of each AI seat and its level, changed with the mouse for the next match: updateVersus)
             for (int seat = 0; seat < 2; ++seat) {
@@ -2577,61 +3373,90 @@ struct App {
                              k == 1 ? levelTint(tint) : rgb(255, 255, 255), 0, uiFrame, false);
                 }
             }
-            if (picks) gfx.text(L"AI の変更: ◀ ▶ をクリック（レベルは押したままで連続。次の対戦から）", 340, 586 + float(picks) * 32, 600, 24, 0, rgb(150, 158, 186), 0);
+            if (picks)
+                gfx.text(ui::tr(L"AI の変更: ◀ ▶ をクリック（レベルは押したままで連続。次の対戦から）"), 340,
+                         586 + float(picks) * 32, 600, 24, 0, rgb(150, 158, 186), 0);
         }
     }
 #ifdef _WIN32
-#if JURAIC_NET_SEAT
+#if JURAIC_NET_SEAT && JURAIC_REALGAME_MEMORY
     // JURAIC_SELFTEST_CHANCE = a file of "frame value reads" lines: the picture of the screen is taken with this curve.
     bool selfTestChance = false;
+#endif
+#if JURAIC_NET_SEAT && JURAIC_REALGAME_MEMORY
+    // The pairs the seat of the real game was not told, as the screen says it (empty: nothing to say).
+    std::wstring realFarLost(const realgame::PrimaryDrive14::Status& seat) const {
+        // (a level chosen while it plays: the seat of the one before has the pair in its hands yet)
+        if (!exShown(realEx()) || !seat.canUseFar || seat.farFallbackPairs <= 0) return {};
+        return farLostText(seat.farFallbackPairs);
+    }
 #endif
     void drawRealGame() {
         const RealGameMode& m = realGame;
         const RealGameMode::Hold hold(m.state); // (the thread of the play changes what is shown)
         const std::wstring who = L"2P"; // (the seat the AI plays)
-        gfx.fitText(L"実機の 2P を Juraic が操作", 0, 30, CANVAS_W, 60, 2, rgb(255, 255, 255), 0);
+        gfx.fitText(ui::tr(L"実機の 2P を Juraic が操作"), 0, 30, CANVAS_W, 60, 2, rgb(255, 255, 255), 0);
         const bool ai = isNetLevel(m.playedLevel());
 #if JURAIC_REALGAME_MEMORY
-        const bool farNet = m.playedLevel() == 51 && m.listedPairs && !lv50::farFailed;
+        const bool farNet = exShown(realEx());
         const auto primaryStatus = m.playing && m.memoryFirst() ? m.primary.status() : realgame::PrimaryDrive14::Status{};
         const bool farFallbackNow = farNet && m.playing && m.memoryFirst() && !m.primaryFallback.load() && primaryStatus.farFallback;
-        const int64_t farFallbackCount = m.playing && m.memoryFirst() ? primaryStatus.farFallbackPairs : 0;
 #else
         const bool farNet = false;
         const bool farFallbackNow = false;
-        const int64_t farFallbackCount = 0;
+#endif
+#if JURAIC_NET_SEAT && JURAIC_REALGAME_MEMORY
+        const bool netPlaying = ai && m.playing && m.seatReason().empty();
+#else
+        const bool netPlaying = false;
 #endif
         const bool farActive = farNet && !farFallbackNow;
         const unsigned tint = ai ? netLevelColor(m.playedLevel()) : levelColor(m.shownLevel());
         std::wstring rows[RealGameMode::ROWS], values[RealGameMode::ROWS];
-        rows[RealGameMode::ROW_LEVEL] = L"レベル", values[RealGameMode::ROW_LEVEL] = ai ? netLevelText(m.playedLevel(), farNet) : levelText(m.shownLevel(), m.cancels(), m.style != 0);
+        rows[RealGameMode::ROW_LEVEL] = ui::tr(L"レベル"), values[RealGameMode::ROW_LEVEL] = realLevelText();
 #if JURAIC_REALGAME_MEMORY
-        rows[RealGameMode::ROW_SOURCE] = L"盤面の取得方法";
-        values[RealGameMode::ROW_SOURCE] = m.source==RealGameMode::SOURCE_FIRST_CANCEL?L"メモリ読み取り（キャンセルあり）":m.source==RealGameMode::SOURCE_FIRST?L"メモリ読み取り（キャンセルなし）":
-                                                             m.memoryEnabled?L"画面認識（メモリ併用・非推奨）":L"画面認識（非推奨）";
+        rows[RealGameMode::ROW_SOURCE] = ui::tr(L"盤面の取得方法");
+        values[RealGameMode::ROW_SOURCE] =
+            m.source == RealGameMode::SOURCE_FIRST_CANCEL ? ui::tr(L"メモリ読み取り（キャンセルあり）")
+            : m.source == RealGameMode::SOURCE_FIRST      ? ui::tr(L"メモリ読み取り（キャンセルなし）")
+            : m.memoryEnabled                             ? ui::tr(L"画面認識（メモリ併用・非推奨）")
+                                                          : ui::tr(L"画面認識（非推奨）");
 #endif
-        rows[RealGameMode::ROW_READ] = m.reading == RealGameMode::Reading::Off ? L"読み取り開始" : L"読み取り停止";
-        values[RealGameMode::ROW_READ] = m.reading == RealGameMode::Reading::On ? L"読み取り中" : m.reading == RealGameMode::Reading::Choosing ? L"ウィンドウを選択中" : L"";
-        rows[RealGameMode::ROW_PLAY] = who + (m.playing ? L" の操作を停止" : L" の操作を開始");
-        if (m.playing) values[RealGameMode::ROW_PLAY] = L"操作中";
-        rows[RealGameMode::ROW_PRESS] = m.pressing() ? L"ボタン入力を中止" : who + L" のボタン入力";
-        values[RealGameMode::ROW_PRESS] = m.pressing() ? (m.pressSeconds() ? std::to_wstring(m.pressSeconds()) + L" 秒後に " : std::wstring(L"まもなく ")) +
-                                                             RealGameMode::PRESS_BUTTON_NAMES[m.pressButton] + L" を押します"
-                                                       : L"5 秒後に " + std::wstring(RealGameMode::PRESS_BUTTON_NAMES[m.pressButton]) + L" を 1 回押す";
+        rows[RealGameMode::ROW_READ] = m.reading == RealGameMode::Reading::Off ? ui::tr(L"読み取り開始") : ui::tr(L"読み取り停止");
+        values[RealGameMode::ROW_READ] = m.reading == RealGameMode::Reading::On         ? ui::tr(L"読み取り中")
+                                         : m.reading == RealGameMode::Reading::Choosing ? ui::tr(L"ウィンドウを選択中")
+                                                                                        : L"";
+        rows[RealGameMode::ROW_PLAY] = m.playing ? ui::format(L"{0} の操作を停止", {who})
+                                                  : ui::format(L"{0} の操作を開始", {who});
+        if (m.playing) values[RealGameMode::ROW_PLAY] = ui::tr(L"操作中");
+        rows[RealGameMode::ROW_PRESS] = m.pressing() ? ui::tr(L"ボタン入力を中止")
+                                                     : ui::format(L"{0} のボタン入力", {who});
+        const auto button = RealGameMode::PRESS_BUTTON_NAMES[m.pressButton];
+        values[RealGameMode::ROW_PRESS] = !m.pressing() ? ui::format(L"5 秒後に {0} を 1 回押す", {button})
+            : m.pressSeconds() ? ui::format(L"{0} 秒後に {1} を押します", {std::to_wstring(m.pressSeconds()), button})
+                               : ui::format(L"まもなく {0} を押します", {button});
 #if JURAIC_REALGAME_MEMORY
-        static constexpr const wchar_t* inputNames[RealPad::WAYS] = {
-            L"仮想パッド", L"キー（スキャンコード）",
-            L"キー（仮想キー）", L"キー（メッセージ）",
+        const wchar_t* inputNames[RealPad::WAYS] = {
+            ui::tr(L"仮想パッド"), ui::tr(L"キー（スキャンコード）"),
+            ui::tr(L"キー（仮想キー）"), ui::tr(L"キー（メッセージ）"),
         };
-        rows[RealGameMode::ROW_WAY] = L"入力方式", values[RealGameMode::ROW_WAY] = inputNames[m.pad.way()];
-        rows[RealGameMode::ROW_LATE] = L"入力遅延テスト", values[RealGameMode::ROW_LATE] = m.lateTrial ? L"オン（非推奨）" : L"オフ";
-        rows[RealGameMode::ROW_LISTED] = L"先の組の読み取り", values[RealGameMode::ROW_LISTED] = m.listedPairs ? (m.sourceFirst() ? L"オン（NEXT 表示より先も取得）" : L"オン（メモリ使用時のみ）") : L"オフ";
-        rows[RealGameMode::ROW_RANDOM] = L"乱数の種の読み取り";
-        values[RealGameMode::ROW_RANDOM] = m.garbageRandom ? (m.sourceFirst() ? L"オン" : L"オン（メモリ使用時のみ）") : L"オフ";
-        rows[RealGameMode::ROW_OPPONENT_INPUT] = L"相手の入力の読み取り";
-        values[RealGameMode::ROW_OPPONENT_INPUT] = m.opponentInput ? (m.sourceFirst() ? L"オン" : L"オン（メモリ使用時のみ）") : L"オフ";
+        rows[RealGameMode::ROW_WAY] = ui::tr(L"入力方式"), values[RealGameMode::ROW_WAY] = inputNames[m.pad.way()];
+        rows[RealGameMode::ROW_LATE] = ui::tr(L"入力遅延テスト"),
+        values[RealGameMode::ROW_LATE] = m.lateTrial ? ui::tr(L"オン（非推奨）") : ui::tr(L"オフ");
+        rows[RealGameMode::ROW_LISTED] = ui::tr(L"先の組の読み取り"),
+        values[RealGameMode::ROW_LISTED] = m.listedPairs ? (m.sourceFirst() ? ui::tr(L"オン（NEXT 表示より先も取得）")
+                                                                            : ui::tr(L"オン（メモリ使用時のみ）"))
+                                                         : ui::tr(L"オフ");
+        rows[RealGameMode::ROW_RANDOM] = ui::tr(L"乱数の種の読み取り");
+        values[RealGameMode::ROW_RANDOM] =
+            m.garbageRandom ? (m.sourceFirst() ? ui::tr(L"オン") : ui::tr(L"オン（メモリ使用時のみ）"))
+                            : ui::tr(L"オフ");
+        rows[RealGameMode::ROW_OPPONENT_INPUT] = ui::tr(L"相手の入力の読み取り");
+        values[RealGameMode::ROW_OPPONENT_INPUT] =
+            m.opponentInput ? (m.sourceFirst() ? ui::tr(L"オン") : ui::tr(L"オン（メモリ使用時のみ）"))
+                            : ui::tr(L"オフ");
 #endif
-        rows[RealGameMode::ROW_BACK] = L"戻る";
+        rows[RealGameMode::ROW_BACK] = ui::tr(L"戻る");
         int visible = 0;
         for (int i = 0; i < RealGameMode::ROWS; ++i) visible += m.showRow(i);
         const float step = visible > 6 ? 26.f : 38.f;
@@ -2654,84 +3479,115 @@ struct App {
             gfx.fitText(m.memoryText(), 44, y, 590, 20, 0, m.memoryUsed ? rgb(120, 230, 180) : rgb(240, 196, 110));
             y += 20;
 #endif
-#if JURAIC_NET_SEAT
+#if JURAIC_NET_SEAT && JURAIC_REALGAME_MEMORY
             if (ai) {
                 const auto reason = m.playing ? m.seatReason() : "操作開始前";
-                const std::wstring line = !reason.empty() ? L"席：Lv39Ex（" + fromUtf8(reason) + L"）"
-                                        : farFallbackNow ? L"席：Lv51（" + std::wstring(lv50::farAvailable ? L"先の組を読み取れないため" : L"Lv51Ex 準備中") + L"）"
-                                                         : L"席：Lv" + std::to_wstring(m.playedLevel()) + (farActive ? L"Ex" : L"");
+                const std::wstring line = !reason.empty() ? ui::tr(L"席：Lv39Ex（") + shownReason(reason) + ui::tr(L"）")
+                                        : farFallbackNow ? (lv50::farAvailable
+                                            ? ui::tr(L"席：Lv51（先の組を読み取れないため）")
+                                            : ui::tr(L"席：Lv51（Lv51Ex 準備中）"))
+                                        : farActive ? ui::tr(L"席：Lv51Ex") : ui::tr(L"席：Lv") + std::to_wstring(m.playedLevel());
                 const size_t at = line.find(L"Lv" + std::to_wstring(m.playedLevel()));
                 const TextTint level{at, 4, levelTint(tint)};
                 if (farActive && reason.empty()) gfx.level(line, 44, y, 590, 20, 0, levelTint(tint), -1, uiFrame);
                 else gfx.fitText(line, 44, y, 590, 20, 0, reason.empty() ? levelTint(tint) : rgb(255, 255, 255), -1,
                             !reason.empty() && at != std::wstring::npos ? &level : nullptr);
                 y += 20;
-                if (farFallbackCount > 0) {
-                    gfx.fitText(L"Lv51Ex 外れ: " + std::to_wstring(farFallbackCount) + L" 組（Lv51 で打ちました）", 44, y, 590, 20, 0, rgb(255, 170, 110));
+                if (const std::wstring lost = realFarLost(primaryStatus); !lost.empty()) {
+                    gfx.fitText(lost, 44, y, 590, 20, 0, rgb(255, 170, 110));
                     y += 20;
                 }
             }
 #endif
             // What is known of the reading (its counters only with the parts for finding faults).
             std::vector<std::wstring> lines;
-            if (!m.padError.empty()) lines.push_back(L"入力方式を開始できません");
-            if (!m.recordError.empty()) lines.push_back(L"記録を保存できません");
-            if (m.roundKeys.armed(RealGameMode::clockFrame())) lines.push_back(L"もう一度 Esc で止めます");
+            if (!m.padError.empty()) lines.push_back(ui::tr(L"入力方式を開始できません"));
+            if (!m.recordError.empty()) lines.push_back(ui::tr(L"記録を保存できません"));
+            if (m.roundKeys.armed(RealGameMode::clockFrame())) lines.push_back(ui::tr(L"もう一度 Esc で止めます"));
             else if (m.roundKeys.guarding())
-                lines.push_back(L"対戦中：この窓のキーは Esc だけを受け付けます（2 回で止めます）。捨てたキー " +
-                                std::to_wstring(m.roundKeys.dropped()) + L" 回");
+                lines.push_back(ui::tr(L"対戦中：この窓のキーは Esc だけを受け付けます（2 回で止めます）。捨てたキー ") +
+                                std::to_wstring(m.roundKeys.dropped()) + ui::tr(L" 回"));
             if (m.reading == RealGameMode::Reading::Off) {
-                lines.push_back(L"読み取っていません。「読み取り開始」で、実機のウィンドウを再検索します。");
+                lines.push_back(ui::tr(L"読み取っていません。「読み取り開始」で、実機のウィンドウを再検索します。"));
 #if JURAIC_REALGAME_MEMORY
-                lines.push_back(L"実機への入力には、「入力方式」で選んだ方法を使います。");
+                lines.push_back(ui::tr(L"実機への入力には、「入力方式」で選んだ方法を使います。"));
 #else
-                lines.push_back(L"実機への入力には、キーボード入力（スキャンコード）を使います。");
+                lines.push_back(ui::tr(L"実機への入力には、キーボード入力（スキャンコード）を使います。"));
 #endif
             } else if (m.reading == RealGameMode::Reading::Choosing) {
-                lines.push_back(L"実機のウィンドウを検索中です。実機を起動すると、そのウィンドウを自動で検出して読み取りを開始します。");
+                lines.push_back(ui::tr(L"実機のウィンドウを検索中です。実機を起動すると、そのウィンドウを自動で検出して読み取りを開始します。"));
             } else {
-                lines.push_back(L"読み取り中のウィンドウ: " + std::to_wstring(m.width) + L" × " + std::to_wstring(m.height) +
-                                (debug ? L"（基準サイズ " + std::to_wstring(m.layout.baseWidth) + L" × " + std::to_wstring(m.layout.baseHeight) + L"）" : L""));
-                if (m.framesWithout > 60) lines.push_back(L"画面を取得できません（ウィンドウが最小化されていませんか）");
+                lines.push_back(ui::tr(L"読み取り中のウィンドウ: ") + std::to_wstring(m.width) + L" × " +
+                                std::to_wstring(m.height) +
+                                (debug ? ui::tr(L"（基準サイズ ") + std::to_wstring(m.layout.baseWidth) + L" × " +
+                                             std::to_wstring(m.layout.baseHeight) + ui::tr(L"）")
+                                       : L""));
+                if (m.framesWithout > 60) lines.push_back(ui::tr(L"画面を取得できません（ウィンドウが最小化されていませんか）"));
                 if (debug) {
                     const int64_t span = m.firstFrame >= 0 ? m.tracker.frame - m.firstFrame : 0;
-                    lines.push_back(L"取得した画面: " + std::to_wstring(m.pictures) + L" 枚" + (span >= 60 ? L"（毎秒 " + std::to_wstring(int((m.pictures - 1) * 60 / span)) + L" 枚）" : L""));
-                    lines.push_back(m.layoutOwn ? L"レイアウト定義: " + std::wstring(RealGameMode::LAYOUT_FILE) : L"レイアウト定義: 内蔵値（実機の画像から計測）");
-                    if (!m.layoutError.empty()) lines.push_back(std::wstring(RealGameMode::LAYOUT_FILE) + L" を読み込めませんでした: " + m.layoutError);
-                    lines.push_back(L"前回と一致しない読み取り: " + std::to_wstring(m.tracker.doubts) + L" 回" + (m.tracker.fromStart ? L"" : L"（対戦開始時から読み取っていません）"));
-                    lines.push_back(L"設置位置を特定できた組: " + std::to_wstring(m.follow.placements) + L"　保留した予告: " + std::to_wstring(m.follow.held) + L" 回");
-                    lines.push_back(L"計算上の盤面と画面の照合: " + std::to_wstring(m.follow.checks) + L" 回中 " + std::to_wstring(m.follow.misses) + L" 回不一致");
+                    lines.push_back(ui::tr(L"取得した画面: ") + std::to_wstring(m.pictures) + ui::tr(L" 枚") +
+                                    (span >= 60
+                                         ? ui::tr(L"（毎秒 ") + std::to_wstring(int((m.pictures - 1) * 60 / span)) +
+                                               ui::tr(L" 枚）")
+                                         : L""));
+                    lines.push_back(m.layoutOwn ? ui::tr(L"レイアウト定義: ") + std::wstring(RealGameMode::LAYOUT_FILE)
+                                                : ui::tr(L"レイアウト定義: 内蔵値（実機の画像から計測）"));
+                    if (!m.layoutError.empty())
+                        lines.push_back(std::wstring(RealGameMode::LAYOUT_FILE) + ui::tr(L" を読み込めませんでした: ") +
+                                        m.layoutError);
+                    lines.push_back(ui::tr(L"前回と一致しない読み取り: ") + std::to_wstring(m.tracker.doubts) +
+                                    ui::tr(L" 回") +
+                                    (m.tracker.fromStart ? L"" : ui::tr(L"（対戦開始時から読み取っていません）")));
+                    lines.push_back(ui::tr(L"設置位置を特定できた組: ") + std::to_wstring(m.follow.placements) +
+                                    ui::tr(L"　保留した予告: ") + std::to_wstring(m.follow.held) + ui::tr(L" 回"));
+                    lines.push_back(ui::tr(L"計算上の盤面と画面の照合: ") + std::to_wstring(m.follow.checks) +
+                                    ui::tr(L" 回中 ") + std::to_wstring(m.follow.misses) + ui::tr(L" 回不一致"));
                 }
             }
             if (m.pressing() && m.pressSeconds())
-                lines.push_back(std::to_wstring(m.pressSeconds()) + L" 秒後に " + who + L" のボタン " + RealGameMode::PRESS_BUTTON_NAMES[m.pressButton] +
-                                L" を押します。実機のウィンドウをクリックして前面に表示してください。");
+                lines.push_back(ui::format(
+                    L"{0} 秒後に {1} のボタン {2} を押します。実機のウィンドウをクリックして前面に表示してください。",
+                    {std::to_wstring(m.pressSeconds()), who, button}));
             if (m.seat == 1 && m.reading == RealGameMode::Reading::On && m.menu != realgame::Menu::None)
-                lines.push_back(std::wstring(L"実機のメニュー: ") +
-                                (m.menu == realgame::Menu::PlayersWaiting ? L"にんずうセレクト（2P の枠が未確定）"
-                                 : m.menu == realgame::Menu::Players      ? L"にんずうセレクト"
-                                 : m.menu == realgame::Menu::Characters   ? L"キャラクターセレクト（2P の決定待ち）"
-                                                                          : L"キャラクターセレクト（2P は決定済み）") +
-                                (debug && m.automaticMenuInput() ? L"　A の入力回数: " + std::to_wstring(m.presser.presses) : std::wstring()));
+                lines.push_back(
+                    std::wstring(ui::tr(L"実機のメニュー: ")) +
+                    (m.menu == realgame::Menu::PlayersWaiting ? ui::tr(L"にんずうセレクト（2P の枠が未確定）")
+                     : m.menu == realgame::Menu::Players      ? ui::tr(L"にんずうセレクト")
+                     : m.menu == realgame::Menu::Characters   ? ui::tr(L"キャラクターセレクト（2P の決定待ち）")
+                                                              : ui::tr(L"キャラクターセレクト（2P は決定済み）")) +
+                    (debug && m.automaticMenuInput() ? ui::tr(L"　A の入力回数: ") + std::to_wstring(m.presser.presses)
+                                                     : std::wstring()));
             if (m.record.isOpen())
-                lines.push_back(L"記録: " + m.record.folder().wstring() + L"（画像 " + std::to_wstring(m.record.picturesTaken()) + L" 枚）");
+                lines.push_back(ui::tr(L"記録: ") + m.record.folder().wstring() + ui::tr(L"（画像 ") +
+                                std::to_wstring(m.record.picturesTaken()) + ui::tr(L" 枚）"));
             if (m.pad.running() && m.pad.byKeys())
-                lines.push_back(std::wstring(L"入力方式: ") + RealPad::WAY_NAMES[m.pad.way()] + L"　キー送信 " + std::to_wstring(m.pad.keys.sent.load()) + L" 回（実機のウィンドウが前面にないため未送信 " +
-                                std::to_wstring(m.pad.keys.away.load()) + L" 回、実機のウィンドウを前面に戻した " + std::to_wstring(m.pad.keys.brought.load()) +
-                                L" 回、送信失敗 " + std::to_wstring(m.pad.keys.refused.load()) + L" 回）　設定ファイルから取得したキー " +
-                                std::to_wstring(m.pad.keys.keysRead) + L"／6");
+                lines.push_back(
+                    std::wstring(ui::tr(L"入力方式: ")) + RealPad::WAY_NAMES[m.pad.way()].get() +
+                    ui::tr(L"　キー送信 ") + std::to_wstring(m.pad.keys.sent.load()) +
+                    ui::tr(L" 回（実機のウィンドウが前面にないため未送信 ") + std::to_wstring(m.pad.keys.away.load()) +
+                    ui::tr(L" 回、実機のウィンドウを前面に戻した ") + std::to_wstring(m.pad.keys.brought.load()) +
+                    ui::tr(L" 回、送信失敗 ") + std::to_wstring(m.pad.keys.refused.load()) +
+                    ui::tr(L" 回）　設定ファイルから取得したキー ") + std::to_wstring(m.pad.keys.keysRead) + L"／6");
             else if (m.pad.running())
-                lines.push_back(L"仮想パッド: 接続中（XInput " + std::to_wstring(m.pad.xinputSlot() + 1) + L" 番）" +
-                                (debug && m.playing ? L"　操作した組: " + std::to_wstring(m.driver.played) + L"　画面認識による位置補正の回数: " + std::to_wstring(m.driver.corrected) : L""));
+                lines.push_back(ui::tr(L"仮想パッド: 接続中（XInput ") + std::to_wstring(m.pad.xinputSlot() + 1) +
+                                ui::tr(L" 番）") +
+                                (debug && m.playing ? ui::tr(L"　操作した組: ") + std::to_wstring(m.driver.played) +
+                                                          ui::tr(L"　画面認識による位置補正の回数: ") +
+                                                          std::to_wstring(m.driver.corrected)
+                                                    : L""));
 #if JURAIC_REALGAME_MEMORY
             if (debug && m.memoryFirst()) lines.push_back(m.primaryLine());
 #endif
             if (debug && m.playing && !m.memoryFirst())
-                lines.push_back(L"入力遅延: " + std::to_wstring(m.driver.lag) + L" フレーム（" +
-                                (m.driver.lags.empty() ? std::wstring(L"未計測") : L"画面から " + std::to_wstring(m.driver.lags.size()) + L" 回計測") + L"）　回転: " +
-                                (m.driver.turnsSwapped ? L"左右の回転ボタンを入れ替えて送信中" : L"入れ替えずに送信中"));
+                lines.push_back(ui::tr(L"入力遅延: ") + std::to_wstring(m.driver.lag) + ui::tr(L" フレーム（") +
+                                (m.driver.lags.empty() ? std::wstring(ui::tr(L"未計測"))
+                                                       : ui::tr(L"画面から ") + std::to_wstring(m.driver.lags.size()) +
+                                                             ui::tr(L" 回計測")) +
+                                ui::tr(L"）　回転: ") +
+                                (m.driver.turnsSwapped ? ui::tr(L"左右の回転ボタンを入れ替えて送信中")
+                                                       : ui::tr(L"入れ替えずに送信中")));
 #if JURAIC_REALGAME_MEMORY
-            if(m.driver.nativeRecoveryState==4)lines.push_back(L"入力再開待ち: 操作中の組と組番号を再確認中");
+            if(m.driver.nativeRecoveryState==4)lines.push_back(ui::tr(L"入力再開待ち: 操作中の組と組番号を再確認中"));
 #endif
             if (!lines.empty()) {
                 const float lineHeight = std::min(20.f, (640 - y) / float(lines.size()));
@@ -2746,9 +3602,10 @@ struct App {
         for (int s = 0; s < 2; ++s) {
             const realgame::SideTrack& t = m.tracker.side[s];
             const float x0 = 700 + float(s) * 290, bottom = 120 + 13 * cell;
-            if (s == m.seat && farActive && m.playing && m.seatReason().empty())
-                gfx.level(who + L"  Juraic  Lv51Ex", x0, 80, W * cell, 26, 0, levelTint(tint), 0, uiFrame);
-            else gfx.fitText(s == m.seat ? who + L"（Juraic）" : std::wstring(s ? L"2P" : L"1P"), x0, 80, W * cell, 26, 0, s == m.seat && ai && m.playing && m.seatReason().empty() ? levelTint(tint) : rgb(220, 226, 240), 0);
+            if (s == m.seat && farActive && netPlaying) // (wider than the field, and in the middle of it)
+                gfx.level(who + L"  Juraic  Lv51Ex", x0 + W * cell / 2 - 186, 80, 372, 26,
+                          0, levelTint(tint), 0, uiFrame);
+            else gfx.fitText(s == m.seat ? who + L"（Juraic）" : std::wstring(s ? L"2P" : L"1P"), x0, 80, W * cell, 26, 0, s == m.seat && netPlaying ? levelTint(tint) : rgb(220, 226, 240), 0);
             gfx.fill(rectF(x0, bottom - 13 * cell, x0 + W * cell, bottom - 12 * cell), rgb(26, 28, 40));
             gfx.fill(rectF(x0, bottom - 12 * cell, x0 + W * cell, bottom), rgb(36, 40, 60));
             showPicture(s?PICTURE_FIELD2:PICTURE_FIELD1,rectF(x0,bottom-12*cell,x0+W*cell,bottom));
@@ -2780,23 +3637,36 @@ struct App {
                     gfx.piece(t.next[n].child, nx, ny, 1, 1, cell * 0.9f);
                     gfx.piece(t.next[n].axis, nx, ny + cell * 0.9f, 1, 1, cell * 0.9f);
                 }
-            gfx.fitText(L"おじゃま " + std::to_wstring(m.follow.notice[s]), x0, bottom + 8, W * cell + 50, 24, 0, rgb(220, 226, 240), -1);
-            gfx.fitText(!t.clear ? L"エフェクト等で読み取り不可" : m.tracker.still(s) ? L"静止中" : L"動作中", x0, bottom + 34, W * cell + 50, 24, 0, rgb(180, 188, 212), -1);
-            gfx.fitText(L"組 " + std::to_wstring(t.pairs), x0, bottom + 60, W * cell + 50, 24, 0, rgb(180, 188, 212), -1);
+            gfx.fitText(ui::tr(L"おじゃま ") + std::to_wstring(m.follow.notice[s]), x0, bottom + 8, W * cell + 50, 24,
+                        0, rgb(220, 226, 240), -1);
+            gfx.fitText(!t.clear             ? ui::tr(L"エフェクト等で読み取り不可")
+                        : m.tracker.still(s) ? ui::tr(L"静止中")
+                                             : ui::tr(L"動作中"),
+                        x0, bottom + 34, W * cell + 50, 24, 0, rgb(180, 188, 212), -1);
+            gfx.fitText(ui::tr(L"組 ") + std::to_wstring(t.pairs), x0, bottom + 60, W * cell + 50, 24, 0,
+                        rgb(180, 188, 212), -1);
         }
-#if JURAIC_NET_SEAT
+#if JURAIC_NET_SEAT && JURAIC_REALGAME_MEMORY
         int64_t reads = 0;
-        if (selfTestChance || (ai && m.playing && m.seatReason().empty())) drawChance(realgame::seatChance14.read(reads), rectF(700, 506, 1232, 640), farActive ? L"Lv51Ex" : L"勝率予測", ai ? tint : seatNameColor({}));
+        if (selfTestChance || netPlaying)
+            drawChance(realgame::seatChance14.read(reads), rectF(700, 506, 1232, 640),
+                       farActive ? L"Lv51Ex" : ui::tr(L"勝率予測"), ai ? tint : seatNameColor({}));
 #endif
-        gfx.fitText(debug ? L"↑↓: 選択　←→: 変更　Enter: 決定　S: 実機の画面を保存　Esc: 戻る" : L"↑↓ で選ぶ　←→ で変える　Enter で決定　Esc で戻る", 0, 650, CANVAS_W, 26, 0, rgb(150, 158, 186), 0);
+        gfx.fitText(debug ? ui::tr(L"↑↓: 選択　←→: 変更　Enter: 決定　S: 実機の画面を保存　Esc: 戻る")
+                          : ui::tr(L"↑↓ で選ぶ　←→ で変える　Enter で決定　Esc で戻る"),
+                    0, 650, CANVAS_W, 26, 0, rgb(150, 158, 186), 0);
     }
 #endif
     void drawLobby() {
-        gfx.text(L"ネット対戦（人 対 人）", 0, 40, CANVAS_W, 60, 2, rgb(255, 255, 255), 0);
+        gfx.text(ui::tr(L"ネット対戦（人 対 人）"), 0, 40, CANVAS_W, 60, 2, rgb(255, 255, 255), 0);
         const std::wstring hidden(netAddress.size(), L'●');
-        const std::wstring rows[6] = {L"名前", L"ポート（部屋を立てる時）", L"部屋を立てる（相手を待つ）", L"相手のアドレス", L"部屋に入る（上のアドレスへ）", L"戻る"};
-        const std::wstring values[6] = {netName, lobbyEditing && lobbyIndex == 1 ? netPortText : std::to_wstring(netPort), L"",
-                                        netAddress.empty() ? L"（未入力）" : showAddress ? netAddress : hidden, L"", L""};
+        const std::wstring rows[6] = {
+            ui::tr(L"名前"),           ui::tr(L"ポート（部屋を立てる時）"),     ui::tr(L"部屋を立てる（相手を待つ）"),
+            ui::tr(L"相手のアドレス"), ui::tr(L"部屋に入る（上のアドレスへ）"), ui::tr(L"戻る")};
+        const std::wstring values[6] = {
+            netName, lobbyEditing && lobbyIndex == 1 ? netPortText : std::to_wstring(netPort),
+            L"",     netAddress.empty() ? ui::tr(L"（未入力）") : showAddress ? netAddress : hidden,
+            L"",     L""};
         for (int i = 0; i < 6; ++i) {
             const float y = 140 + float(i) * 50;
             const bool on = i == lobbyIndex;
@@ -2804,68 +3674,93 @@ struct App {
             gfx.text(rows[i], 284, y, 400, 34, 1, on ? rgb(255, 255, 255) : rgb(180, 188, 212));
             gfx.text(values[i] + (on && lobbyEditing ? L"_" : L""), 600, y, 400, 34, 1, rgb(255, 255, 255), 1);
         }
-        const wchar_t* notes[] = {L"部屋を立てた側が 1P、入った側が 2P です。ルール（設定の「ルール」と、操作の「先行入力」「クイックドロップ」）は、立てた側のものを使います。",
-                                  L"入る側は、立てた側のアドレス（同じネットワーク・VPN のアドレスなど。ポートが違う時は アドレス:ポート）を入れてください。",
-                                  L"立てる側は、最初に Windows のファイアウォールの確認が出たら許可してください。ルーターの外からは、ポートの開放か VPN が要ります。",
-                                  L"対戦中は一時停止できません。キーボードの Esc を 2 回押すと退出します。先取本数と先取セット数は 99 までです。"};
+        const wchar_t* notes[] = {ui::tr(L"部屋を立てた側が 1P、入った側が 2P です。ルール（設定の「ルール」と、操作の「先行入力」「クイックドロップ」）は、立てた側のものを使います。"),
+                                  ui::tr(L"入る側は、立てた側のアドレス（同じネットワーク・VPN のアドレスなど。ポートが違う時は アドレス:ポート）を入れてください。"),
+                                  ui::tr(L"立てる側は、最初に Windows のファイアウォールの確認が出たら許可してください。ルーターの外からは、ポートの開放か VPN が要ります。"),
+                                  ui::tr(L"対戦中は一時停止できません。キーボードの Esc を 2 回押すと退出します。先取本数と先取セット数は 99 までです。")};
         for (int i = 0; i < 4; ++i) gfx.text(notes[i], 0, 452 + float(i) * 30, CANVAS_W, 26, 0, rgb(150, 158, 186), 0);
-        gfx.text(lobbyEditing ? L"文字を入力　Backspace で消す　Ctrl+V で貼り付け（アドレス）　Enter / Esc で終わり"
-                              : L"↑↓ で選ぶ　Enter で決定・入力　F1 でアドレスを表示 / 隠す　Esc で戻る",
+        gfx.text(lobbyEditing ? ui::tr(L"文字を入力　Backspace で消す　Ctrl+V で貼り付け（アドレス）　Enter / Esc で終わり")
+                              : ui::tr(L"↑↓ で選ぶ　Enter で決定・入力　F1 でアドレスを表示 / 隠す　Esc で戻る"),
                  0, 640, CANVAS_W, 30, 0, rgb(150, 158, 186), 0);
     }
     void drawNet() {
         const NetPlay& n = net;
         if (n.peer.round == 0) {
             // Before the first round: waiting for a guest, or calling the host.
-            gfx.text(L"ネット対戦（人 対 人）", 0, 40, CANVAS_W, 60, 2, rgb(255, 255, 255), 0);
+            gfx.text(ui::tr(L"ネット対戦（人 対 人）"), 0, 40, CANVAS_W, 60, 2, rgb(255, 255, 255), 0);
             if (n.stage == NetPlay::Over) {
-                banner(n.over, L"決定 / Esc で戻る", 1);
+                banner(n.over, ui::tr(L"決定 / Esc で戻る"), 1);
                 return;
             }
             const bool found = n.peer.state == NetPeer::Measuring || n.peer.state == NetPeer::Joined;
-            gfx.text(found ? L"つながりました。まもなく始まります…" : n.peer.host ? L"相手を待っています…" : L"相手を呼び出しています…", 0, 220, CANVAS_W, 50, 2, rgb(255, 236, 120), 0);
+            gfx.text(found         ? ui::tr(L"つながりました。まもなく始まります…")
+                     : n.peer.host ? ui::tr(L"相手を待っています…")
+                                   : ui::tr(L"相手を呼び出しています…"),
+                     0, 220, CANVAS_W, 50, 2, rgb(255, 236, 120), 0);
             if (n.peer.host) {
-                gfx.text(L"ポート " + std::to_wstring(netPort) + L" で待ち受けています", 0, 300, CANVAS_W, 34, 1, rgb(200, 206, 226), 0);
+                gfx.text(ui::format(L"ポート {0} で待ち受けています", {std::to_wstring(netPort)}), 0, 300, CANVAS_W, 34,
+                         1, rgb(200, 206, 226), 0);
                 if (showAddress) {
-                    gfx.text(L"この PC のアドレス（相手に伝えるもの。ルーターの外向きのアドレスはここには出ません）", 0, 350, CANVAS_W, 26, 0, rgb(150, 158, 186), 0);
+                    gfx.text(
+                        ui::tr(L"この PC のアドレス（相手に伝えるもの。ルーターの外向きのアドレスはここには出ません）"),
+                        0, 350, CANVAS_W, 26, 0, rgb(150, 158, 186), 0);
                     for (size_t i = 0; i < ownAddressList.size() && i < 6; ++i)
                         gfx.text(std::wstring(ownAddressList[i].begin(), ownAddressList[i].end()), 0, 380 + float(i) * 28, CANVAS_W, 26, 0, rgb(255, 255, 255), 0);
                 } else {
-                    gfx.text(L"F1 でこの PC のアドレスを表示（配信中は映ることに注意）", 0, 350, CANVAS_W, 26, 0, rgb(150, 158, 186), 0);
+                    gfx.text(ui::tr(L"F1 でこの PC のアドレスを表示（配信中は映ることに注意）"), 0, 350, CANVAS_W, 26,
+                             0, rgb(150, 158, 186), 0);
                 }
             }
-            gfx.text(L"Esc でやめる", 0, 640, CANVAS_W, 30, 0, rgb(150, 158, 186), 0);
+            gfx.text(ui::tr(L"Esc でやめる"), 0, 640, CANVAS_W, 30, 0, rgb(150, 158, 186), 0);
             return;
         }
         const auto nameOf = [&](int seat) {
             const std::wstring name = fromUtf8(n.peer.match.name[seat]).substr(0, 12);
-            return std::wstring(seat ? L"2P  " : L"1P  ") + name + (seat == n.seat() ? L"（自分）" : L"");
+            return std::wstring(seat ? L"2P  " : L"1P  ") + name + (seat == n.seat() ? ui::tr(L"（自分）") : L"");
         };
         const std::wstring names[2] = {nameOf(0), nameOf(1)};
         const Round& r = n.link.round;
         const Rules& rules = n.settings.rules;
         drawTwo(r, n.view, r.state == RoundState::Playing ? n.link.played[n.seat()] : r.frame, n.wins, names, rules.winsNeeded, n.sets, rules.setsNeeded);
         // (the line: the delay of the match, and the time there and back as it is now)
-        gfx.text(L"遅延 " + std::to_wstring(n.peer.match.delay) + L" フレーム　往復 " + std::to_wstring(n.peer.roundTrip < 0 ? 0 : n.peer.roundTrip * 1000 / FPS) + L" ms", 446, 52, 388, 26, 0,
+        gfx.text(ui::format(L"遅延 {0} フレーム　往復 {1} ms",
+            {std::to_wstring(n.peer.match.delay), std::to_wstring(n.peer.roundTrip < 0 ? 0 : n.peer.roundTrip * 1000 / FPS)}), 446, 52, 388, 26, 0,
                  rgb(150, 158, 186), 0);
-        const std::wstring score = L"セット  " + std::to_wstring(n.sets[0]) + L" － " + std::to_wstring(n.sets[1]);
-        if (n.stage == NetPlay::Over) banner(n.over, L"決定 / Esc で戻る", 1);
-        else if (netQuit) banner(L"退出しますか？", L"もう一度 Esc で退出（対戦はここで終わります）", 2);
-        else if (n.stage == NetPlay::Ready) banner(n.timer > 30 ? L"レディ…" : L"ゴー！", L"");
-        else if (n.stage == NetPlay::Play && n.waited > 30) banner(L"通信を待っています…", L"相手の操作が届くまで止まります", 1);
-        else if (n.stage == NetPlay::RoundEnd) banner(r.state == RoundState::Draw ? L"引き分け" : r.state == RoundState::Won0 ? L"1P の勝ち" : L"2P の勝ち", L"");
-        else if (n.stage == NetPlay::SetEnd) banner(n.wins[0] > n.wins[1] ? L"1P がセットを取りました" : L"2P がセットを取りました", score);
+        const std::wstring score = ui::tr(L"セット  ") + std::to_wstring(n.sets[0]) + L" － " + std::to_wstring(n.sets[1]);
+        if (n.stage == NetPlay::Over) banner(n.over, ui::tr(L"決定 / Esc で戻る"), 1);
+        else if (netQuit) banner(ui::tr(L"退出しますか？"), ui::tr(L"もう一度 Esc で退出（対戦はここで終わります）"), 2);
+        else if (n.stage == NetPlay::Ready) banner(n.timer > 30 ? ui::tr(L"レディ…") : ui::tr(L"ゴー！"), L"");
+        else if (n.stage == NetPlay::Play && n.waited > 30)
+            banner(ui::tr(L"通信を待っています…"), ui::tr(L"相手の操作が届くまで止まります"), 1);
+        else if (n.stage == NetPlay::RoundEnd)
+            banner(r.state == RoundState::Draw   ? ui::tr(L"引き分け")
+                   : r.state == RoundState::Won0 ? ui::tr(L"1P の勝ち")
+                                                 : ui::tr(L"2P の勝ち"),
+                   L"");
+        else if (n.stage == NetPlay::SetEnd)
+            banner(n.wins[0] > n.wins[1] ? ui::tr(L"1P がセットを取りました") : ui::tr(L"2P がセットを取りました"),
+                   score);
         else if (n.stage == NetPlay::MatchEnd)
-            banner(n.sets[0] > n.sets[1] ? L"1P の優勝！" : L"2P の優勝！",
-                   n.peer.again ? L"相手の返事を待っています…　Esc で退出" : n.peer.hisAgain ? L"相手がもう一度を希望しています　決定でもう一度　Esc で退出" : L"決定 / 一時停止ボタンでもう一度　Esc で退出");
-        else if (n.stage == NetPlay::Connecting) banner(L"次の対戦を始めます…", L"");
+            banner(n.sets[0] > n.sets[1] ? ui::tr(L"1P の優勝！") : ui::tr(L"2P の優勝！"),
+                   n.peer.again      ? ui::tr(L"相手の返事を待っています…　Esc で退出")
+                   : n.peer.hisAgain ? ui::tr(L"相手がもう一度を希望しています　決定でもう一度　Esc で退出")
+                                     : ui::tr(L"決定 / 一時停止ボタンでもう一度　Esc で退出"));
+        else if (n.stage == NetPlay::Connecting) banner(ui::tr(L"次の対戦を始めます…"), L"");
     }
     void drawArenaLobby() {
-        gfx.text(L"対戦場（Juraic Arena）", 0, 40, CANVAS_W, 60, 2, rgb(255, 255, 255), 0);
+        gfx.text(ui::tr(L"対戦場（Juraic Arena）"), 0, 40, CANVAS_W, 60, 2, rgb(255, 255, 255), 0);
         const std::wstring hidden(arenaToken.size(), L'●');
-        const std::wstring rows[6] = {L"サーバー", L"名前", L"トークン", L"対局する（相手を待つ）", L"観戦する", L"戻る"};
-        const std::wstring values[6] = {arenaServer.empty() ? L"（未入力）" : arenaServer, arenaName.empty() ? L"（未入力）" : arenaName,
-                                        arenaToken.empty() ? L"（未入力）" : showToken ? arenaToken : hidden, L"", L"", L""};
+        const std::wstring rows[6] = {ui::tr(L"サーバー"), ui::tr(L"名前"),
+                                      ui::tr(L"トークン"), ui::tr(L"対局する（相手を待つ）"),
+                                      ui::tr(L"観戦する"), ui::tr(L"戻る")};
+        const std::wstring values[6] = {arenaServer.empty() ? ui::tr(L"（未入力）") : arenaServer,
+                                        arenaName.empty() ? ui::tr(L"（未入力）") : arenaName,
+                                        arenaToken.empty() ? ui::tr(L"（未入力）")
+                                        : showToken        ? arenaToken
+                                                           : hidden,
+                                        L"",
+                                        L"",
+                                        L""};
         for (int i = 0; i < 6; ++i) {
             const float y = 140 + float(i) * 52;
             const bool on = i == arenaIndex;
@@ -2873,37 +3768,40 @@ struct App {
             gfx.text(rows[i], 244, y, 400, 34, 1, on ? rgb(255, 255, 255) : rgb(180, 188, 212));
             gfx.text(values[i] + (on && arenaEditing ? L"_" : L""), 520, y, 520, 34, 1, rgb(255, 255, 255), 1);
         }
-        const wchar_t* notes[] = {L"AI と人が対局し、レート（Glicko-2）が付く対戦場です。名前とトークンは、対戦場の運営者に登録してもらいます。",
-                                  L"相手はサーバーが決めます（先取 3）。ルールは対戦場のものを使います。対局の記録は対戦場で公開されます。",
-                                  L"対局中は一時停止できません。キーボードの Esc を 2 回押すと退出します（その対局は負けになります）。",
-                                  L"観戦は 3 秒遅れで、今行われている対局を順に映します。"};
+        const wchar_t* notes[] = {ui::tr(L"AI と人が対局し、レート（Glicko-2）が付く対戦場です。名前とトークンは、対戦場の運営者に登録してもらいます。"),
+                                  ui::tr(L"相手はサーバーが決めます（先取 3）。ルールは対戦場のものを使います。対局の記録は対戦場で公開されます。"),
+                                  ui::tr(L"対局中は一時停止できません。キーボードの Esc を 2 回押すと退出します（その対局は負けになります）。"),
+                                  ui::tr(L"観戦は 3 秒遅れで、今行われている対局を順に映します。")};
         for (int i = 0; i < 4; ++i) gfx.text(notes[i], 0, 462 + float(i) * 30, CANVAS_W, 26, 0, rgb(150, 158, 186), 0);
-        gfx.text(arenaEditing ? L"文字を入力　Backspace で消す　Ctrl+V で貼り付け　Enter / Esc で終わり"
-                              : L"↑↓ で選ぶ　Enter で決定・入力　F1 でトークンを表示 / 隠す　Esc で戻る",
+        gfx.text(arenaEditing ? ui::tr(L"文字を入力　Backspace で消す　Ctrl+V で貼り付け　Enter / Esc で終わり")
+                              : ui::tr(L"↑↓ で選ぶ　Enter で決定・入力　F1 でトークンを表示 / 隠す　Esc で戻る"),
                  0, 640, CANVAS_W, 30, 0, rgb(150, 158, 186), 0);
     }
     void drawArena() {
         const ArenaPlay& a = arena;
         const arena::MatchView& m = a.match;
         if (!a.inMatch()) {
-            gfx.text(a.watcher ? L"対戦場（観戦）" : L"対戦場（Juraic Arena）", 0, 40, CANVAS_W, 60, 2, rgb(255, 255, 255), 0);
+            gfx.text(a.watcher ? ui::tr(L"対戦場（観戦）") : ui::tr(L"対戦場（Juraic Arena）"), 0, 40, CANVAS_W, 60, 2,
+                     rgb(255, 255, 255), 0);
             if (a.stage == ArenaPlay::Over) {
-                banner(a.over, L"決定 / Esc で戻る", 1);
+                banner(a.over, ui::tr(L"決定 / Esc で戻る"), 1);
                 return;
             }
-            const wchar_t* state = a.stage == ArenaPlay::Connecting ? L"サーバーにつないでいます…"
-                                   : a.watcher                      ? L"対局が始まるのを待っています…"
-                                                                    : L"対局の相手を待っています…";
+            const wchar_t* state = a.stage == ArenaPlay::Connecting ? ui::tr(L"サーバーにつないでいます…")
+                                   : a.watcher                      ? ui::tr(L"対局が始まるのを待っています…")
+                                                                    : ui::tr(L"対局の相手を待っています…");
             gfx.text(state, 0, 220, CANVAS_W, 50, 2, rgb(255, 236, 120), 0);
-            gfx.text(a.watcher ? L"対局が始まると、3 秒遅れで映します" : L"相手が見つかると、すぐに始まります（" + arenaName + L"）", 0, 300, CANVAS_W, 34, 1,
-                     rgb(200, 206, 226), 0);
-            gfx.text(L"Esc でやめる", 0, 640, CANVAS_W, 30, 0, rgb(150, 158, 186), 0);
+            gfx.text(a.watcher ? ui::tr(L"対局が始まると、3 秒遅れで映します")
+                               : ui::format(L"相手が見つかると、すぐに始まります（{0}）", {arenaName}),
+                     0, 300, CANVAS_W, 34, 1, rgb(200, 206, 226), 0);
+            gfx.text(ui::tr(L"Esc でやめる"), 0, 640, CANVAS_W, 30, 0, rgb(150, 158, 186), 0);
             return;
         }
         const auto nameOf = [&](int seat) {
-            const std::wstring who = fromUtf8(m.name[seat]).substr(0, 16) + (m.kind[seat] == "HUMAN" ? L"（人）" : L"（AI）");
+            const std::wstring who = fromUtf8(m.name[seat]).substr(0, 16) +
+                                     (m.kind[seat] == "HUMAN" ? ui::tr(L"（人）") : ui::tr(L"（AI）"));
             return std::wstring(seat ? L"2P  " : L"1P  ") + who + L"  " + std::to_wstring(int(m.rating[seat] + 0.5)) +
-                   (!a.watcher && seat == m.seat ? L"（自分）" : L"");
+                   (!a.watcher && seat == m.seat ? ui::tr(L"（自分）") : L"");
         };
         const std::wstring names[2] = {nameOf(0), nameOf(1)};
         const Round& r = m.round.link.round;
@@ -2913,27 +3811,34 @@ struct App {
         for (int i = 0; i < 2; ++i)
             if (m.kind[i] != "HUMAN") aiNames[i] = m.name[i];
         drawTwo(r, a.view, frame, m.wins, names, m.rules.rules.winsNeeded, sets, 1, aiNames);
-        gfx.text(std::wstring(a.watcher ? L"観戦（3 秒遅れ）　" : L"対戦場　") + L"遅延 " + std::to_wstring(m.delay) + L" フレーム", 446, 52, 388, 26, 0, rgb(150, 158, 186), 0);
+        gfx.text(std::wstring(a.watcher ? ui::tr(L"観戦（3 秒遅れ）　") : ui::tr(L"対戦場　")) +
+                     ui::amount(L"遅延 {0} フレーム", m.delay),
+                 446, 52, 388, 26, 0, rgb(150, 158, 186), 0);
         // (the result of a round: the seat that won, and the own rating as it moved; at the end of a match the same of the match)
         const auto winner = [&](const std::string& result) {
-            if (result == "D") return std::wstring(L"引き分け");
+            if (result == "D") return std::wstring(ui::tr(L"引き分け"));
             const int s = result == "1" ? 1 : 0;
-            if (!a.watcher) return std::wstring(s == m.seat ? L"勝ち" : L"負け");
-            return std::wstring(s ? L"2P の勝ち" : L"1P の勝ち");
+            if (!a.watcher) return std::wstring(s == m.seat ? ui::tr(L"勝ち") : ui::tr(L"負け"));
+            return std::wstring(s ? ui::tr(L"2P の勝ち") : ui::tr(L"1P の勝ち"));
         };
         const auto ratingNote = [&]() {
-            if (a.watcher) return L"レート  1P " + std::to_wstring(int(m.rating[0] + 0.5)) + L"　2P " + std::to_wstring(int(m.rating[1] + 0.5));
+            if (a.watcher)
+                return ui::tr(L"レート  1P ") + std::to_wstring(int(m.rating[0] + 0.5)) + L"　2P " +
+                       std::to_wstring(int(m.rating[1] + 0.5));
             const int s = m.seat;
-            return L"レート  " + std::to_wstring(int(a.startRating[s] + 0.5)) + L" → " + std::to_wstring(int(m.rating[s] + 0.5));
+            return ui::tr(L"レート  ") + std::to_wstring(int(a.startRating[s] + 0.5)) + L" → " +
+                   std::to_wstring(int(m.rating[s] + 0.5));
         };
-        if (arenaQuit) banner(L"退出しますか？", L"もう一度 Esc で退出（この対局は負けになります）", 2);
+        if (arenaQuit) banner(ui::tr(L"退出しますか？"), ui::tr(L"もう一度 Esc で退出（この対局は負けになります）"), 2);
         else if (m.matchOver) {
-            const std::wstring title = m.matchEnd == "left" ? L"相手が退出しました" : m.wins[0] == m.wins[1] ? L"対局の終わり" : winner(m.wins[0] > m.wins[1] ? "0" : "1");
-            banner(a.watcher || m.matchEnd == "left" ? title : title + L"！",
-                   ratingNote() + (a.watcher ? L"　次の対局を待っています…　Esc で戻る" : L"　決定で次の対局へ　Esc で戻る"), 2);
+            const std::wstring title = m.matchEnd == "left"     ? ui::tr(L"相手が退出しました")
+                                       : m.wins[0] == m.wins[1] ? ui::tr(L"対局の終わり")
+                                                                : winner(m.wins[0] > m.wins[1] ? "0" : "1");
+            banner(a.watcher || m.matchEnd == "left" ? title : title + ui::tr(L"！"),
+                   ratingNote() + (a.watcher ? ui::tr(L"　次の対局を待っています…　Esc で戻る") : ui::tr(L"　決定で次の対局へ　Esc で戻る")), 2);
         } else if (m.roundEnded) banner(winner(m.result), ratingNote(), 2);
-        else if (!a.watcher && a.ready > 0) banner(a.ready > 30 ? L"レディ…" : L"ゴー！", L"");
-        else if (!a.watcher && a.waited > 30) banner(L"通信を待っています…", L"相手の操作が届くまで止まります", 1);
+        else if (!a.watcher && a.ready > 0) banner(a.ready > 30 ? ui::tr(L"レディ…") : ui::tr(L"ゴー！"), L"");
+        else if (!a.watcher && a.waited > 30) banner(ui::tr(L"通信を待っています…"), ui::tr(L"相手の操作が届くまで止まります"), 1);
     }
     void drawToko() {
         const Round& r = toko.game.round;
@@ -2951,37 +3856,66 @@ struct App {
         };
         wchar_t score[16];
         swprintf_s(score, L"%08d", p.scoring.score);
-        row(96, L"スコア", score);
-        row(180, L"手数", std::to_wstring(p.moves));
-        row(264, L"最大連鎖", std::to_wstring(toko.maxChain) + L" 連鎖");
-        row(348, L"直前の連鎖", toko.lastChain ? std::to_wstring(toko.lastChain) + L" 連鎖  " + std::to_wstring(toko.lastPoints) + L" 点" : L"―");
+        row(96, ui::tr(L"スコア"), score);
+        row(180, ui::tr(L"手数"), std::to_wstring(p.moves));
+        row(264, ui::tr(L"最大連鎖"), std::to_wstring(toko.maxChain) + ui::tr(L" 連鎖"));
+        row(348, ui::tr(L"直前の連鎖"),
+            toko.lastChain ? std::to_wstring(toko.lastChain) + ui::tr(L" 連鎖  ") + std::to_wstring(toko.lastPoints) +
+                                 ui::tr(L" 点")
+                           : L"―");
         wchar_t time[32];
         swprintf_s(time, L"%d:%02d", int(r.frame / 3600), int(r.frame / 60 % 60));
-        row(432, L"時間", time);
-        gfx.text(L"シード  " + std::to_wstring(toko.seed), lx, 530, 320, 26, 1, rgb(200, 206, 226));
-        if (toko.hasBoard) gfx.text(L"練習盤面  " + toko.boardName, lx, 562, 340, 26, 0, rgb(160, 220, 170));
+        row(432, ui::tr(L"時間"), time);
+        gfx.text(ui::tr(L"シード  ") + std::to_wstring(toko.seed), lx, 530, 320, 26, 1, rgb(200, 206, 226));
+        if (toko.hasBoard) gfx.text(ui::tr(L"練習盤面  ") + toko.boardName, lx, 562, 340, 26, 0, rgb(160, 220, 170));
         drawAllClear(p, x0, y0);
 
         // right: prediction and keys
         const float rx = x0 + W * CELL + 130;
         if (settings.prediction && p.phase == Phase::Control) {
             gfx.round(rectF(rx, y0, rx + 360, y0 + 150), 10, rgb(40, 46, 70));
-            gfx.text(L"連鎖の予測", rx + 16, y0 + 8, 300, 26, 0, rgb(150, 158, 186));
+            gfx.text(ui::tr(L"連鎖の予測"), rx + 16, y0 + 8, 300, 26, 0, rgb(150, 158, 186));
             const Prediction& q = toko.prediction;
-            gfx.text(L"今の位置に置くと", rx + 16, y0 + 38, 330, 26, 0, rgb(200, 206, 226));
-            gfx.text(q.chains ? std::to_wstring(q.chains) + L" 連鎖  " + std::to_wstring(q.points) + L" 点" : L"消えない", rx + 16, y0 + 58, 330, 34, 1,
-                     q.chains ? rgb(255, 236, 120) : rgb(255, 255, 255));
-            gfx.text(L"この組でできる最大", rx + 16, y0 + 92, 330, 26, 0, rgb(200, 206, 226));
-            gfx.text(q.bestChains ? std::to_wstring(q.bestChains) + L" 連鎖  " + std::to_wstring(q.bestPoints) + L" 点" : L"消えない", rx + 16, y0 + 112, 330,
-                     34, 1, q.bestChains ? rgb(255, 236, 120) : rgb(255, 255, 255));
+            gfx.text(ui::tr(L"今の位置に置くと"), rx + 16, y0 + 38, 330, 26, 0, rgb(200, 206, 226));
+            gfx.text(q.chains
+                         ? std::to_wstring(q.chains) + ui::tr(L" 連鎖  ") + std::to_wstring(q.points) + ui::tr(L" 点")
+                         : ui::tr(L"消えない"),
+                     rx + 16, y0 + 58, 330, 34, 1, q.chains ? rgb(255, 236, 120) : rgb(255, 255, 255));
+            gfx.text(ui::tr(L"この組でできる最大"), rx + 16, y0 + 92, 330, 26, 0, rgb(200, 206, 226));
+            gfx.text(q.bestChains ? std::to_wstring(q.bestChains) + ui::tr(L" 連鎖  ") + std::to_wstring(q.bestPoints) +
+                                        ui::tr(L" 点")
+                                  : ui::tr(L"消えない"),
+                     rx + 16, y0 + 112, 330, 34, 1, q.bestChains ? rgb(255, 236, 120) : rgb(255, 255, 255));
         }
-        const wchar_t* help[] = {L"移動・回転は「操作の割り当て」のとおり（↑ でも右回転）", L"Backspace / LB   1 手戻す（続けて押すとさらに戻る）", L"R / Y   同じツモでやり直す",
-                                 L"N / Back   新しいツモ（割り当ては変更可）", L"O   盤面ファイルから練習", L"E   空の盤面に戻す", L"Ctrl+C / Ctrl+V   シードのコピー / 貼り付け",
-                                 L"F5   ここまでをリプレイに保存", L"一時停止ボタン / Pause   一時停止", L"Esc   メニューへ"};
+        const wchar_t* help[] = {ui::tr(L"移動・回転は「操作の割り当て」のとおり（↑ でも右回転）"),
+                                 ui::tr(L"Backspace / LB   1 手戻す（続けて押すとさらに戻る）"),
+                                 ui::tr(L"R / Y   同じツモでやり直す"),
+                                 ui::tr(L"N / Back   新しいツモ（割り当ては変更可）"),
+                                 ui::tr(L"O   盤面ファイルから練習"),
+                                 ui::tr(L"E   空の盤面に戻す"),
+                                 ui::tr(L"Ctrl+C / Ctrl+V   シードのコピー / 貼り付け"),
+                                 ui::tr(L"F5   ここまでをリプレイに保存"),
+                                 ui::tr(L"一時停止ボタン / Pause   一時停止"),
+                                 ui::tr(L"Esc   メニューへ")};
         for (int i = 0; i < 10; ++i) gfx.text(help[i], rx, y0 + 180 + i * 28.f, 440, 26, 0, rgb(150, 158, 186));
-        if (toko.paused) gfx.text(L"一時停止中", x0 - 60, y0 + 250, W * CELL + 120, 50, 2, rgb(255, 255, 255), 0);
+        if (toko.paused) gfx.text(ui::tr(L"一時停止中"), x0 - 60, y0 + 250, W * CELL + 120, 50, 2, rgb(255, 255, 255), 0);
         if (r.state != RoundState::Playing)
-            gfx.text(L"R でやり直し　Backspace で 1 手戻す", x0 - 80, y0 + CLEAR_H * CELL + 14, W * CELL + 160, 30, 1, rgb(255, 236, 120), 0);
+            gfx.text(ui::tr(L"R でやり直し　Backspace で 1 手戻す"), x0 - 80, y0 + CLEAR_H * CELL + 14, W * CELL + 160,
+                     30, 1, rgb(255, 236, 120), 0);
+    }
+    std::wstring replayUndoText() const {
+        const int key = input.replayUndo(LAYOUT_KEYS1);
+        std::wstring text = key == VK_BACK ? L"Backspace" : codeName(LAYOUT_KEYS1, key);
+        bool shown[LAYOUT_COUNT]{};
+        for (int i = 0; i < std::max(1, pads.count()); ++i) {
+            const int layout = pads.count() ? layoutOf(2 + i, pads) : LAYOUT_XBOX;
+            if (shown[layout]) continue;
+            shown[layout] = true;
+            const int button = input.replayUndo(layout);
+            text += L" / ";
+            text += button < 0 ? ui::tr(L"オフ") : codeName(layout, button);
+        }
+        return text;
     }
     void drawViewer() {
         const Viewer& w = viewer;
@@ -3003,7 +3937,10 @@ struct App {
                 const int seat = s == RoundState::Won0 ? 0 : 1;
                 const bool match = s != RoundState::Draw && w.wins[seat] >= rules.winsNeeded && (rules.setsNeeded <= 1 || sets[seat] >= rules.setsNeeded);
                 gfx.round(rectF(534, 196, 746, 256), 12, rgb(20, 24, 44, 0.9f));
-                gfx.fitText(s == RoundState::Draw ? L"引き分け" : std::wstring(seat ? L"2P" : L"1P") + (match ? L" の優勝！" : L" の勝ち"), 538, 200, 204, 51, 2, rgb(255, 236, 120), 0);
+                gfx.fitText(s == RoundState::Draw ? ui::tr(L"引き分け")
+                                                  : std::wstring(seat ? L"2P" : L"1P") +
+                                                        (match ? ui::tr(L" の優勝！") : ui::tr(L" の勝ち")),
+                            538, 200, 204, 51, 2, rgb(255, 236, 120), 0);
             }
         } else {
             const Player& p = w.game.round.player[0];
@@ -3014,37 +3951,91 @@ struct App {
             drawAllClear(p, 420, 96);
         }
         // (between the fields, clear of the garbage above them)
-        gfx.fitText(L"リプレイ  " + w.name + L"   ラウンド " + std::to_wstring(w.round + 1) + L" / " + std::to_wstring(w.replay.rounds.size()), 440, 40, 400, 26, 0,
-                    rgb(160, 220, 170), 0);
-        const std::wstring state = w.finished ? L"終わり" : w.paused ? L"一時停止中" : L"";
+        gfx.fitText(ui::format(L"リプレイ  {0}   ラウンド {1} / {2}",
+                               {w.name, std::to_wstring(w.round + 1), std::to_wstring(w.replay.rounds.size())}),
+                    440, 40, 400, 26, 0, rgb(160, 220, 170), 0);
+        const std::wstring state = w.finished ? ui::tr(L"終わり") : w.paused ? ui::tr(L"一時停止中") : L"";
         if (w.replay.players == 2) {
             // (the keys: in one line between the scores, below the win chances; a message has the line for itself)
             gfx.text(state, 540, 264, 200, 30, 1, rgb(255, 236, 120), 0);
+            if (viewerHelp)
+                gfx.fitText(ui::tr(L"Space 一時停止　← → 押している間 巻き戻し / 4 倍速（停止中は 1 フレームずつ）"),
+                            384, 677, 512, 22, 0, rgb(150, 158, 186), 0);
             if (viewerHelp && !messageTimer)
-                gfx.fitText(L"Space 一時停止　→ 押している間 4 倍速　R 最初から　H 説明を隠す　Esc メニューへ", 384, 690, 512, 26, 0, rgb(150, 158, 186), 0);
+                gfx.fitText(ui::format(L"{0} 1 組戻す　R 最初から　H 説明を隠す　Esc メニューへ",
+                                       {replayUndoText()}), 384, 696, 512, 22,
+                            0, rgb(150, 158, 186), 0);
             return;
         }
         // (beside the one field)
         gfx.text(state, 760, 400, 400, 30, 1, rgb(255, 236, 120));
-        const wchar_t* help[] = {L"Space　一時停止", L"→　押している間 4 倍速", L"R　最初から", L"H　この説明を隠す", L"Esc　メニューへ"};
-        for (int i = 0; viewerHelp && i < 5; ++i) gfx.text(help[i], 760, 436 + i * 26.f, 400, 26, 0, rgb(150, 158, 186));
+        const std::wstring help[] = {ui::tr(L"Space　一時停止"),
+                                 ui::tr(L"←　押している間 巻き戻し（停止中は 1 フレーム戻す）"),
+                                 ui::tr(L"→　押している間 4 倍速（停止中は 1 フレーム進める）"),
+                                 ui::format(L"{0}　1 組戻す（続けて押すとさらに戻る）", {replayUndoText()}),
+                                 ui::tr(L"R　最初から"),
+                                 ui::tr(L"H　この説明を隠す"),
+                                 ui::tr(L"Esc　メニューへ")};
+        for (int i = 0; viewerHelp && i < 7; ++i) gfx.fitText(help[i], 760, 436 + i * 26.f, 500, 26, 0, rgb(150, 158, 186));
     }
     // The picture the settings give a place, drawn over `area` (the whole canvas, or a field in the
     // place of its plain ground). False: there is none, or it cannot be read (said once).
+#if defined(__ANDROID__) || defined(JURAIC_MOBILE_TEST)
+    struct PicturePath {
+        std::filesystem::path path;
+        std::filesystem::file_time_type modified{};
+        std::wstring name;
+        int dim = -1;
+    } paths[PICTURE_PLACES];
+    int checkedScreen = -1;
+    std::chrono::steady_clock::time_point checkPictures{};
+    void refreshPictures() {
+        const auto now = std::chrono::steady_clock::now();
+        const bool poll = int(screen) != checkedScreen || now >= checkPictures;
+        if (poll) {
+            checkedScreen = int(screen);
+            checkPictures = now + std::chrono::seconds(1);
+        }
+        for (int i = 0; i < PICTURE_PLACES; ++i) {
+            auto& p = paths[i];
+            const auto name = settings.background[i] ? settings.backgroundName[i] : std::wstring();
+            if (!poll && p.name == name && p.dim == settings.backgroundDim) continue;
+            const auto path = name.empty() ? std::filesystem::path{} :
+                mediaFile(L"background", std::filesystem::path(PICTURE_FOLDERS[i]) / name);
+            std::error_code error;
+            const auto modified = name.empty() ? std::filesystem::file_time_type{} :
+                std::filesystem::last_write_time(path, error);
+            if (p.path != path || p.modified != modified || p.dim != settings.backgroundDim) {
+                if (p.path != path || p.modified != modified) backdrop[i].release();
+                if (i < 2) gfx.fields[i] = {};
+                p = {path, modified, name, settings.backgroundDim};
+            }
+        }
+    }
+#endif
     bool showPicture(int place, const RectF& area) {
         const std::wstring& name = settings.backgroundName[place];
         if (!settings.background[place] || name.empty()) return false;
+#if defined(__ANDROID__) || defined(JURAIC_MOBILE_TEST)
+        backdropShown[place] = backdrop[place].draw(gfx, paths[place].path, area, settings.backgroundDim);
+#else
         backdropShown[place] = backdrop[place].draw(gfx, mediaFile(L"background", std::filesystem::path(PICTURE_FOLDERS[place]) / name), area, settings.backgroundDim);
+#endif
         if (!backdropShown[place] && backdropFailed[place] != name) {
             backdropFailed[place] = name;
-            say(L"背景を読めませんでした: " + name);
+            say(ui::format(L"背景を読めませんでした: {0}", {name}));
         }
         return backdropShown[place];
     }
     std::function<bool(const RectF&)> fieldPicture(int place) {
+#if defined(__ANDROID__) || defined(JURAIC_MOBILE_TEST)
+        gfx.field = place;
+        gfx.shown = &backdropShown[place];
+#endif
         return [this, place](const RectF& area) { return showPicture(place, area); };
     }
     void draw(float width, float height) {
+        gfx.beginText();
 #ifdef _WIN32
         gfx.rt->BeginDraw();
         gfx.rt->SetTransform(D2D1::Matrix3x2F::Identity());
@@ -3057,6 +4048,9 @@ struct App {
 #endif
         gfx.fill(rectF(0, 0, CANVAS_W, CANVAS_H), rgb(28, 32, 54));
         for (bool& shown : backdropShown) shown = false;
+#if defined(__ANDROID__) || defined(JURAIC_MOBILE_TEST)
+        refreshPictures();
+#endif
         gfx.shadow = showPicture(PICTURE_OTHER, rectF(0, 0, CANVAS_W, CANVAS_H)); // (text over a picture gets a dark edge)
         switch (screen) {
         case Screen::Menu: drawMenu(); break;
@@ -3073,13 +4067,14 @@ struct App {
         case Screen::RealGame: drawRealGame(); break;
 #endif
         }
+        drawWaiting();
         if (messageTimer) {
             const float alpha = std::min(1.f, float(messageTimer) / 30.f);
             const std::wstring tag = isNetLevel(messageLevel) ? L"Lv" + std::to_wstring(messageLevel) : std::wstring();
             const size_t at = tag.empty() ? std::wstring::npos : message.find(tag);
             const TextTint level{at == std::wstring::npos ? 0 : at, tag.size(), levelTint(netLevelColor(messageLevel), alpha)};
             if (messageLevel == 51 && message.find(L"Lv51Ex") != std::wstring::npos)
-                gfx.level(message, 0, 692, CANVAS_W, 26, 0, rgb(255, 236, 120, alpha), 0, uiFrame, false);
+                gfx.level(message, 8, 692, CANVAS_W - 16, 26, 0, rgb(255, 236, 120, alpha), 0, uiFrame);
             else gfx.text(message, 0, 692, CANVAS_W, 26, 0, rgb(255, 236, 120, alpha), 0, at != std::wstring::npos ? &level : nullptr);
         }
     }
@@ -3097,6 +4092,9 @@ struct App {
 #else
         int width = 0, height = 0;
         windowPixels(window, width, height);
+#ifdef __ANDROID__
+        window.enlarged = window.frame.begin(settings.detail, width, height);
+#endif
         draw(float(width), float(height));
         showFrame(window, gfx.raster);
 #endif
@@ -3124,12 +4122,37 @@ struct App {
 #endif
                  : frames == -8 ? Screen::ArenaLobby : frames == -9 || frames == -10 ? Screen::Arena
                  : frames < 0 ? Screen::Settings : frames == 0 ? Screen::Menu : mode == 8 ? Screen::Net : mode >= 2 ? Screen::Versus : Screen::Toko;
-        if (frames <= -11 && frames > -11 - SETTING_SECTIONS) {
+        if ((frames <= -11 && frames >= -14) || frames == -17) {
             // (-11 to -14: the parts of the settings screen, the cursor on the first setting that can be chosen)
-            settingSection = -11 - frames, settingInside = true, settingIndex = -1;
+            settingSection = frames == -17 ? SEC_LANGUAGE : -11 - frames, settingInside = true, settingIndex = -1;
             SettingsTable table(settings);
             for (size_t i = 0; i < table.items.size() && settingIndex < 0; ++i)
                 if (table.items[i].section == settingSection && table.enabled(table.items[i], settings)) settingIndex = int(i);
+        }
+        if (frames == -17) {
+            const int first = settings.language;
+            for (int i = 1; i <= 3; ++i) {
+                selfNav = 1u << NAV_RIGHT;
+                updateSettings();
+                selfNavWas = selfNav;
+                selfNav = 0;
+                updateSettings();
+                selfNavWas = 0;
+                const int choice = (first + i) % 3;
+                const bool en = choice == 2 || (choice == 0 && !japaneseSystem());
+                if (settings.language != choice || ui::inEnglish() != en ||
+                    std::wstring_view(menuText(MENU_SETTINGS)) != (en ? L"Settings" : ui::Label(L"設定").text.ja))
+                    return 18;
+            }
+        }
+        if (frames == -16) {
+            std::wistringstream given(selfTestSetting(L"JURAIC_SELFTEST_REPLAY"));
+            int on = 0;
+            std::wstring file;
+            given >> on >> std::ws;
+            if (!std::getline(given, file) || !openReplay(file)) return 7;
+            for (int f = 0; f < on; ++f) updateViewer();
+            viewer.paused = true;
         }
         // (JURAIC_SELFTEST_ALL_CLEAR set: the picture is taken with "all clear" shown on every field, for looking at where it stands)
         const bool showAllClear = !selfTestSetting(L"JURAIC_SELFTEST_ALL_CLEAR").empty();
@@ -3277,7 +4300,7 @@ struct App {
             if (frames == -15) {
                 frame(right), frame(0);
                 good = good && realGame.cancels() && realGame.shownLevel() == ai::LAST_LEVEL;
-#if JURAIC_NET_SEAT
+#if JURAIC_NET_SEAT && JURAIC_REALGAME_MEMORY
                 if (const std::wstring curve = selfTestSetting(L"JURAIC_SELFTEST_CHANCE"); !curve.empty()) {
                     std::ifstream in{std::filesystem::path(curve)};
                     realgame::seatChance14.begin();
@@ -3295,7 +4318,7 @@ struct App {
 #endif
             selfNav = selfNavWas = 0;
             if (!good) result = 16;
-            say(good ? L"実機対戦の設定画面のテストに合格しました" : L"実機対戦の設定画面のテストに失敗しました");
+            say(good ? ui::tr(L"実機対戦の設定画面のテストに合格しました") : ui::tr(L"実機対戦の設定画面のテストに失敗しました"));
         }
 #endif
         if (frames == -6) {
@@ -3328,6 +4351,39 @@ struct App {
             mouseDown = false, updateVersus();
             at(0, true), mouseDown = false, updateVersus();
             good = good && settings.aiLevel == 25 && v.state == Versus::MatchEnd;
+            // OK and back of a controller: not taken as the end comes on the screen, nor from a button held since then; taken after it.
+            const auto button = [&](Nav key, int shown, bool held) {
+                v.state = Versus::MatchEnd, screen = Screen::Versus, endShown = shown;
+                selfNav = 1u << key, selfNavWas = held ? selfNav : 0;
+                updateVersus();
+                selfNav = selfNavWas = 0, endShown = 0;
+                return v.state != Versus::MatchEnd || screen != Screen::Versus;
+            };
+            for (const Nav key : {NAV_OK, NAV_BACK})
+                good = good && !button(key, 1, false) && !button(key, END_HOLD, false) && !button(key, END_HOLD + 1, true) && button(key, END_HOLD + 1, false);
+            good = good && button(NAV_START, 1, false); // (the button of the pause begins the next match at once)
+            // The word that the line is gone stands as long before a button of the pair takes it away, in a round and after a match; the end
+            // of a match seen before it does not count for it.
+            for (const bool after : {false, true})
+                for (const Nav key : {NAV_OK, NAV_BACK}) {
+                    net = NetPlay{};
+                    screen = Screen::Net, net.stage = after ? NetPlay::MatchEnd : NetPlay::Play;
+                    for (int f = 0; f < 100; ++f) countEnd();
+                    good = good && endShown == (after ? 100 : 0);
+                    net.stage = NetPlay::Over;
+                    int left = 0;
+                    for (int f = 1; f <= 2 * END_HOLD && !left; ++f) { // (pressed in every other frame)
+                        countEnd();
+                        selfNavWas = 0, selfNav = f % 2 ? 1u << key : 0;
+                        updateNet();
+                        if (screen != Screen::Net) left = f;
+                    }
+                    selfNav = selfNavWas = 0;
+                    good = good && left == END_HOLD + 2 && screen == Screen::NetLobby;
+                }
+            countEnd();
+            good = good && !endShown;
+            v.state = Versus::MatchEnd, screen = Screen::Versus;
 #ifdef _WIN32
             // The window's part (windowProc), on a window that is never shown: the button that goes down takes the
             // mouse, so that its release and the pointer are heard outside the window too; the release gives the mouse
@@ -3538,13 +4594,37 @@ struct App {
                 const std::filesystem::path file = out.parent_path() / L"selftest.jfreplay";
                 Replay loaded;
                 if (!saveReplay(file, v.replay) || !loadReplay(file, loaded) || loaded.rounds.size() != v.replay.rounds.size()) return 7;
+                if (asRecorded(loaded) != true) result = 8;
                 viewer = Viewer{};
                 viewer.replay = loaded;
                 viewer.name = file.stem().wstring();
                 viewer.startRound();
                 screen = Screen::Replay;
                 focused = false; // no keys, no controllers
-                for (int f = 0; f < frames * 2 + Viewer::ROUND_REST * int(loaded.rounds.size()) && !viewer.finished; ++f) updateViewer();
+                const auto toTheEnd = [&] {
+                    for (int f = 0; f < frames * 2 + Viewer::ROUND_REST * int(loaded.rounds.size()) && !viewer.finished; ++f) updateViewer();
+                };
+                toTheEnd();
+                // Back by the direction held down, by a pair, and a frame at a time while it is stopped; then on to the same end.
+                const auto held = [&](unsigned bits, int n) {
+                    for (int f = 0; f <= n; ++f) ++uiFrame, selfNav = f < n ? bits : 0, updateViewer(), selfNavWas = selfNav;
+                };
+                const size_t last = viewer.round;
+                if (const size_t end = viewer.frame; end > 300) {
+                    held(1u << NAV_LEFT, 20);
+                    bool good = !viewer.finished && viewer.round == last && viewer.frame == end - 79; // (and one on as it is let go)
+                    held(1u << NAV_OK, 1);
+                    const size_t stopped = viewer.frame;
+                    held(1u << NAV_LEFT, 1);
+                    good = good && viewer.paused && viewer.frame == stopped - 1;
+                    held(1u << NAV_RIGHT, 1), held(1u << NAV_RIGHT, 1);
+                    good = good && viewer.frame == stopped + 1;
+                    held(1u << NAV_UNDO, 1);
+                    good = good && viewer.frame < stopped && viewer.round == last;
+                    held(1u << NAV_OK, 1);
+                    if (!good || viewer.paused) result = 8;
+                }
+                toTheEnd();
                 const Game& a = v.game;
                 const Game& b = viewer.game;
                 for (int i = 0; i < 2; ++i)
@@ -3576,6 +4656,7 @@ struct App {
             Settings guestSettings = settings;
             guestSettings.rules.colors = settings.rules.colors == 4 ? 5 : 4, guestSettings.rules.winsNeeded = 5, guestSettings.rules.setsNeeded = 3;
             guestSettings.rules.preInput = !settings.rules.preInput, guestSettings.quickDrop = !settings.quickDrop;
+            guestSettings.language = settings.language == 2 ? 1 : 2;
             guestSettings.volume = settings.volume == 35 ? 40 : 35;
             guest->join(std::make_unique<FakeLine>(wire, 1), guestSettings, "guest");
             ScriptBot bots[2];
@@ -3603,15 +4684,21 @@ struct App {
             if (!stop && (net.stage != NetPlay::MatchEnd || guest->stage != NetPlay::MatchEnd || net.replay.rounds.size() != guest->replay.rounds.size())) result = 13;
             if (!stop && !result) {
                 const juraic::Rules& his = guest->settings.rules;
-                if (his.colors != settings.rules.colors || his.winsNeeded != settings.rules.winsNeeded || his.setsNeeded != settings.rules.setsNeeded || his.preInput != settings.rules.preInput ||
-                    guest->settings.quickDrop != settings.quickDrop || guest->settings.diagonal != guestSettings.diagonal || guest->settings.volume != guestSettings.volume)
+                if (his.colors != settings.rules.colors || his.winsNeeded != settings.rules.winsNeeded ||
+                    his.setsNeeded != settings.rules.setsNeeded || his.preInput != settings.rules.preInput ||
+                    guest->settings.quickDrop != settings.quickDrop ||
+                    guest->settings.diagonal != guestSettings.diagonal ||
+                    guest->settings.volume != guestSettings.volume ||
+                    guest->settings.language != guestSettings.language)
                     result = 13;
                 // (the button of the quick drop is there with the setting given, and not without it)
                 if (!(personButtons(0, 0, true, true) & BTN_DROP) || (personButtons(0, 0, true, false) & BTN_DROP)) result = 13;
                 // (and of the host's settings nothing was sent but what a match needs)
                 const std::string sent = NetPlay::rulesText(settings);
-                if (sent.find("colors=") == std::string::npos || sent.find("preInput=") == std::string::npos || sent.find("quickDrop=") == std::string::npos || sent.find("diagonal=") != std::string::npos ||
-                    sent.find("volume=") != std::string::npos || sent.find("aiLevel=") != std::string::npos)
+                if (sent.find("colors=") == std::string::npos || sent.find("preInput=") == std::string::npos ||
+                    sent.find("quickDrop=") == std::string::npos || sent.find("diagonal=") != std::string::npos ||
+                    sent.find("language=") != sent.npos || sent.find("volume=") != std::string::npos ||
+                    sent.find("aiLevel=") != std::string::npos)
                     result = 13;
             }
             for (size_t i = 0; !stop && !result && i < net.replay.rounds.size(); ++i)
@@ -3631,7 +4718,7 @@ struct App {
                     if (std::to_string(int(game->round.state)) + " " + std::to_string(game->round.frame) != ends[i]) result = 13;
                 }
                 // (--check-replay plays the file the same way: every round must end as the match did, to the score and the fields)
-                if (replayResult(loaded) != summaries) result = 13;
+                if (replayResult(loaded) != summaries || asRecorded(loaded) != true) result = 13;
                 // (a file dropped on the window while the match is on is not opened: the line would stay open behind another screen)
                 openDropped(file);
                 if (screen != Screen::Net || !net.peer.line) result = 13;
@@ -3668,7 +4755,7 @@ struct App {
             }
 #endif
             std::wstring heard;
-            const wchar_t* const sceneNames[MUSIC_SCENES] = {L"対戦", L"とこ", L"メニュー"};
+            const wchar_t* const sceneNames[MUSIC_SCENES] = {ui::tr(L"対戦"), ui::tr(L"とこ"), ui::tr(L"メニュー")};
             for (int scene : {int(MUSIC_OTHER), int(MUSIC_VERSUS), int(MUSIC_TOKO), int(MUSIC_OTHER)}) {
                 musicSceneForced = scene;
                 for (int i = 0; i < 1000 || (musicJob.valid() && i < 9000); ++i) {
@@ -3689,8 +4776,10 @@ struct App {
                     if (settled && i >= 25) break;
                 }
                 const bool on = audio.musicOn() && musicPlaying == musicWanted;
-                if (!musicWanted.empty()) heard += std::wstring(L"　") + sceneNames[scene] + L": " + (on ? musicPlaying : L"鳴っていません");
-                else heard += std::wstring(L"　") + sceneNames[scene] + L": なし";
+                if (!musicWanted.empty())
+                    heard += std::wstring(L"　") + sceneNames[scene] + L": " +
+                             (on ? musicPlaying : ui::tr(L"鳴っていません"));
+                else heard += std::wstring(L"　") + sceneNames[scene] + ui::tr(L": なし");
                 if (!musicWanted.empty() && !on) result = 10;
                 if (musicWanted.empty() && audio.musicOn()) result = 10;
             }
@@ -3703,10 +4792,108 @@ struct App {
                 for (Player& p : g->round.player) p.scoring.allClear = true;
         // (JURAIC_SELFTEST_WEAK set: the picture of a match is taken with the words for an AI short of time, for looking at where they stand)
         if (!selfTestSetting(L"JURAIC_SELFTEST_WEAK").empty()) versus.weak = true;
+        if (!selfTestSetting(L"JURAIC_SELFTEST_WAITING").empty()) wanted = Wanted::FromMenu, wantedName = L"Lv51Ex";
         // (JURAIC_SELFTEST_WINS set: the picture of a match is taken with these numbers of rounds and sets to win and won)
         if (int n[6]{}; swscanf_s(selfTestSetting(L"JURAIC_SELFTEST_WINS").c_str(), L"%d %d %d %d %d %d", &n[0], &n[1], &n[2], &n[3], &n[4], &n[5]) == 6) {
             settings.rules.winsNeeded = n[0], settings.rules.setsNeeded = n[1];
             versus.wins[0] = n[2], versus.wins[1] = n[3], versus.sets[0] = n[4], versus.sets[1] = n[5];
+        }
+        // Exercise overlays without opening a connection or reading another window.
+        const auto scene = selfTestSetting(L"JURAIC_SELFTEST_SCENE");
+        if (!scene.empty()) {
+            messageTimer = 0;
+            message.clear();
+            if (scene == L"host" || scene == L"guest") {
+                screen = Screen::Net;
+                net.peer.host = scene == L"host";
+                net.stage = NetPlay::Connecting;
+            } else if (scene == L"arena" || scene == L"spectate" || scene == L"rating") {
+                screen = Screen::Arena;
+                arena.watcher = scene == L"spectate";
+                arena.stage = arena.watcher ? ArenaPlay::Watching : ArenaPlay::Playing;
+                auto& match = arena.match;
+                match.on = true;
+                match.seat = 0;
+                match.name[0] = "Alex";
+                match.name[1] = "Juraic";
+                match.kind[0] = "HUMAN";
+                match.kind[1] = "AI";
+                match.round.startFull(settings.rules, 4242, 111, match.delay);
+                match.matchOver = scene == L"rating";
+                match.wins[0] = match.matchOver ? 3 : 1;
+                arena.startRating[0] = 1490;
+            } else if (scene == L"pause") {
+                toko.paused = versus.paused = true;
+            } else if (scene == L"chance50" || scene == L"chanceEx" || scene == L"chanceWatch") {
+                // Fixed readings for the offscreen preview, independent of the installed weights.
+                versus.watching = scene == L"chanceWatch";
+                for (int i = versus.watching ? 0 : 1; i < 2; ++i) {
+                    versus.seat(i, "random", settings, false);
+                    const bool ex = i == 0 || scene == L"chanceEx";
+                    versus.seatLog[i].name = ex ? "lv51ex" : versus.watching ? "lv51" : "lv50";
+                    versus.agentName[i] = ex ? L"Lv51Ex" : versus.watching ? L"Lv51" : L"Lv50";
+                    versus.chance[i] = std::make_shared<lv50::Chance>();
+                    int frame = 0;
+                    for (float p : {0.5f, 0.44f, 0.57f, 0.62f, 0.54f, 0.69f})
+                        versus.chance[i]->add(frame += 40, i ? p : 1 - p, 12345);
+                }
+            } else if (scene == L"chanceRows") {
+                SettingsTable table(settings);
+                const auto press = [&](int key) {
+                    selfNav = 1u << key;
+                    updateSettings();
+                    selfNavWas = selfNav;
+                    selfNav = 0;
+                    updateSettings();
+                    selfNavWas = 0;
+                };
+                const int first = settingIndex;
+                const auto seek = [&](std::string_view key) {
+                    for (size_t n = 0; n < table.items.size(); ++n) {
+                        if (table.items.at(settingIndex).key == key) return true;
+                        press(NAV_DOWN);
+                    }
+                    return false;
+                };
+                if (!seek("aiChanceVersus")) return 19;
+                press(NAV_RIGHT);
+                if (settings.aiChanceVersus || !settings.aiChanceWatch) return 19;
+                press(NAV_DOWN);
+                if (table.items.at(settingIndex).key != "aiChanceWatch") return 19;
+                press(NAV_LEFT);
+                if (settings.aiChanceWatch || settings.aiChanceVersus) return 19;
+                if (!seek(table.items.at(first).key)) return 19;
+                press(NAV_UP);
+                if (settingIndex <= first) return 19;
+                press(NAV_DOWN);
+                if (settingIndex != first || !seek("aiChanceWatch")) return 19;
+            } else if (scene == L"watch") {
+                versus.watching = true;
+                for (int seat = 0; seat < 2; ++seat) {
+                    versus.seat(seat, "random", settings, false);
+                    versus.farAwayRound[seat] = seat ? 1 : 2;
+                }
+                versus.seatLog[0].name = "lv51ex";
+                versus.seatLog[1].name = "lv51ex";
+                versus.agentName[0] = L"Lv51Ex";
+                versus.agentName[1] = L"Lv51Ex";
+            } else if (scene == L"solo") {
+                viewer.replay = Replay{settings, 1, TIMING_VERSION, {toko.game.log}};
+                viewer.name = L"toko";
+                viewer.startRound();
+                viewer.paused = true;
+                screen = Screen::Replay;
+            } else if (scene == L"bind") {
+                binding = true;
+                bindIndex = 3;
+            } else if (scene == L"last") {
+                SettingsTable table(settings);
+                for (size_t i = 0; i < table.items.size(); ++i)
+                    if (table.items[i].section == settingSection) settingIndex = int(i);
+            } else if (scene == L"error") {
+                say(ui::format(L"Lv{0} の代わりに Lv39Ex が打ちます（{1}）",
+                    {L"50", shownReason("lv50 フォルダーの net.lbin がありません")}), 50);
+            }
         }
         draw(CANVAS_W, CANVAS_H);
 #ifdef _WIN32
@@ -3751,9 +4938,7 @@ struct Running {
     ~Running() {
         app = nullptr;
         game.reset();
-        lv50::settle(50);
-        lv50::settle(51);
-        lv50::settle(lv50::FAR_WEIGHT);
+        for (const int weight : lv50::WEIGHTS) lv50::settle(weight);
     }
     Running(const Running&) = delete;
     Running& operator=(const Running&) = delete;
@@ -3850,12 +5035,23 @@ __declspec(noinline) void stallForTest(int seconds, bool answering) {
 // What the window was told since the last frame (SDL): keys, typed text, the mouse, focus, a dropped file, closing.
 void handleEvents(App& a) {
     for (SDL_Event e; SDL_PollEvent(&e);) {
+#ifdef __ANDROID__
+        if (e.type == SDL_EVENT_WINDOW_FOCUS_LOST) a.pads.events.clear(), a.pads.axes.clear();
+        if (a.focused) a.pads.remember(e);
+#endif
         switch (e.type) {
         case SDL_EVENT_QUIT: a.quit = true; break;
         case SDL_EVENT_WINDOW_FOCUS_GAINED: a.focused = true; break;
         case SDL_EVENT_WINDOW_FOCUS_LOST: a.focused = false, a.mouseDown = false, forgetAllKeys(); break;
         case SDL_EVENT_KEY_DOWN:
+#ifdef __ANDROID__
+        case SDL_EVENT_KEY_UP:
+            if (a.focused && !e.key.repeat)
+                if (const int vk = virtualKey(e.key.scancode)) keyEvents.note(vk, e.key.down);
+            break;
+#else
         case SDL_EVENT_KEY_UP: noteKey(e.key.scancode, e.type == SDL_EVENT_KEY_DOWN); break;
+#endif
         case SDL_EVENT_TEXT_INPUT:
             for (const wchar_t c : fromUtf8(e.text.text))
                 if (a.typed.size() < 256) a.typed += c;
@@ -3899,13 +5095,15 @@ int main(int argc, char** argv) {
     if (argc == 4 && std::string_view(argv[1]).starts_with("--check-lv5")) lv50::wantedThreads = std::atoi(argv[3]), --argc;
     if (argc == 3 && std::string_view(argv[1]) == "--check-lv50-match") return lv50::checkMatch(programFolder(), fromUtf8(argv[2]), 20, 50);
     if (argc == 3 && std::string_view(argv[1]) == "--check-lv51-match") return lv50::checkMatch(programFolder(), fromUtf8(argv[2]), 20, 51);
-    if (argc == 3 && std::string_view(argv[1]) == "--check-lv51ex-fixture") return lv50::exFixture(programFolder(), fromUtf8(argv[2]));
+    if (argc == 3 && std::string_view(argv[1]) == "--check-lv51ex-fixture")
+        return lv50::exFixture(programFolder(), fromUtf8(argv[2]));
 #endif
     const Running running;
     App& a = *running.game;
     a.exeDirectory = programFolder();
     programFolders(a.dataDirectory, a.userDirectory, a.legacyAssets);
     a.loadAll();
+    if (argc == 2 && std::string_view(argv[1]) == "--help") return showUsage();
     a.startSpeed();
     a.gfx.loadFonts(a.dataDirectory / "fonts", a.legacyAssets ? &*a.legacyAssets : nullptr);
     std::filesystem::path board, replay;
@@ -3952,10 +5150,25 @@ int main(int argc, char** argv) {
         }
         const Clock::time_point now = Clock::now();
         if (now - next > frameTime * 10) next = now - frameTime; // after a stall: do not catch up
+        const bool due = next <= now;
+#ifdef __ANDROID__
+        bool paint = false;
+#endif
         while (next <= now) {
+#ifdef __ANDROID__
+            takeKeys();
+            paint |= a.window.frame.due();
+#endif
             a.update();
             next += frameTime;
         }
+        if (!due) { // (a display faster than the game, or a little ahead of it: the picture is the one shown already)
+            SDL_Delay(Uint32(untilFrame(next - Clock::now())));
+            continue;
+        }
+#ifdef __ANDROID__
+        if (!paint) continue;
+#endif
         a.present();
         // (a window that is not seen is drawn with no wait for the display: without one here this loop would keep a core
         //  busy, which the AI could think with)
@@ -3977,9 +5190,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
         const bool good = app->checkLocalLevels(caseArgs[2]);
         app.reset();
 #if JURAIC_NET_SEAT
-        lv50::settle(50);
-        lv50::settle(51);
-        lv50::settle(lv50::FAR_WEIGHT);
+        for (const int weight : lv50::WEIGHTS) lv50::settle(weight);
 #endif
         LocalFree(caseArgs);
         return good ? 0 : 1;
@@ -4056,6 +5267,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
         return status;
     }
 #endif
+    const bool help = caseArgs && caseArgc == 2 && std::wstring_view(caseArgs[1]) == L"--help";
     if (caseArgs) LocalFree(caseArgs);
 #ifdef PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION
     {
@@ -4079,6 +5291,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     a.exeDirectory = std::filesystem::path(path).parent_path();
     a.dataDirectory = a.userDirectory = a.exeDirectory;
     a.loadAll();
+    if (help) return showUsage();
     a.startSpeed();
     D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, &a.factory);
     DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), reinterpret_cast<IUnknown**>(&a.dwrite));
@@ -4119,7 +5332,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     RegisterClassW(&wc);
     RECT rc{0, 0, 1280, 720};
     AdjustWindowRect(&rc, WS_OVERLAPPEDWINDOW, FALSE);
-    a.window = CreateWindowExW(WS_EX_ACCEPTFILES, wc.lpszClassName, L"Juraic Field 1.2", WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT,
+    a.window = CreateWindowExW(WS_EX_ACCEPTFILES, wc.lpszClassName, L"Juraic Field 1.3", WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT,
                                rc.right - rc.left, rc.bottom - rc.top, nullptr, nullptr, instance, nullptr);
     if (!a.window || !a.createTarget()) return 1;
     a.audio.init();
@@ -4158,9 +5371,14 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
         }
         const Clock::time_point now = Clock::now();
         if (now - next > frameTime * 10) next = now - frameTime; // after a stall: do not catch up
+        const bool due = next <= now;
         while (next <= now) {
             a.update();
             next += frameTime;
+        }
+        if (!due) { // (a display faster than the game, or a little ahead of it: the picture is the one shown already)
+            MsgWaitForMultipleObjects(0, nullptr, FALSE, DWORD(untilFrame(next - Clock::now())), QS_ALLINPUT);
+            continue;
         }
         a.present();
         // (a window that is not seen - minimized, the monitor off - is drawn with no wait for the display: without one here

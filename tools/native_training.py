@@ -2,7 +2,11 @@
 from pathlib import Path
 import argparse
 import os
+import re
 import subprocess
+
+
+SAME = 'the same by the plain way of the fields'
 
 
 def agent_seeds(seed):
@@ -49,15 +53,29 @@ def main():
     if not args.recheck:
         target.mkdir(parents=True)
 
-    def run(exe, *arguments, count=False):
+    def run(exe, *arguments, count=False, boards='plain'):
         env = os.environ.copy()
         if 'LLVM_PROFILE_FILE' in env:
             env['LLVM_PROFILE_FILE'] = env['LLVM_PROFILE_FILE'].replace('{program}', exe.stem)
         # (the check after the training counts the lookups of the tables beside the game; the training does not)
         env.pop('JURAIC_ROUTE_COUNT', None)
+        env.pop('JURAIC_BOARDS', None)
+        if boards:
+            env['JURAIC_BOARDS'] = boards
         if count:
             env['JURAIC_ROUTE_COUNT'] = '1'
         subprocess.run([str(exe), *map(str, arguments)], cwd=target, env=env, check=True)
+
+    # The way the game values a field (ai/build.h, JURAIC_BOARDS): the training goes the plain way, that of most processors,
+    # whatever this one has, as what it does not run is compiled for size. The check goes the way this processor takes and,
+    # where that is another, the plain way after it: the same buttons by both.
+    ways = (('optimized', ''), ('optimized-plain', 'plain')) if args.recheck else (('instrumented', 'plain'),)
+
+    def way_gone(result, boards):
+        way = re.search(r'^boards: (\S+)$', result, re.M)
+        if not way or boards and way[1] != boards:
+            raise ValueError(f'the fields were not valued the way asked for ({boards or "any"}):\n{result}')
+        return way[1]
 
     lookups = [0, 0]
 
@@ -79,6 +97,7 @@ def main():
                 flags = ('--ex-a', '--ex-b') if ex else ()
                 run(build / 'ai_match', '--record-round', 0, 0, directory, ledger, 'training',
                     '--max-frames', 1600, '--threads', 1, '--seed', seed, '--a', name, '--b', 'lv37', '--own-tsumo',
+                    '--tables', Path(__file__).resolve().parents[1],
                     '--set', f'cancel={ex}', '--set', 'colors=4',
                     '--param', f'beamWidth={width}', '--param', f'beamDepth={depth}',
                     '--param', f'beamQueues={queues}', '--param', f'beamFixedQueues={fixed}',
@@ -89,55 +108,67 @@ def main():
                     raise ValueError('recorded round uses a different seed stream')
                 (directory / 'ai-case.txt').write_text(f'{width} {depth} {queues} {fixed} 1\n'
                                                         f'{level} {ex} {first}\n37 {ex} {second}\n')
-            receipt = directory / ('optimized.txt' if args.recheck else 'instrumented.txt')
-            run(game, '--check-ai-round', directory, receipt, count=args.recheck)
-            result = receipt.read_text()
-            if 'matched every button of both seats' not in result:
-                raise ValueError(result)
-            for line in result.splitlines():
-                if line.startswith('route tables: '):
-                    hits, misses = line[len('route tables: '):].split(', ')
-                    lookups[0] += int(hits.split()[0])
-                    lookups[1] += int(misses.split()[0])
-            print(directory.name, result, flush=True)
+            for stage, boards in ways:
+                receipt = directory / f'{stage}.txt'
+                run(game, '--check-ai-round', directory, receipt, count=args.recheck, boards=boards)
+                result = receipt.read_text()
+                if 'matched every button of both seats' not in result:
+                    raise ValueError(result)
+                for line in result.splitlines():
+                    if line.startswith('route tables: '):
+                        hits, misses = line[len('route tables: '):].split(', ')
+                        lookups[0] += int(hits.split()[0])
+                        lookups[1] += int(misses.split()[0])
+                way = way_gone(result, boards)
+                print(directory.name, SAME if stage == 'optimized-plain' else result, flush=True)
+                if way == 'plain':
+                    break
     if os.name == 'nt':
         # The AI that plays the real game from its pictures (the picture Ex and its table among them), each level
         # alone: the same sums before and after the training (play/check_picture_round.h).
-        receipt = target / ('pictures-optimized.txt' if args.recheck else 'pictures-instrumented.txt')
-        run(game, '--check-picture-rounds', receipt, count=args.recheck)
-        result = receipt.read_text()
-        rounds = [l for l in result.splitlines() if ' pictures: ' in l]
-        if not rounds:
-            raise ValueError(result)
-        if args.recheck:
-            before = [l for l in (target / 'pictures-instrumented.txt').read_text().splitlines() if ' pictures: ' in l]
-            if rounds != before:
-                raise ValueError('the picture rounds differ from the training:\n' + result)
-            for line in result.splitlines():
-                if line.startswith('route tables: '):
-                    hits, misses = line[len('route tables: '):].split(', ')
-                    lookups[0] += int(hits.split()[0])
-                    lookups[1] += int(misses.split()[0])
-        print('pictures', result, flush=True)
+        for stage, boards in ways:
+            receipt = target / f'pictures-{stage}.txt'
+            run(game, '--check-picture-rounds', receipt, count=args.recheck, boards=boards)
+            result = receipt.read_text()
+            rounds = [l for l in result.splitlines() if ' pictures: ' in l]
+            if not rounds:
+                raise ValueError(result)
+            if args.recheck:
+                before = [l for l in (target / 'pictures-instrumented.txt').read_text().splitlines() if ' pictures: ' in l]
+                if rounds != before:
+                    raise ValueError('the picture rounds differ from the training:\n' + result)
+                for line in result.splitlines():
+                    if line.startswith('route tables: '):
+                        hits, misses = line[len('route tables: '):].split(', ')
+                        lookups[0] += int(hits.split()[0])
+                        lookups[1] += int(misses.split()[0])
+            way = way_gone(result, boards)
+            print('pictures', SAME if stage == 'optimized-plain' else result, flush=True)
+            if way == 'plain':
+                break
     # Lv50: rounds that are the same on every machine (tests/fixtures/lv50-match.txt, made on Windows), and 20 seconds at
     # the speed of a match, which the instrumented game may be too slow for.
-    receipt = target / ('lv50-optimized.txt' if args.recheck else 'lv50-instrumented.txt')
-    # (the check of the optimized game: up to three times, as a busy machine may miss an answer in the 20 seconds)
-    for left in (2, 1, 0) if args.recheck else (0,):
-        try:
-            run(game, '--check-lv50-match', receipt)
+    for stage, boards in ways:
+        receipt = target / f'lv50-{stage}.txt'
+        # (the check of the optimized game: up to three times, as a busy machine may miss an answer in the 20 seconds)
+        for left in (2, 1, 0) if args.recheck else (0,):
+            try:
+                run(game, '--check-lv50-match', receipt, boards=boards)
+                break
+            except subprocess.CalledProcessError:
+                if args.recheck:
+                    print(receipt.read_text(encoding='utf-8') if receipt.exists() else 'no report of Lv50', flush=True)
+                    if not left:
+                        raise
+        result = receipt.read_text(encoding='utf-8')
+        fixed = [l for l in result.splitlines() if l.startswith('決まった局 ')]
+        wanted = Path(__file__).resolve().parent.parent / 'tests/fixtures/lv50-match.txt'
+        if not fixed or fixed != wanted.read_text(encoding='utf-8').splitlines():
+            raise ValueError('the fixed rounds of Lv50 differ from ' + str(wanted) + ':\n' + result)
+        way = way_gone(result, boards)
+        print('Lv50', *([SAME] if stage == 'optimized-plain' else []), *result.splitlines()[-2:], flush=True)
+        if way == 'plain':
             break
-        except subprocess.CalledProcessError:
-            if args.recheck:
-                print(receipt.read_text(encoding='utf-8') if receipt.exists() else 'no report of Lv50', flush=True)
-                if not left:
-                    raise
-    result = receipt.read_text(encoding='utf-8')
-    fixed = [l for l in result.splitlines() if l.startswith('決まった局 ')]
-    wanted = Path(__file__).resolve().parent.parent / 'tests/fixtures/lv50-match.txt'
-    if not fixed or fixed != wanted.read_text(encoding='utf-8').splitlines():
-        raise ValueError('the fixed rounds of Lv50 differ from ' + str(wanted) + ':\n' + result)
-    print('Lv50', result.splitlines()[-2], result.splitlines()[-1], flush=True)
     if not args.recheck:
         # (long readings, as in a match: the fixed rounds read little)
         profile = target / 'lv50-profile.txt'

@@ -8,7 +8,7 @@
 #include <charconv>
 #include <stdexcept>
 
-// 道の表は、重みの隣の ways.bin を開く（waysReady が初めに1回だけ呼ぶ）。
+// 道の表は、重みの隣の ways.bin を開く（waysReady が、開けるまで呼ぶ）。
 namespace juraic::net::seat {
 inline std::filesystem::path tableFolder;
 inline bool loadWays(const char*, std::string& error) {
@@ -32,21 +32,31 @@ inline constexpr std::chrono::seconds KEEP{30}; // どの席にも貸してい�
 // tables：道の表の置き場。settings：席の設定。
 std::shared_ptr<const Prepared> load(const fs::path& tables, const fs::path& weight, const std::string& settings);
 std::shared_ptr<const Prepared> prepared(int level);
-// 席に渡す設定：評価器は、席が（考えるスレッドまで全部）無くなるまでの札を兼ねる。
-inline seat::Config seatConfig(const Prepared& p, bool listed = false) {
+// 席に渡す設定：評価器は、席が（考えるスレッドまで全部）無くなるまでの札を兼ねる。extra：先の組まで見える間に使う、専用の重み。
+inline seat::Config seatConfig(const Prepared& p, const std::shared_ptr<const Prepared>& extra = {}) {
     seat::Config config = p.config;
     if (p.lender) config.room.evaluator = std::shared_ptr<net::Evaluator>(p.lender->lend(), p.config.room.evaluator.get());
-    if (listed) {
-        if (const auto extra = prepared(FAR_WEIGHT)) {
-            config.room.farEvaluator = seatConfig(*extra).room.evaluator;
-            config.knownOrder = true;
-        }
+    if (extra) {
+        config.room.farEvaluator = seatConfig(*extra).room.evaluator;
+        config.knownOrder = true;
     }
     return config;
 }
+// 専用の重みを、先の組が見えてから受け取る席にする（実機の 2P モード：打っている途中でオンにしても、重みの準備が後から済んでも切り替わる）。
+inline void takeFarLater(seat::Config& config) {
+    config.room.farReady = &farAvailable;
+    config.room.loadFar = []() -> std::shared_ptr<net::Evaluator> {
+        if (const auto extra = prepared(FAR_WEIGHT)) return seatConfig(*extra).room.evaluator;
+        return {};
+    };
+}
 
-// 席の設定に、読む本数・置き場の希望・覚える表の大きさを入れる（設定 wantedThreads と、この PC から）。real：実機の 2P モード
-void applyReading(seat::Config& config, int seats, bool real);
+// 先の組を全部見る重みで読む事がある席か。
+inline bool mayShow(const seat::Config& config) { return config.room.farEvaluator || config.room.loadFar; }
+// この PC と、席が1つの時に、この設定の席が使えるメモリー（評価器がもう持っていて、取り直さずに使う分も）。
+Machine machineFor(const seat::Config& config);
+// 席の設定に、読む本数・置き場の希望・覚える表の大きさを入れる（設定 wantedThreads と m から）。real：実機の 2P モード
+void applyReading(seat::Config& config, const Machine& m, int seats, bool real);
 
 inline void configure(Prepared& p, const fs::path& weight, net::lnet::Options options = {}) {
     // 木を分ける本数（threads=）と置き場の希望（cpus=0:2:4）は、設定の作り手の外で渡す。

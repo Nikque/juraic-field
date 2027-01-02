@@ -14,6 +14,8 @@
 //   broken：自席の組が出るたびに観測の値で直した数が増える事が BROKEN_PAIRS 組続いたら真（局が変われば下りる）。
 #include "real/net_seat.h"
 #include "real/real_world.h"
+#include <memory>
+#include <new>
 
 namespace juraic::net::real {
 
@@ -72,7 +74,7 @@ public:
     bool world(const ai::Observation& o, const Setup& setup, std::vector<Pair>& pairs, World& out) override {
         shownAt_ = o.frame;
         if (wrongSeat_ || o.me != real_.me() || !real_.ready()) return ++stats.refused, false;
-        Sim s = real_.now();
+        const Sim s = real_.now();
         if (s.w.d.state != RoundState::Playing) return ++stats.refused, false;
         const Setup& mine = real_.setup();
         if (mine.rules.palette != setup.rules.palette || mine.rules.cancel != setup.rules.cancel || mine.rules.marginSeconds != setup.rules.marginSeconds) ++stats.rulesDiff;
@@ -88,7 +90,18 @@ public:
             out.order[0].reset(), out.order[1].reset();
         } else for (int i = 0; i < 2; ++i)
             if ((out.order[i] = real_.comingOrder(out, i, &out.d.columns[size_t(i)]))) out.d.nextGarbageOrder[size_t(i)] = out.order[i];
-        if (o.frame > out.d.frame) advanceUntil(out, o.frame), ++stats.advanced;
+        if (o.frame >= out.d.frame) {
+            // 標本より先の観測で、もう置いてある組：その組が手にある所で置いてから進める（進めた後に置くと、確かめが後ろへずれる）。
+            const auto put = [&] {
+                const ai::DuelPlayer& p = out.d.player[o.me];
+                if (p.phase != ai::DuelPhase::Control || p.nextPair - 1 != placed.pair) return;
+                const Way table = wayOf(p.field, placed.id, setup), way = placed.since(p.spawnFrame, p.scoring.score);
+                if (table.check > 0) putWay(out, o.me, placed.id, env::notBefore(way.check > 0 ? way : table, p.spawnFrame, out.d.frame - 1));
+            };
+            stats.advanced += o.frame > out.d.frame;
+            for (put(); o.frame > out.d.frame && out.d.state == RoundState::Playing; put())
+                advanceObserved(out, o.me, o.frame);
+        }
         ++stats.worlds;
         return true;
     }
@@ -111,7 +124,7 @@ public:
         if (root.rivalKnown) {
             View& v = root.rivalView = s.rival;
             v.setup = w.setup, v.pub.rules = w.d.rules, v.pub.timing = w.d.timing;
-            if (windowOnly) v.order.reset(), v.opOrder.reset(), v.columns = {};
+            if (windowOnly) v.order.reset(), v.opOrder.reset(), v.pub.columns = {};
             ++stats.rivalsKnown;
         }
         root.rivalDelay = s.delay(), root.rivalPairs = s.lateCount;
@@ -120,14 +133,31 @@ public:
         if (RivalNow rn; rivalNow(rn)) root.rivalNow = rn;
     }
     // 「相手の入力の読み取り」が入の時：相手の空中の組の、いま見えている姿から分かる事。
-    bool rivalNow(RivalNow& now) override {
+    bool rivalPresent() override {
+        RivalNow now;
+        return readAir(now, false);
+    }
+    bool rivalNow(RivalNow& now) override { return readAir(now, true); }
+    bool readAir(RivalNow& now, bool details) {
         const int him = 1 - real_.me();
         if (air_.pair < 0 || play::realgame::primaryInputSeat14.load(std::memory_order_relaxed) != him)
             return gonePair_ = -1, goneAt_ = -1, prevGone_ = confirmedGone_ = 0, false;
         env::InHand hand;
         const GameField* field = real_.rivalHand(air_.pair, hand);
-        const bool twins = air_.pair < real_.knownPairs() && real_.pairs()[air_.pair].axis == real_.pairs()[air_.pair].child;
-        if (!field || !(*field == air_.field) || !env::readRival(reach_, *field, air_.setup, hand, air_.spawn, air_.wide, air_.held, twins, air_.lates, now))
+        // （局の途中から入った直後など、組の色がまだ分からない間は、ぞろ目かもしれないと見て、片方の向きだけを外さない）
+        const bool twins = air_.pair >= real_.knownPairs() || real_.pairs()[air_.pair].axis == real_.pairs()[air_.pair].child;
+        const auto read = [&] {
+            if (!field || !(*field == air_.field) || hand.at < 0) return false;
+            if (!reach_) reach_.reset(new (std::nothrow) env::RivalReach);
+            const auto check = [&](env::RivalReach& r) {
+                return env::readRival(r, *field, air_.setup, hand, air_.spawn, air_.wide, air_.held,
+                                      twins, air_.lates, now, details);
+            };
+            if (reach_) return check(*reach_);
+            env::RivalReach temporary;
+            return check(temporary);
+        };
+        if (!read())
             return gonePair_ = -1, goneAt_ = -1, prevGone_ = confirmedGone_ = 0, false;
         // 1標本の読み違いで本当の手を消さないため、続いた2標本で届かない置き先だけを外す。
         if (gonePair_ != air_.pair) {
@@ -144,6 +174,7 @@ public:
         return real_.holding(other) ? int(std::clamp<int64_t>(shownAt() - real_.tick(other), 0, 600)) : 0;
     }
     bool broken() const override { return broken_; }
+    int sureAbove(const ai::Observation&) const override { return real_.sureAbove(); }
     uint32_t forgot() const override { return real_.forgot(); }
     uint32_t orderFound() const override { return real_.orderFound(); }
     Fed fed() const override { return {stats.feeds, real_.tick(real_.me())}; }
@@ -169,7 +200,7 @@ private:
         GameField field;
         Setup setup;
     } air_;
-    env::RivalReach reach_;
+    std::unique_ptr<env::RivalReach> reach_;
     int gonePair_ = -1;
     int64_t goneAt_ = -1;
     uint32_t prevGone_ = 0, confirmedGone_ = 0;

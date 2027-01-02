@@ -3,6 +3,7 @@
 // frame it is shown what is on the screen and answers with the buttons of that
 // frame. A round played by agents is a list of buttons like any other round,
 // so it can be saved and watched as a replay.
+#include "duel.h"
 #include "input.h"
 #include "observe.h"
 #include "params.h"
@@ -65,20 +66,63 @@ public:
     };
     // The settings of the ways a choice reads its own seat by, as they stand when the choice begins (taken on the thread
     // of frame(): a choice on a thread of its own reads these, not the members, which frame() may set meanwhile).
+    struct QuietInput {
+        bool enabled = false, soft = false, busy = false, flip = false, setup = false;
+        int states = 0;
+        bool operator==(const QuietInput&) const = default;
+    };
+    struct QuietCache {
+        GameField field;
+        Rules rules;
+        QuietInput policy;
+        unsigned legal = 0;
+        bool setup = false, allowed = false;
+        Observation::QuietWays ways;
+    } quietCache;
+    QuietInput quietInput() const {
+        return {fastQuietInput && !fastestWays && holdDown == 1 && !askInAir, fastSoft, fastBusy, exFlip,
+                equivalentSetupRoute, fastStates};
+    }
     struct WayRead {
         bool fastest = false;
         int states = 0, target = -1, soft = 0;
         int64_t check = -1, lock = -1;
+        QuietInput quiet{};
     };
-    virtual WayRead wayRead() const { return {fastestWays, fastestStates, wayTarget, waySoft, wayCheck, wayLock}; }
+    virtual WayRead wayRead() const {
+        auto quiet = quietInput();
+        quiet.enabled &= !handWait && tapHold == 1 && !downWhenPlaced && !waitQuickLock && !spareFrame &&
+                         !unsure13 && !unsure14;
+        return {fastestWays, fastestStates, wayTarget, waySoft, wayCheck, wayLock, quiet};
+    }
     Choice diagnosticChoose(const Observation& shown,Pair pair,unsigned legal,uint64_t decision,int reason,const WayRead& way){
         // (Observation::fastestRead: the reading takes this seat's pairs the way they go - the way over soonest with
         //  fastestWays - and, with the cancel, the other seat's the soonest way too. Without either, `shown` as it is.)
         thread_local Observation marked;
         const bool rival = shown.rules.cancel && shown.players == 2;
         const Observation* use = &shown;
-        if (way.fastest || rival || way.target >= 0) {
+        const bool quiet = readsQuiet(way.quiet, shown) && !shown.ownAir && shown.self().phase == Phase::Next;
+        if (way.fastest || rival || way.target >= 0 || quiet) {
             marked = shown;
+            if (quiet) {
+                // Play visible waves up to the frame before the first input. Do not guess the rival's next move.
+                Duel preview(shown);
+                const int64_t spawn = shown.frame + shown.self().wait - 1;
+                while (preview.frame < spawn && preview.state == RoundState::Playing) preview.run(spawn);
+                marked.player[shown.me].incoming = preview.player[shown.me].incoming;
+                // A second choice can see more pairs without changing any of the first pair's routes.
+                const bool setup = quietForSetup(marked), allowed = fastInputAllowed(marked, way.quiet.busy);
+                const auto& last = quietCache;
+                if (reason && last.ways.seat == shown.me && samePair(pair, last.ways.pair) &&
+                    last.field == shown.self().field && last.rules == shown.rules && last.policy == way.quiet &&
+                    last.legal == legal && last.setup == setup && last.allowed == allowed) {
+                    marked.quietWays = last.ways;
+                } else {
+                    readQuietWays(marked, pair, legal, way.quiet);
+                    quietCache = {shown.self().field, shown.rules, way.quiet, legal, setup, allowed, marked.quietWays};
+                }
+                marked.player[shown.me].incoming = shown.self().incoming;
+            }
             marked.fastestRead[shown.me] = way.fastest ? Observation::FASTEST_OWN : 0;
             marked.fastestReadStates[shown.me] = way.fastest ? way.states : 0;
             if (way.fastest || way.target >= 0) marked.ownWayTarget = way.target, marked.ownWayCheck = way.check, marked.ownWayLock = way.lock, marked.ownWaySoft = way.soft;
@@ -185,7 +229,7 @@ public:
     bool ordinaryFastest = false;
     bool fastestWays = false;
     bool exFlip = false;
-    bool fastQuietInput = false; // Explicit Lv38, ordinary controls only.
+    bool fastQuietInput = false; // Lv38 and Lv39, ordinary controls only.
     bool fastSoft = false, fastBusy = false;
     int fastStates = 0;
     int64_t fastStateLimitHits = 0;
@@ -274,6 +318,14 @@ public:
     }
     // The placement the pair in play is brought to (-1: none yet).
     int targetPlacement() const { return target; }
+    // A final wait for the last tap to take effect before holding down.
+    bool waitingToDrop(int pair) const {
+        if (pair != appearedPair || target < 0 || late || revising || second || idle > 0 || againAt >= 0 ||
+            step <= 0 || step >= path.frames() || path.buttons[size_t(step - 1)] || path.buttons.back() != BTN_DOWN)
+            return false;
+        return std::all_of(path.buttons.begin() + step, path.buttons.end(),
+                           [](uint8_t b) { return !b || b == BTN_DOWN; });
+    }
     // A sender missing one observation may use only a button already on the way of this pair.
     std::optional<uint8_t> nextWayButton(int pair) const {
         if (pair != appearedPair || target < 0 || late || revising || second || idle > 0 ||
@@ -283,6 +335,7 @@ public:
 
     void startRound(int seat, uint64_t seed) override {
         finish();
+        quietCache.ways.seat = -1;
         ++diagnosticRound;diagnosticMain=diagnosticSecond=diagnosticSelected=diagnosticTargetDecision=0;diagnosticTargetPair=diagnosticMainPair=diagnosticSecondPair=-1;
         inputdiag::trace.emit(inputdiag::ROUND,{int64_t(diagnosticAgent),int64_t(diagnosticRound),seat,int64_t(seed)});
         rng = Rng(seed, AGENT_STREAM);
@@ -368,7 +421,7 @@ public:
             // (the picture ways: the way of the pair to come is made ahead once its placement is chosen -
             //  InputPlanner::preparePicture)
             if (InputPlanner::pictureAhead && fastestWays && tapHold == 2 && spareFrame && p.wait > 1 && thought && !pending &&
-                !revising && !second && made()) {
+                !revising && made()) {
                 if (job.valid()) chosen = job.get();
                 if (chosen.id >= 0 && (legalPlacements(p.field) >> chosen.id & 1)) {
                     const PairControl pose = appearingPair(p, o.rules, o.timing);
@@ -386,6 +439,7 @@ public:
                     PairControl pair = appearingPair(p, o.rules, o.timing);
                     pair.held = 0; // (as the frame before a pair appears leaves it: no button of the way before)
                     planner.prepareFastest(p.field, pair, placement(chosen.id), o.timing, o.rules.speedPercent);
+                    if (exFlip) planner.prepareReverse(p.field, pair, chosen.id, legalPlacements(p.field), currentColors(o), o.timing, o.rules);
                     if (fastestWaits && chosen.shortClear.id >= 0) chosen.shortClear.aheadPose = pair;
                 }
             }
@@ -557,7 +611,9 @@ private:
         planner.tapHold = tapHold, planner.heldFor[0] = tapsHeldFor[0], planner.heldFor[1] = tapsHeldFor[1], planner.downWhenPlaced = downWhenPlaced;
         planner.waitQuickLock = waitQuickLock, planner.spareFrame = spareFrame;
         planner.fastest = fastestWays, planner.fastestStates = fastestStates, planner.fastestAhead = fastestAhead, planner.aheadWaits = fastestWaits;
-        planner.unsure13 = unsure13, planner.unsure14 = unsure14, planner.seenAfter = seenAfter;
+        planner.unsure13 = unsure13, planner.unsure14 = unsure14;
+        // Only a path over uncertain cells uses the time until a correction becomes visible.
+        planner.seenAfter = unsure13 || unsure14 ? seenAfter : 0;
         // (played live, the picture ways are made shorter only on the thread of InputPlanner::preparePicture: that search,
         //  made on this thread, can take longer than the frame)
         planner.pictureAsIs = thinking == Thinking::Free;
@@ -605,19 +661,72 @@ protected:
     virtual void auditInput(const Observation&, const PairControl&, int, unsigned, Pair, const InputPath&, bool) {}
 #endif
 private:
-    bool planTarget(const Observation& o, const PairControl& from, int& id, InputPath& way, bool setup, unsigned legal = ~0u) {
-        const GameField& field = o.self().field;
-        const Pair colors = setup || exFlip ? currentColors(o) : Pair{};
-        if (exFlip && planner.canReverse(colors, true)) {
-            const unsigned allowed = legal == ~0u ? legalPlacements(field) | (1u << id) : legal;
-            return planner.planFastestEquivalent(field, from, id, allowed, colors, o.timing, o.rules, way);
+    // Compare the two orientations before shortening the chosen path. Only a committed spawn may accelerate.
+    template<class Straight, class Planned>
+    static bool planInput(const Observation& o, InputPlanner& input, const PairControl& from, int& id,
+                          unsigned legal, Pair colors, QuietInput policy, InputPath& path, Straight straight,
+                          Planned planned, int* cuts = nullptr) {
+        const auto& field = o.self().field;
+        const bool reverse = input.canReverse(colors, true) && (policy.flip || (policy.setup && quietForSetup(o)));
+        if (reverse) {
+            // An airborne pair can still reach a target excluded by the spawn mask.
+            if (legal == ~0u) legal = legalPlacements(field) | (1u << id);
+            const bool found = policy.flip
+                ? input.planFastestEquivalent(field, from, id, legal, colors, o.timing, o.rules, path)
+                : input.planEquivalent(field, from, id, legal, colors, o.timing, o.rules, path);
+            if (!found) return false;
+        } else if (!(legal >> id & 1) || !straight()) return false;
+        planned();
+        if (policy.enabled && colors.axis && colors.child && fastInputAllowed(o, policy.busy))
+            input.accelerateQuiet(field, from, id, legal, colors, o.timing, o.rules, path,
+                                  policy.soft, policy.states, cuts);
+        return true;
+    }
+protected:
+    static bool readsQuiet(QuietInput policy, const Observation& o) {
+        return policy.enabled && !o.rules.cancel && o.timing == DEFAULT_TIMING &&
+               o.rules.speedPercent == route::SPEED && route::defaultSpawnWays.load();
+    }
+    // Count each candidate once, before the plans branch. Assume a committed setup until the choice is made.
+    static void readQuietWays(Observation& o, Pair colors, unsigned legal, QuietInput policy) {
+        static thread_local InputPlanner input;
+        const auto from = spawnPair(o.timing);
+        const auto& field = o.self().field;
+        o.quietWays = {};
+        o.quietWays.seat = o.me;
+        o.quietWays.pair = colors;
+        for (unsigned ids = legal; ids; ids &= ids - 1) {
+            const int wanted = std::countr_zero(ids);
+            int id = wanted;
+            InputPath path;
+            const auto straight = [&] {
+                return input.planSure(field, from, placement(id), o.timing, o.rules.speedPercent, path);
+            };
+            if (!planInput(o, input, from, id, legal, colors, policy, path, straight, [] {})) continue;
+            auto pose = from;
+            for (uint8_t b : path.buttons) stepPair(pose, field, b, o.timing, o.rules.speedPercent);
+            o.quietWays.input[wanted] = {path.frames(), path.softDropRows, restedFrames(pose, o.timing)};
         }
-        if (!planner.canReverse(colors, true) || !quietForSetup(o)) return (legal >> id & 1) && sureWayTo(o, from, id, way);
-        // Replanning an airborne pair may still reach its previous target even when the spawn reach mask excludes it.
-        if (legal == ~0u) legal = legalPlacements(field) | (1u << id);
+    }
+private:
+    bool planTarget(const Observation& o, const PairControl& from, int& id, InputPath& way, bool setup,
+                    unsigned legal = ~0u, bool spawn = false) {
         const int before = id;
-        const bool found = planner.planEquivalent(field, from, id, legal, colors, o.timing, o.rules, way);
-        if (found && id != before) noteEquivalentSetup(o, colors, before, id);
+        const bool committed = spawn && !fastestWays && holdDown == 1 && !idle && !second && !askInAir;
+        auto policy = quietInput();
+        policy.setup = setup;
+        policy.enabled &= committed;
+        const Pair colors = committed || setup || exFlip ? currentColors(o) : Pair{};
+        const auto planned = [&] {
+            if (!exFlip && id != before) noteEquivalentSetup(o, colors, before, id);
+#ifdef JURAIC_LV38_REPLAY_AUDIT
+            if (spawn) auditInput(o, from, id, legal, committed ? colors : Pair{}, way, committed);
+#endif
+        };
+        int cuts = 0;
+        const auto straight = [&] { return sureWayTo(o, from, id, way); };
+        const bool found = planInput(o, planner, from, id, legal, colors, policy, way, straight, planned, &cuts);
+        fastStateLimitHits += cuts;
         return found;
     }
     // The pair one frame on, with `buttons` held, on the own field.
@@ -714,7 +823,9 @@ private:
         noteWay(shown);
         if (thinking == Thinking::Free || (thinking == Thinking::Thread && p.wait > 1)) {
             seen = shown;
-            job = std::async(std::launch::async, [this, colors, legal, diagnosticRequest, way = wayRead()] { return diagnosticChoose(seen, colors, legal, diagnosticRequest,0,way); });
+            job = thinkAside([this, colors, legal, diagnosticRequest, way = wayRead()] {
+                return diagnosticChoose(seen, colors, legal, diagnosticRequest, 0, way);
+            });
         } else {
             chosen = diagnosticChoose(shown, colors, legal,diagnosticRequest,0,wayRead());
         }
@@ -748,7 +859,9 @@ private:
         noteWay(o);
         if (thinking == Thinking::Free) {
             seen = o;
-            again_ = std::async(std::launch::async, [this, legal, diagnosticRequest, way = wayRead()] { return diagnosticChoose(seen, coming, legal,diagnosticRequest,1,way); });
+            again_ = thinkAside([this, legal, diagnosticRequest, way = wayRead()] {
+                return diagnosticChoose(seen, coming, legal, diagnosticRequest, 1, way);
+            });
         } else {
             secondChoice = diagnosticChoose(o, coming, legal,diagnosticRequest,1,wayRead());
             secondAt = againScript ? fromScript(*againScript, secondMove, -1) : againLate;
@@ -997,20 +1110,7 @@ private:
             const int wanted = id;
             if (id >= 0) {
                 int reached = id;
-                if (planTarget(o, pair, reached, path, targetSetup && !second, legal)) {
-                    // Once, at the actual spawn; never speed up a provisional
-                    // route that must keep other placements available.
-                    const bool committed = id == wanted && !fastestWays && holdDown == 1 && !idle && !second && !askInAir;
-                    const Pair colors = committed ? currentColors(o) : Pair{};
-#ifdef JURAIC_LV38_REPLAY_AUDIT
-                    auditInput(o, pair, reached, legal, colors, path, committed);
-#endif
-                    if (fastQuietInput && committed && colors.axis && colors.child && fastInputAllowed(o, fastBusy)) {
-                        int cuts = 0;
-                        planner.accelerateQuiet(p.field, pair, reached, legal, colors, o.timing, o.rules, path,
-                                                fastSoft, fastStates, &cuts);
-                        fastStateLimitHits += cuts;
-                    }
+                if (planTarget(o, pair, reached, path, targetSetup && !second, legal, true)) {
                     const int previous=target;target = reached;
                     diagnosticTarget(o,0,diagnosticSelected,previous);
                     return;
@@ -1056,15 +1156,19 @@ private:
         const Player& p = o.self();
         const unsigned legal = legalPlacements(p.field);
         const Placement want = placement(id);
-        int best = -1, bestApart = 0;
-        InputPath there;
-        for (int other = 0; other < PLACEMENTS; ++other) {
-            if (!(legal >> other & 1)) continue;
+        const auto apart = [&](int other) {
             const Placement t = placement(other);
-            const int apart = std::abs(int(t.x) - int(want.x)) + std::abs(t.childX() - want.childX());
-            if (best >= 0 && apart >= bestApart) continue;
-            if (wayTo(o, pair, other, there)) best = other, bestApart = apart;
-        }
+            return std::abs(int(t.x) - int(want.x)) + std::abs(t.childX() - want.childX());
+        };
+        // (the nearest first; the placement asked for has just been searched without a way)
+        int order[PLACEMENTS], count = 0;
+        for (int other = 0; other < PLACEMENTS; ++other)
+            if (other != id && (legal >> other & 1)) order[count++] = other;
+        std::stable_sort(order, order + count, [&](int a, int b) { return apart(a) < apart(b); });
+        int best = -1;
+        InputPath there;
+        for (int k = 0; k < count && best < 0; ++k)
+            if (wayTo(o, pair, order[k], there)) best = order[k];
         if (best >= 0 && !sureWayTo(o, pair, best, way)) wayTo(o, pair, best, way);
         return best;
     }

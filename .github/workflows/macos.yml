@@ -33,10 +33,11 @@ jobs:
       - name: Instrument and train the native executables
         run: |
           set -euo pipefail
+          python3 tools/release_assets.py source
           mkdir -p "$RUNNER_TEMP/profiles"
           cmake -S . -B instrumented -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF -DCMAKE_PREFIX_PATH="$PWD/sdl3" \
-            -DCMAKE_CXX_FLAGS_RELEASE="-O3 -DNDEBUG -fprofile-instr-generate" \
-            -DCMAKE_EXE_LINKER_FLAGS_RELEASE="-fprofile-instr-generate"
+            -DCMAKE_CXX_FLAGS_RELEASE="-O3 -DNDEBUG -fprofile-generate" \
+            -DCMAKE_EXE_LINKER_FLAGS_RELEASE="-fprofile-generate"
           cmake --build instrumented -j 4 --target juraic_field_game random_19_chain ai_match
           export LLVM_PROFILE_FILE="$RUNNER_TEMP/profiles/{program}-%m-%p.profraw"
           python3 tools/native_training.py instrumented instrumented/JuraicField.app/Contents/MacOS/JuraicField "$RUNNER_TEMP/training"
@@ -50,12 +51,15 @@ jobs:
       - name: Build with the measured profiles
         run: |
           set -euo pipefail
+          profile="-fprofile-use=$RUNNER_TEMP/combined.profdata"
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$PWD/sdl3" \
-            -DCMAKE_CXX_FLAGS_RELEASE="-O3 -DNDEBUG -fprofile-instr-use=$RUNNER_TEMP/combined.profdata -Werror=profile-instr-out-of-date"
+            -DCMAKE_CXX_FLAGS_RELEASE="-O3 -DNDEBUG $profile -Werror=profile-instr-out-of-date"
           # (only what the training has run: the profiles do not fit the other programs)
           cmake --build build -j 4 --verbose --target juraic_field_game random_19_chain ai_match 2>&1 | tee build.log
-          grep -F -- "-fprofile-instr-use=$RUNNER_TEMP/combined.profdata" build.log > profile-compile.log
-          test -s profile-compile.log
+          grep -F -- "-fprofile-use=$RUNNER_TEMP/combined.profdata" build.log > profile-compile.log
+          for target in juraic_field_game random_19_chain ai_match juraic_engine; do
+            grep -F "CMakeFiles/$target.dir/" profile-compile.log | grep -F ' -c ' > /dev/null
+          done
           python3 tools/native_training.py build build/JuraicField.app/Contents/MacOS/JuraicField "$RUNNER_TEMP/training" --recheck | tee recheck.log
           # (the ways of the levels up to 39 looked up in route-tables/routes.bin of the bundle)
           grep -Eq '^route tables in all rounds: [1-9][0-9]* hits' recheck.log
@@ -66,7 +70,7 @@ jobs:
           # (the tests of the rules, the frames, the level of Lv50 and the tables of the ways: built apart, without the profiles)
           cmake -S . -B test-build -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$PWD/sdl3"
           cmake --build test-build -j 4 --target game_tests frame_tests lv50_level_tests route_table_tests
-          ctest --test-dir test-build --output-on-failure -R '^(game_rules|game_frames|lv50_level|ai_route_tables)$'
+          ctest --test-dir test-build --output-on-failure -R '^(game_rules|game_frames|lv50_level|lv50_weights|ai_route_tables)$'
           ctest --test-dir build --output-on-failure -R '^(ai_match_same_result|replay_as_on_windows_.*)$'
 
       - name: Checksums of AI matches (the same as on Windows)
@@ -101,6 +105,8 @@ jobs:
 
       - name: Bundle
         run: |
+          set -euo pipefail
+          rm -f build/JuraicField.app/Contents/Resources/tests/fixtures/lv51-match.txt
           codesign --force --deep --sign - build/JuraicField.app
           codesign --verify --deep --strict build/JuraicField.app && echo "signature: ad hoc, whole"
           dist="$RUNNER_TEMP/juraic-macos"
@@ -108,13 +114,15 @@ jobs:
           ditto build/JuraicField.app "$dist/JuraicField.app"
           cp build/random_19_chain config.ini README.md README.en.md CHANGELOG.md GENERATOR.md GENERATOR.en.md LICENSE "$dist/"
           cp -R licenses examples "$dist/"
-          ditto -c -k --sequesterRsrc "$dist" JuraicField-macos-arm64.zip
+          ditto -c -k --norsrc "$dist" JuraicField-macos-arm64.zip
           expanded="$RUNNER_TEMP/macos-extracted"
           ditto -x -k JuraicField-macos-arm64.zip "$expanded"
           codesign --verify --deep --strict "$expanded/JuraicField.app"
           cmp build/random_19_chain "$expanded/random_19_chain"
           cmp build/JuraicField.app/Contents/MacOS/JuraicField "$expanded/JuraicField.app/Contents/MacOS/JuraicField"
-          cmp route-tables/routes.bin "$expanded/JuraicField.app/Contents/Resources/route-tables/routes.bin"
+          python3 tools/release_assets.py mac "$expanded"
+          python3 tools/release_assets.py mac JuraicField-macos-arm64.zip
+          shasum -a 256 JuraicField-macos-arm64.zip > mac-sha256.txt
           cp tests/fixtures/replays/ai-match-1.jfreplay* "$RUNNER_TEMP/"
           "$expanded/JuraicField.app/Contents/MacOS/JuraicField" --check-replay-expected "$RUNNER_TEMP/ai-match-1.jfreplay"
           plutil -p build/JuraicField.app/Contents/Info.plist | grep -E 'HighResolution|MinimumSystem|ShortVersion'
@@ -129,6 +137,7 @@ jobs:
             profile-compile.log
             *-profile.txt
             checksums.txt
+            mac-sha256.txt
             shots
             JuraicField-macos-arm64.zip
             build/random_19_chain

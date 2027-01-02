@@ -44,17 +44,26 @@
 #elif defined(__aarch64__) || defined(_M_ARM64) || defined(LV50_NEON_ELSEWHERE) // （後ろの物は、arm64 の命令をまねる部品での試験）
 #define LV50_X64 0
 #include <arm_neon.h>
+#if defined(__linux__) && defined(__aarch64__)
+#include <sys/auxv.h>
+#endif
 #else
 #error "Lv50 needs x64 or arm64"
 #endif
 #ifdef _MSC_VER
 #include <intrin.h>
 #define LV50_INLINE __forceinline
+#ifdef __clang__
+#define LV50_INLINE_LAMBDA __attribute__((always_inline))
+#else
+#define LV50_INLINE_LAMBDA [[msvc::forceinline]]
+#endif
 #else
 #if LV50_X64
 #include <cpuid.h>
 #endif
 #define LV50_INLINE inline __attribute__((always_inline))
+#define LV50_INLINE_LAMBDA __attribute__((always_inline))
 #endif
 // AVX2 から上の組も作るか。GCC は、関数ごとに命令を指定する書き方で、1つの実行ファイルに全部を入れる。Clang の x64 は SSE4.1 だけ。
 #if LV50_X64 && (defined(_MSC_VER) || !defined(__clang__))
@@ -77,9 +86,9 @@ namespace lnet {
 inline std::vector<float> probeCols, probeLane;
 #endif
 
-enum class Isa { Sse41, Avx2, AvxVnni, Avx512, Neon }; // 後ろほど速い。使える組は、組ごとに has で確かめる
+enum class Isa { Sse41, Avx2, AvxVnni, Avx512, Neon, NeonDot };
 inline const char* isaName(Isa i) {
-    constexpr const char* name[] = {"sse41", "avx2", "avx-vnni", "avx512", "neon"};
+    constexpr const char* name[] = {"sse41", "avx2", "avx-vnni", "avx512", "neon", "neon-dot"};
     return name[int(i)];
 }
 
@@ -139,16 +148,26 @@ inline bool has(const Caps& c, Isa isa) {
     case Isa::Avx2: return LV50_WIDE && c.avx2;
     case Isa::AvxVnni: return LV50_WIDE && c.avxVnni;
     case Isa::Avx512: return LV50_WIDE && c.avx512;
-    case Isa::Neon: return false;
+    case Isa::Neon: case Isa::NeonDot: return false;
     }
     return false;
 }
 #else
-struct Caps {};
-inline Caps cpuCaps() { return {}; }
-inline bool fastest(const Caps&, Isa& isa) { return isa = Isa::Neon, true; } // （arm64 には必ず NEON がある）
+struct Caps {
+    bool dot = false;
+};
+inline Caps cpuCaps() {
+#if defined(__ARM_FEATURE_DOTPROD) || defined(LV50_NEON_ELSEWHERE)
+    return {true};
+#elif defined(__linux__)
+    return {(getauxval(AT_HWCAP) >> 20 & 1) != 0}; // HWCAP_ASIMDDP
+#else
+    return {};
+#endif
+}
+inline bool fastest(const Caps& c, Isa& isa) { return isa = c.dot ? Isa::NeonDot : Isa::Neon, true; }
 inline bool bestIsa(Isa& isa) { return fastest(cpuCaps(), isa); }
-inline bool has(const Caps&, Isa isa) { return isa == Isa::Neon; }
+inline bool has(const Caps& c, Isa isa) { return isa == Isa::Neon || (isa == Isa::NeonDot && c.dot); }
 #endif
 
 // ---- 64バイトにそろえた置き場 -------------------------------------------------------------------------------------
@@ -219,11 +238,12 @@ struct Head {
 };
 static_assert(sizeof(Head) == 76);
 
-// 書き出しの版2：版1の行列の後ろに、部品の印（u32。1 火力の目の口、2 骨格の入力）と、ある部品の行列が付く。
+// 書き出しの版2：版1の行列の後ろに、部品の印（u32。1 火力の目の口、2 骨格の入力、4 席ごとの形、16 下の FATAL_PART）と、ある部品の行列が付く。
 //   火力の目の口：net/eye.h。
 //   骨格の入力（net/bone.h）：評価の直前に Feat から計算して、状況と置き方の欄の1つ目の層に足す。
 //   席ごとの形（side=k）：印に 4 が立ち、印のすぐ後ろ（骨格より前）に段の数 k（u32）。行列の形は変わらない。
-enum Part : uint32_t { EYE_PART = 1, BONE_PART = 2, SIDE_PART = 4 };
+//   欄 side::fatal を分かっている列で判じた入力で学んだ重み（Evaluator::fatalOrder）：印に 16 が立つ。付く物は無い。
+enum Part : uint32_t { EYE_PART = 1, BONE_PART = 2, SIDE_PART = 4, FATAL_PART = 16 };
 constexpr int EYE_TIMES = 8, EYE_BIGS = 3, EYE_OUTS = (1 + EYE_BIGS) * 2 * EYE_TIMES; // あと 2・3・4・6・8・10・12・16組
 struct Sight {
     float level[2][EYE_TIMES];    // [自分・相手]：撃てる最大の量 log2(1+点/70) の見込み（÷4 の目盛りのまま）
@@ -250,12 +270,14 @@ struct Raw { // PyTorch の並び（出力が先）のまま
     Lin ln, fm0, fm2, cell, ph0, ph2, vh0, vh2;
     Lin eh0, eh2, pb;   // 火力の目（eye の時だけ）
     A bs, bm;           // 骨格の入力（bone の時だけ）
-    bool eye = false, bone = false;
+    bool eye = false, bone = false, fatal = false;
     uint32_t side = 0;  // 席ごとの形にする先頭の段の数（0：普段の形）
     int answers = PLACEMENTS + 1; // 見本1件の答えの数：方策 PLACEMENTS 個と値（eye の時は、続けて組む手と火力の口の生の値）
     std::vector<Feat> sample;
     A want;
     uint64_t mark = 14695981039346656037ull;
+    uint64_t whole = 0; // ファイルの全部のバイト（見本と始めの欄も）の印
+    bool keysFit() const { return side && head.d / head.heads % 16 == 0; } // Can pack column keys and values.
 
     bool read(const std::filesystem::path& path, std::string& error) {
 #ifdef _WIN32
@@ -300,8 +322,8 @@ private:
         lin(vh0, d, 2 * d), lin(vh2, h.outs, d);
         uint32_t parts = 0;
         if (h.format == 2) get(&parts, sizeof parts);
-        if (parts > (EYE_PART | BONE_PART | SIDE_PART)) return "知らない部品がある";
-        eye = parts & EYE_PART, bone = parts & BONE_PART;
+        if (parts & ~uint32_t(EYE_PART | BONE_PART | SIDE_PART | FATAL_PART)) return "知らない部品がある";
+        eye = parts & EYE_PART, bone = parts & BONE_PART, fatal = parts & FATAL_PART;
         if (parts & SIDE_PART) {
             get(&side, sizeof side);
             if (ok && (side < 1 || side > h.layers)) return "席ごとの段の数がおかしい";
@@ -323,6 +345,8 @@ private:
         sample.resize(h.samples), want.resize(size_t(h.samples) * size_t(answers));
         const uint64_t keep = mark;
         get(sample.data(), sample.size() * sizeof(Feat)), get(want.data(), want.size() * sizeof(float));
+        whole = mark;
+        for (size_t i = 0; i < sizeof h; ++i) whole = (whole ^ reinterpret_cast<const unsigned char*>(&h)[i]) * 1099511628211ull;
         mark = keep;
         char extra;
         if (!ok || std::fread(&extra, 1, 1, f) != 0) return "見本の長さが違う";
@@ -334,8 +358,10 @@ struct Options {
     bool force = false;    // isa を指定する（機械に無い組なら断る）
     Isa isa = Isa::Avx2;
     int remember = 2048;   // 覚える盤の数（スレッドごと）。0 なら覚えない
-    int rememberSide = 1024; // 席ごとの形で覚える列の答えの数（スレッドごと。1つ約28KB）。0 か remember が 0 なら覚えない
-    bool int8 = LV50_INT8;              // 注意の層を8ビットで掛ける
+    int rememberSide = 1024; // Column entries per thread. Zero disables the cache.
+    int rememberShared = 0, rememberSideShared = 0; // 全員で共有する覚えもある間（share の後）の、上の2つの数（0：同じ。上より多くはしない）
+    int knownShared = 0, placedShared = 0; // 同じ間の、丸ごと同じ入力の答えの数と、手の口の内積の数（Body::KNOWN・PLACED。0：同じ。上より多くはしない）
+    bool int8 = LV50_INT8;              // Pack column keys and values at 16 bits for two layers, then 8 bits.
     bool int8Policy = LV50_INT8_POLICY; // 手の口の隠れ層を8ビットで掛ける
 };
 struct Counts {
@@ -354,11 +380,12 @@ struct Engine {
     virtual ~Engine() = default;
     virtual void eval(const Feat* in, int n, Eval* out, Sight* sight) = 0; // sight：空でなければ、火力の口も計算する（口のある重みだけ）
     virtual Counts counts() = 0;
-#ifdef LV50_LEND_PROBE
-    virtual int workspaces() const = 0; // スレッドごとの置き場の数（計算していない時に呼ぶ）
-#endif
+    virtual int workspaces() const = 0;      // いま持っている、スレッドごとの置き場の数（終わったスレッドが残した物も。待たずに数える）
+    virtual int64_t sharedBytes() const = 0; // 全員で共有する覚えの、書いた分の大きさ
     virtual int colours() const = 0; // 4色で同じ重みの幹の、色1つの面の数（0：普通の幹）
     virtual void share(int threads) = 0;                // 盤の覚えを、全部のスレッドで共有する物も持つ（2回目からは何もしない）
+    virtual void reclaim() = 0;
+    virtual void leave() = 0;
     virtual std::optional<crew::SharedStore::Counts> shared() const = 0; // 盤の覚えの数え（無ければ空）
     virtual std::optional<crew::SharedStore::Counts> sharedColumns() const = 0; // 席ごとの列の答えの分
     // スレッドごとの置き場と共有の覚えを外して渡す（次の計算と share で作り直す。答えは変わらない）。空：計算している最中で、外せない
@@ -375,12 +402,14 @@ LV50_INLINE Lane laneZero() { return _mm_setzero_ps(); }
 LV50_INLINE Lane laneLoad(const float* p) { return _mm_load_ss(p); }
 LV50_INLINE void laneStore(float* p, Lane a) { _mm_store_ss(p, a); }
 LV50_INLINE void prefetch(const void* p) { _mm_prefetch(reinterpret_cast<const char*>(p), _MM_HINT_T1); }
+LV50_INLINE void fetch(const void* p) { _mm_prefetch(reinterpret_cast<const char*>(p), _MM_HINT_T0); }
 #else
 using Lane = float;
 LV50_INLINE Lane laneZero() { return 0; }
 LV50_INLINE Lane laneLoad(const float* p) { return *p; }
 LV50_INLINE void laneStore(float* p, Lane a) { *p = a; }
 LV50_INLINE void prefetch(const void* p) { __builtin_prefetch(p, 0, 2); }
+LV50_INLINE void fetch(const void* p) { __builtin_prefetch(p); }
 #endif
 
 #if LV50_X64
@@ -423,6 +452,17 @@ struct V128 {
     static LV50_INLINE F toFloat(I a) { return _mm_cvtepi32_ps(a); }
     static LV50_INLINE I loadI(const void* p) { return _mm_loadu_si128(static_cast<const __m128i*>(p)); }
     static LV50_INLINE void storeI(void* p, I a) { _mm_storeu_si128(static_cast<__m128i*>(p), a); }
+    // ±127 の16ビット 2N 個を1バイトずつにして書く・1バイト N 個を float にして読む
+    static LV50_INLINE void storeB(int8_t* p, I a) { _mm_storel_epi64(reinterpret_cast<__m128i*>(p), _mm_packs_epi16(a, a)); }
+    static LV50_INLINE F loadB(const int8_t* p) {
+#ifdef _MSC_VER
+        return _mm_cvtepi32_ps(_mm_cvtepi8_epi32(_mm_loadu_si32(p)));
+#else
+        int x;
+        std::memcpy(&x, p, 4);
+        return _mm_cvtepi32_ps(_mm_cvtepi8_epi32(_mm_cvtsi32_si128(x)));
+#endif
+    }
     static LV50_INLINE I pack(I a, I b) { return _mm_packs_epi32(a, b); }
     static LV50_INLINE I add16(I a, I b) { return _mm_add_epi16(a, b); }
     static LV50_INLINE I sub16(I a, I b) { return _mm_sub_epi16(a, b); }
@@ -463,7 +503,9 @@ struct V128e : V128 {
 template<class V> using MoveV = std::conditional_t<std::is_same_v<V, V128>, V128e, V>;
 
 #ifdef _MSC_VER
+#include "net/lnet_256.h"
 struct V256 {
+    using Blocks = Blocks256<V256>;
     using F = __m256;
     using I = __m256i;
     static constexpr int N = 8, NV = 2;
@@ -492,6 +534,8 @@ struct V256 {
     static LV50_INLINE F toFloat(I a) { return _mm256_cvtepi32_ps(a); }
     static LV50_INLINE I loadI(const void* p) { return _mm256_loadu_si256(static_cast<const __m256i*>(p)); }
     static LV50_INLINE void storeI(void* p, I a) { _mm256_storeu_si256(static_cast<__m256i*>(p), a); }
+    static LV50_INLINE void storeB(int8_t* p, I a) { _mm_storeu_si128(reinterpret_cast<__m128i*>(p), _mm_packs_epi16(_mm256_castsi256_si128(a), _mm256_extracti128_si256(a, 1))); }
+    static LV50_INLINE F loadB(const int8_t* p) { return _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(p)))); }
     static LV50_INLINE I pack(I a, I b) { return _mm256_permute4x64_epi64(_mm256_packs_epi32(a, b), 0xD8); }
     static LV50_INLINE I add16(I a, I b) { return _mm256_add_epi16(a, b); }
     static LV50_INLINE I sub16(I a, I b) { return _mm256_sub_epi16(a, b); }
@@ -516,6 +560,7 @@ struct V256 {
 };
 
 struct V256n : V256 { // AVX-VNNI（12世代以後の Intel、Zen 5）
+    using Blocks = Blocks256<V256n>;
     static LV50_INLINE I dot(I sum, I a, I b) { return _mm256_dpwssd_avx_epi32(sum, a, b); }
     static constexpr bool BYTES = true;
     static LV50_INLINE I quad(const uint8_t* p) { return four256(p); }
@@ -525,6 +570,7 @@ struct V256n : V256 { // AVX-VNNI（12世代以後の Intel、Zen 5）
 #include "net/lnet_512.h"
 struct V512 {
     using Colours = Colours512;
+    using Blocks = Blocks512;
     using F = __m512;
     using I = __m512i;
     static constexpr int N = 16, NV = 4;
@@ -549,6 +595,8 @@ struct V512 {
     static LV50_INLINE F toFloat(I a) { return _mm512_cvtepi32_ps(a); }
     static LV50_INLINE I loadI(const void* p) { return _mm512_loadu_si512(p); }
     static LV50_INLINE void storeI(void* p, I a) { _mm512_storeu_si512(p, a); }
+    static LV50_INLINE void storeB(int8_t* p, I a) { _mm256_storeu_si256(reinterpret_cast<__m256i*>(p), _mm512_cvtepi16_epi8(a)); }
+    static LV50_INLINE F loadB(const int8_t* p) { return _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p)))); }
     static LV50_INLINE I pack(I a, I b) {
         return _mm512_permutexvar_epi64(_mm512_setr_epi64(0, 2, 4, 6, 1, 3, 5, 7), _mm512_packs_epi32(a, b));
     }
@@ -603,7 +651,9 @@ namespace sse41 {
 #pragma GCC push_options
 #pragma GCC target("avx2,fma")
 namespace avx2 {
+#include "net/lnet_256.h"
 struct V256 {
+    using Blocks = Blocks256<V256>;
     using F = __m256;
     using I = __m256i;
     static constexpr int N = 8, NV = 2;
@@ -632,6 +682,8 @@ struct V256 {
     static LV50_INLINE F toFloat(I a) { return _mm256_cvtepi32_ps(a); }
     static LV50_INLINE I loadI(const void* p) { return _mm256_loadu_si256(static_cast<const __m256i*>(p)); }
     static LV50_INLINE void storeI(void* p, I a) { _mm256_storeu_si256(static_cast<__m256i*>(p), a); }
+    static LV50_INLINE void storeB(int8_t* p, I a) { _mm_storeu_si128(reinterpret_cast<__m128i*>(p), _mm_packs_epi16(_mm256_castsi256_si128(a), _mm256_extracti128_si256(a, 1))); }
+    static LV50_INLINE F loadB(const int8_t* p) { return _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(p)))); }
     static LV50_INLINE I pack(I a, I b) { return _mm256_permute4x64_epi64(_mm256_packs_epi32(a, b), 0xD8); }
     static LV50_INLINE I add16(I a, I b) { return _mm256_add_epi16(a, b); }
     static LV50_INLINE I sub16(I a, I b) { return _mm256_sub_epi16(a, b); }
@@ -666,7 +718,9 @@ struct V256 {
 #pragma GCC target("avx2,fma,avxvnni")
 namespace vnni {
 using avx2::V256;
+#include "net/lnet_256.h"
 struct V256n : V256 { // AVX-VNNI（12世代以後の Intel、Zen 5）
+    using Blocks = Blocks256<V256n>;
     static LV50_INLINE I dot(I sum, I a, I b) { return _mm256_dpwssd_avx_epi32(sum, a, b); }
     static constexpr bool BYTES = true;
     static LV50_INLINE I quad(const uint8_t* p) {
@@ -687,6 +741,7 @@ using avx2::V256;
 #include "net/lnet_512.h"
 struct V512 {
     using Colours = Colours512;
+    using Blocks = Blocks512;
     using F = __m512;
     using I = __m512i;
     static constexpr int N = 16, NV = 4;
@@ -711,6 +766,8 @@ struct V512 {
     static LV50_INLINE F toFloat(I a) { return _mm512_cvtepi32_ps(a); }
     static LV50_INLINE I loadI(const void* p) { return _mm512_loadu_si512(p); }
     static LV50_INLINE void storeI(void* p, I a) { _mm512_storeu_si512(p, a); }
+    static LV50_INLINE void storeB(int8_t* p, I a) { _mm256_storeu_si256(reinterpret_cast<__m256i*>(p), _mm512_cvtepi16_epi8(a)); }
+    static LV50_INLINE F loadB(const int8_t* p) { return _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p)))); }
     static LV50_INLINE I pack(I a, I b) {
         return _mm512_permutexvar_epi64(_mm512_setr_epi64(0, 2, 4, 6, 1, 3, 5, 7), _mm512_packs_epi32(a, b));
     }
@@ -790,6 +847,12 @@ struct VNeon {
     static LV50_INLINE F toFloat(I a) { return vcvtq_f32_s32(a); }
     static LV50_INLINE I loadI(const void* p) { return vreinterpretq_s32_u8(vld1q_u8(static_cast<const uint8_t*>(p))); }
     static LV50_INLINE void storeI(void* p, I a) { vst1q_u8(static_cast<uint8_t*>(p), vreinterpretq_u8_s32(a)); }
+    static LV50_INLINE void storeB(int8_t* p, I a) { vst1_s8(p, vqmovn_s16(vreinterpretq_s16_s32(a))); }
+    static LV50_INLINE F loadB(const int8_t* p) {
+        int32_t x;
+        std::memcpy(&x, p, 4);
+        return vcvtq_f32_s32(vmovl_s16(vget_low_s16(vmovl_s8(vreinterpret_s8_s32(vdup_n_s32(x))))));
+    }
     static LV50_INLINE I pack(I a, I b) { return vreinterpretq_s32_s16(vcombine_s16(vqmovn_s32(a), vqmovn_s32(b))); }
     static LV50_INLINE I add16(I a, I b) { return vreinterpretq_s32_s16(vaddq_s16(vreinterpretq_s16_s32(a), vreinterpretq_s16_s32(b))); }
     static LV50_INLINE I sub16(I a, I b) { return vreinterpretq_s32_s16(vsubq_s16(vreinterpretq_s16_s32(a), vreinterpretq_s16_s32(b))); }
@@ -803,18 +866,57 @@ struct VNeon {
         std::memcpy(&x, p, 4);
         return vdupq_n_s32(x);
     }
-    static LV50_INLINE I dot(I sum, I a, I b) { // 隣どうしの積の和を足す（pmaddwd と同じ）
+    struct Sum {
+        int32x4_t low, high;
+    };
+    static LV50_INLINE Sum begin(I a) { return {vzip1q_s32(a, vdupq_n_s32(0)), vzip2q_s32(a, vdupq_n_s32(0))}; }
+    static LV50_INLINE I end(Sum s) { return vpaddq_s32(s.low, s.high); }
+    static LV50_INLINE Sum dot(Sum s, I a, I b) {
         const int16x8_t x = vreinterpretq_s16_s32(a), y = vreinterpretq_s16_s32(b);
-        return vaddq_s32(sum, vpaddq_s32(vmull_s16(vget_low_s16(x), vget_low_s16(y)), vmull_high_s16(x, y)));
+        return {vmlal_s16(s.low, vget_low_s16(x), vget_low_s16(y)), vmlal_high_s16(s.high, x, y)};
     }
     static LV50_INLINE I zeroI() { return vdupq_n_s32(0); }
     static LV50_INLINE void done() {}
     static constexpr bool BYTES = false;
     static LV50_INLINE void narrow(const int16_t*, uint8_t*, int) {}
 };
+namespace plain {
 #include "net/lnet_body.h"
+} // namespace plain
+#if defined(__clang__) && !defined(__ARM_FEATURE_DOTPROD)
+#pragma clang attribute push(__attribute__((target("dotprod"))), apply_to = function)
+#elif defined(__GNUC__) && defined(__aarch64__) && !defined(__clang__)
+#pragma GCC push_options
+#pragma GCC target("+dotprod")
+#endif
+namespace dotted {
+struct VNeonDot : VNeon {
+    static constexpr bool BYTES = true;
+    static constexpr int LIFT = 0;
+    static LV50_INLINE I quad(const uint8_t* p) {
+        int32_t x;
+        std::memcpy(&x, p, 4);
+        return vdupq_n_s32(x);
+    }
+    static LV50_INLINE I dot8(I sum, I a, I b) {
+        return vdotq_s32(sum, vreinterpretq_s8_s32(a), vreinterpretq_s8_s32(b));
+    }
+    static LV50_INLINE void narrow(const int16_t* from, uint8_t* to, int n) {
+        for (int i = 0; i < n; i += 16)
+            vst1q_u8(to + i, vreinterpretq_u8_s8(vcombine_s8(
+                vmovn_s16(vld1q_s16(from + i)), vmovn_s16(vld1q_s16(from + i + 8)))));
+    }
+};
+#include "net/lnet_body.h"
+} // namespace dotted
+#if defined(__clang__) && !defined(__ARM_FEATURE_DOTPROD)
+#pragma clang attribute pop
+#elif defined(__GNUC__) && defined(__aarch64__) && !defined(__clang__)
+#pragma GCC pop_options
+#endif
 inline std::unique_ptr<Engine> engineOf(Isa isa, const Raw& raw, const Options& options) {
-    return isa == Isa::Neon ? std::make_unique<Body<VNeon>>(raw, options) : nullptr;
+    if (isa == Isa::NeonDot) return std::make_unique<dotted::Body<dotted::VNeonDot>>(raw, options);
+    return isa == Isa::Neon ? std::make_unique<plain::Body<VNeon>>(raw, options) : nullptr;
 }
 #endif
 
@@ -823,6 +925,8 @@ inline std::unique_ptr<Engine> engineOf(Isa isa, const Raw& raw, const Options& 
 class LNet : public Evaluator, public crew::Sharing {
 public:
     void share(int threads) override { engine_->share(threads); }
+    void reclaim() override { engine_->reclaim(); }
+    void leave() override { engine_->leave(); }
     auto shared() const { return engine_->shared(); }
     auto sharedColumns() const { return engine_->sharedColumns(); }
     std::unique_ptr<lnet::Stripped> strip() { return engine_->strip(); }
@@ -841,14 +945,14 @@ public:
         std::snprintf(text, sizeof text, "lnet-c%ub%ul%ud%u-%016llx", raw.head.ch, raw.head.blocks, raw.head.layers, raw.head.d,
                       static_cast<unsigned long long>(raw.mark ^ uint64_t(std::llround(raw.head.vscale * 1e6))));
         std::string mark = text;
-        if (options.int8) mark += "-i8";
+        if (options.int8) mark += raw.keysFit() ? "-i8-k8" : "-i8";
         if (options.int8Policy) mark += "-p8";
         if (!check(*engine, raw, path.filename().string(), error)) return false;
         if (options.int8 || options.int8Policy) {
             engine.reset();
             engine = lnet::engineOf(isa, raw, options);
         } else engine->strip();
-        isa_ = isa, eye_ = raw.eye;
+        isa_ = isa, eye_ = raw.eye, fatal_ = raw.fatal, whole_ = raw.whole;
         mark_.swap(mark);
         engine_.swap(engine);
         return true;
@@ -858,11 +962,12 @@ public:
     bool eye() const { return eye_; }
     void sight(const Feat* in, int n, Eval* out, lnet::Sight* sight) { engine_->eval(in, n, out, eye_ ? sight : nullptr); }
     const char* name() const override { return mark_.c_str(); }
+    bool fatalOrder() const override { return fatal_; }
+    uint64_t fileMark() const { return whole_; } // 読んだファイルの、全部のバイトの印
     lnet::Isa isa() const { return isa_; }
     lnet::Counts counts() const { return engine_->counts(); }
-#ifdef LV50_LEND_PROBE
     int workspaces() const { return engine_->workspaces(); }
-#endif
+    int64_t sharedBytes() const { return engine_->sharedBytes(); }
     int colours() const { return engine_->colours(); }
 
 private:
@@ -885,7 +990,8 @@ private:
     }
 
     lnet::Isa isa_ = lnet::Isa::Sse41;
-    bool eye_ = false;
+    bool eye_ = false, fatal_ = false;
+    uint64_t whole_ = 0;
     std::unique_ptr<lnet::Engine> engine_;
     std::string mark_ = "lnet-未読込";
 };

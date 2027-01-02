@@ -95,6 +95,7 @@ struct Observation {
     RoundState state = RoundState::Playing;
     Player player[2]; // by seat, as in Round (the order inside a frame depends on the seat)
     SeenTsumo tsumo;
+    bool fixedPairs = false; // The same cycle for this round, with only its visible length changing.
     // A match for measuring in which each player draws from a tsumo of his own (Round::ownTsumo): `tsumo` then
     // holds the pairs of player 0 that his window has shown, tsumo1 those of player 1, and nothing one player
     // is shown tells of the other's pairs. The game: false, and tsumo1 is empty.
@@ -144,6 +145,25 @@ struct Observation {
     // it takes those ways: read so, it is never faster than it will be. Set by PlacementAgent for the choice it makes;
     // observe() sets neither.
     static constexpr uint8_t FASTEST_BOUND = 1, FASTEST_OWN = 2;
+    // Routes of the next pair, indexed by the requested placement before exchanging equal colours.
+    struct QuietWays {
+        struct Input {
+            int frames = 0, soft = 0, rested = 0;
+        } input[PLACEMENTS];
+        int seat = -1;
+        Pair pair{};
+        void durations(const GameField& field, const Timing& timing, std::array<int, PLACEMENTS>& frames) const {
+            frames.fill(0);
+            for (int id = 0; id < PLACEMENTS; ++id) {
+                const auto& way = input[id];
+                if (!way.frames) continue;
+                GameField next = field;
+                const auto drop = place(next, placement(id), pair);
+                const int check = timing.lockToCheck(drop.split, drop.lockY, way.rested);
+                frames[id] = way.frames - 1 + check + timing.nextFrames;
+            }
+        }
+    } quietWays;
     uint8_t fastestRead[2] = {0, 0};
     // FASTEST_OWN: the states the seat's own search of the way over soonest takes within a frame
     // (PlacementAgent::fastestStates); the reading searches no more than that, so it never finds a way the seat would not.
@@ -161,6 +181,9 @@ struct Observation {
     bool ownAir = false;
     PairControl ownAirPair{};
     int ownAirSeat = -1; // seat of the saved pair and its route, even in a replay from the other side
+
+    bool lockTimeUnknown[2]{}; // A resting pair may still be under control.
+    uint8_t unsure13[2]{}, unsure14[2]{}; // Hidden cells whose contents the picture does not determine.
 
     const Player& self() const { return player[me]; }
     const Player& opponent() const { return player[1 - me]; }
@@ -220,12 +243,16 @@ inline int seenPairs(const Round& r) {
 
 // Fills `o` (its memory is used again: this is called every frame).
 inline void observe(const Round& r, int me, Observation& o) {
+    o.fixedPairs = false;
     o.rules = r.rules;
+    o.lockTimeUnknown[0] = o.lockTimeUnknown[1] = false;
+    o.unsure13[0] = o.unsure13[1] = o.unsure14[0] = o.unsure14[1] = 0;
     o.nextGarbageOrder = {}, o.garbageColumns = {};
     o.busyLeft[0] = o.busyLeft[1] = 0, o.busyChain[0] = o.busyChain[1] = false, o.overdue[0] = o.overdue[1] = 0, o.ledgers.on = false;
     o.timing = r.timing;
     o.players = r.players;
     o.me = me;
+    o.quietWays.seat = -1;
     o.ownAir = false;
     o.ownAirSeat = -1;
     o.frame = r.frame;

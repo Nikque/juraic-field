@@ -65,7 +65,7 @@ inline bool keepsSetupMain(const Observation& o, const Duel& d, const Plan& plan
 
 // Narrow the quiet beam placements only when one has a demonstrated short fire
 // with its main chain held in reserve. A zero mask means the reading ran out of time.
-template<class Stop>
+template<bool lazy = true, class Stop>
 unsigned preparationChoices(const Observation& o, const PlanSet& mine, const PlanSet& theirs, const BuildResult& b,
                             int chosen, unsigned choices, const Params& p, uint64_t seed, Stop stop, int ahead = 1) {
     if (p.setupSideNear <= 0 || mine.knownCount < 2 || b.cut || o.self().scoring.allClear || std::popcount(choices) < 2) return choices;
@@ -79,11 +79,20 @@ unsigned preparationChoices(const Observation& o, const PlanSet& mine, const Pla
         const int id = std::countr_zero(pending);
         if (b.sum[id] * 1000 >= best * (1000 - slack)) eligible |= 1u << id;
     }
+    const auto possible = [&](const Plan& plan) {
+        return (eligible >> plan.id[0] & 1) && plan.fireDepth >= 2 && plan.fireDepth == plan.count
+            && plan.count <= mine.knownCount &&
+               plan.chains >= 1 && plan.chains <= 4 && !plan.allClear && plan.sent >= W && !plan.fallen
+                   && plan.mainAfter > plan.points;
+    };
+    const bool needed = !lazy || fastestReadBy != FastestClock::time_point::max() ||
+                        std::any_of(mine.plans.begin(), mine.plans.end(), possible) ||
+                        std::any_of(mine.tactical.begin(), mine.tactical.end(), possible);
     int main = 0;
-    readMainChain(o.self().field, o.rules, o.timing, p, &main);
+    if (needed) readMainChain(o.self().field, o.rules, o.timing, p, &main);
     const int required = int((int64_t(main) * std::clamp(p.x3PokeKeep, 0, 100) + 99) / 100);
     if (stop()) return 0;
-    const SetupThreat threat = setupThreat(o, mine, theirs, p, seed);
+    const SetupThreat threat = needed ? setupThreat(o, mine, theirs, p, seed) : SetupThreat{};
     std::array<int64_t, PLACEMENTS> nextOwn;
     nextOwn.fill(-1);
     // Among concrete side fires, favour a clean offset, then readiness and amount.
@@ -91,9 +100,7 @@ unsigned preparationChoices(const Observation& o, const PlanSet& mine, const Pla
     for (const auto* list : {&mine.plans, &mine.tactical}) for (const Plan& plan : *list) {
         if (stop()) return 0;
         const int id = plan.id[0];
-        if (!(eligible >> id & 1) || plan.fireDepth < 2 || plan.fireDepth != plan.count || plan.count > mine.knownCount ||
-            plan.chains < 1 || plan.chains > 4 || plan.allClear || plan.sent < W || plan.fallen ||
-            plan.mainAfter < required || plan.mainAfter <= plan.points) continue;
+        if (!needed || !possible(plan) || plan.mainAfter < required) continue;
         const int readiness = MIDGAME_PLAN_PAIRS + 1 - plan.fireDepth;
         if ((!threat.fire || rating[id].answers) && readiness < rating[id].readiness) continue;
         const Duel quiet = playOut(o, mine, &plan, theirs, nullptr, p, seed, true);

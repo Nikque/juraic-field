@@ -1,4 +1,5 @@
 #pragma once
+#include "english.h"
 // Drawing a player's field with its animations, and the next pairs (play/gfx.h draws the marks).
 //
 // The game state holds only the result of each phase (see game/player.h); the
@@ -8,6 +9,7 @@
 #include "gfx.h"
 #include "view_state.h"
 #include <functional>
+#include <utility>
 #include <string>
 
 namespace play {
@@ -45,6 +47,9 @@ inline void drawCells(Gfx& gfx, const GameField& g, float x0, float y0, FieldBit
 inline void drawField(Gfx& gfx, const Player& p, const View& v, float x0, float y0, bool ghost, const Pair* coming = nullptr,
                       const std::function<bool(const RectF&)>& picture = {}) {
     const RectF area = rectF(x0, y0, x0 + W * CELL, y0 + CLEAR_H * CELL);
+#if defined(__ANDROID__) || defined(JURAIC_MOBILE_TEST)
+    const auto ground = [&] {
+#endif
     gfx.round(rectF(area.left - 8, area.top - 8, area.right + 8, area.bottom + 8), 10, rgb(58, 66, 96));
     if (!picture || !picture(area)) {
         gfx.fill(area, rgb(22, 26, 44));
@@ -56,6 +61,23 @@ inline void drawField(Gfx& gfx, const Player& p, const View& v, float x0, float 
             for (int y = 0; y < CLEAR_H; ++y)
                 gfx.fill(rectF(x0 + x * CELL, y0 + y * CELL, x0 + (x + 1) * CELL, y0 + (y + 1) * CELL), (x + y) % 2 ? rgb(255, 255, 255, 0.02f) : rgb(0, 0, 0, 0.045f)); // (faint: the picture of the second field must show through it)
     }
+#if defined(__ANDROID__) || defined(JURAIC_MOBILE_TEST)
+    };
+    const int field = std::exchange(gfx.field, -1);
+    if (field >= 0 && field < 2 && gfx.raster.clips.empty()) {
+        auto& r = gfx.raster;
+        auto& layer = gfx.fields[field];
+        const auto u = [&](float x) { return int(std::floor(x * r.scale + r.dx)); };
+        const auto v = [&](float y) { return int(std::floor(y * r.scale + r.dy)); };
+        const Raster::Box b{u(area.left - 8) - 2, v(area.top - 8) - 2,
+                            u(area.right + 8) + 3, v(area.bottom + 8) + 3};
+        layer.draw(r, b, {}, {x0, y0, float(r.width), float(r.height)}, [&] {
+            ground();
+            layer.shown = *gfx.shown;
+        });
+        *gfx.shown = layer.shown;
+    } else ground();
+#endif
     // the cell that must stay free
     gfx.text(L"×", x0 + DEATH_X * CELL, y0 + 2, CELL, CELL, 2, rgb(200, 60, 70, 0.75f), 0);
     gfx.clip(area);
@@ -204,11 +226,12 @@ inline void drawField(Gfx& gfx, const Player& p, const View& v, float x0, float 
     gfx.unclip();
     if (v.chainTimer > 0 && v.chainShown > 0) {
         const float a = std::min(1.f, float(v.chainTimer) / 20.f);
-        gfx.text(std::to_wstring(v.chainShown) + L" 連鎖", x0, y0 + 4 * CELL - float(70 - v.chainTimer) * 0.4f, W * CELL, 70, 3, rgb(255, 236, 120, a), 0);
+        gfx.text(std::to_wstring(v.chainShown) + ui::tr(L" 連鎖"), x0, y0 + 4 * CELL - float(70 - v.chainTimer) * 0.4f,
+                 W * CELL, 70, 3, rgb(255, 236, 120, a), 0);
     }
     if (p.phase == Phase::Dead) {
         gfx.fill(area, rgb(10, 12, 24, 0.6f));
-        gfx.text(L"ゲームオーバー", x0, y0 + 4.5f * CELL, W * CELL, 60, 2, rgb(255, 255, 255), 0);
+        gfx.text(ui::tr(L"ゲームオーバー"), x0, y0 + 4.5f * CELL, W * CELL, 60, 2, rgb(255, 255, 255), 0);
     }
 }
 

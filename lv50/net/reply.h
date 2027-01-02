@@ -32,7 +32,6 @@ constexpr int SAMPLES = 8;     // 見えない列の見本の数（ビームの�
 inline void deal(ai::Duel& d, const View& v, int sample) {
     const size_t me = size_t(v.seat), him = 1 - me;
     d.garbageRng[me] = Rng(uint64_t(sample), COLUMNS), d.garbageRng[him] = Rng(uint64_t(sample), HIS_COLUMNS);
-    d.columns = v.columns;
     d.nextGarbageOrder[me] = v.order, d.nextGarbageOrder[him] = v.opOrder;
 }
 

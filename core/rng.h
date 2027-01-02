@@ -30,6 +30,7 @@ public:
         state ^= stream;
         for (auto& v : s) v = splitmix64(state);
     }
+    bool operator==(const Rng&) const = default;
     uint64_t next() {
         const uint64_t result = rotl(s[1] * 5, 7) * 9, t = s[1] << 17;
         s[2] ^= s[0];

@@ -25,6 +25,8 @@
 #include "../game/control.h"
 #include "fastest.h"
 #include "route_table.h"
+#include "steady.h"
+#include "way_bound.h"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -42,6 +44,41 @@ struct InputPath {
     int states = 0;               // states the search made (0 = the straight way)
     int frames() const { return int(buttons.size()); }
 };
+
+// Remove only taps that turn a horizontal pair into the occupied cell above its axis.
+// Keep the search's tap spacing, including the release before the next tap.
+inline void omitBlockedTurns(const GameField& field, const PairControl& from, const Timing& timing, int speed,
+                             std::vector<uint8_t>& buttons) {
+    if (std::none_of(field.row14.begin(), field.row14.end(), [](Cell c) { return c != EMPTY; })) return;
+
+    const detail::Cells cells(field);
+    PairControl p = from;
+    std::vector<uint8_t> edited;
+    int bonus = 0;
+    for (size_t i = 0; i < buttons.size(); ++i) {
+        if (p.locked) return;
+        const uint8_t b = buttons[i];
+        const int turn = b & ~p.held & (BTN_CW | BTN_CCW);
+        if (p.y == ROW_14 - 1 && field.row14[size_t(p.x)] && !p.quickLock && !p.locking &&
+            (!timing.floorKickLimit || !cells.free(p.x, p.y - 1)) &&
+            ((p.dir == RIGHT && turn == BTN_CCW) || (p.dir == LEFT && turn == BTN_CW))) {
+            if (edited.empty()) edited = buttons;
+            for (size_t j = i; j < edited.size() && (edited[j] & turn); ++j)
+                edited[j] &= uint8_t(~turn);
+        }
+        bonus += stepPair(p, cells, b, timing, speed).dropBonus;
+    }
+    if (edited.empty() || !p.locked) return;
+
+    // The same lock state includes the landing clock. Only the released button may differ.
+    PairControl q = from;
+    for (uint8_t b : edited) {
+        if (q.locked) return;
+        bonus -= stepPair(q, cells, b, timing, speed).dropBonus;
+    }
+    p.held = q.held;
+    if (p == q && !bonus) buttons.swap(edited);
+}
 
 constexpr int reversePlacement(int id) {
     return (id + PLACEMENTS / 2) % PLACEMENTS;
@@ -94,6 +131,39 @@ struct InputSettings {
     }
 };
 
+// Search a pair in flight in the same order when reading and when making the buttons.
+inline bool soonerWay(FastestSearch& search, const GameField& field, const PairControl& from, Placement target,
+                      const Timing& timing, int speed, int now, std::vector<uint8_t>& buttons, int& soft, int& found,
+                      int* played = nullptr) {
+    static const Timing recorded = route::clockTiming(route::Clock::Recorded);
+    Timing clock = route::tableClock(timing);
+    clock.quickDownDrag = recorded.quickDownDrag;
+    if (search.maxStates >= route::FASTEST_LIMIT && speed == route::SPEED && clock == recorded &&
+        (timing.quickDownDrag == 0 || timing.quickDownDrag == 32)) {
+        if (search.estimate(field, from, target, timing, speed) >= now) {
+            search.states = 0;
+            search.gaveUp = search.timedOut = false;
+            return false;
+        }
+        static thread_local WayBound bound;
+        bound.set(field, target, timing, now);
+        search.bound = &bound;
+        search.gaveUp = false;
+        int states = 0;
+        bool ok = false;
+        for (int end = from == spawnPair(timing) ? now - 1 : bound(from); end < now; ++end) {
+            ok = search.findSooner(field, from, target, timing, speed, end + 1, buttons, soft, found, played);
+            states += search.states;
+            if (ok || search.gaveUp) break;
+        }
+        search.states = states;
+        search.bound = nullptr;
+        return ok;
+    }
+    if (!played) return search.find(field, from, target, timing, speed, now - 1, buttons, soft, found);
+    return search.findSooner(field, from, target, timing, speed, now, buttons, soft, found, played);
+}
+
 class InputPlanner : public InputSettings {
 public:
     int64_t sureWays = 0, steadyWays = 0, probingWays = 0, seenWays = 0, blindWays = 0; // planSure's ways of each kind (for tools)
@@ -101,6 +171,7 @@ public:
     int64_t fasterWays = 0, framesSaved = 0;    // ways the search made shorter, and by how many frames in all (for tools)
     int64_t aheadUsed = 0, aheadMissed = 0;     // ways planSure took from a search made before / searched itself (for tools)
     int64_t pictureSearches = 0;                // searches shortenPictureWay made on this planner's own thread (for tools)
+    int64_t picturePending = 0; // Prepared inputs taken while a shorter path is still being sought.
     int64_t pictureReady = 0, pictureMissed = 0; // ways as a pair appeared taken from a way made ahead / not (for tools)
 
     // The picture ways (tapHold 2 with spareFrame and `fastest`: the AI that plays the real game from its pictures) of a
@@ -130,39 +201,104 @@ public:
         picture.turn = turn;
         picture.ready.clear();
         picture.stop = std::make_shared<std::atomic<bool>>(false);
-        picture.job = std::async(std::launch::async, [key = std::move(key), id, reverse, stop = picture.stop] {
+        picture.progress = std::make_shared<PictureProgress>();
+        auto work = [key = std::move(key), id, reverse, stop = picture.stop, progress = picture.progress] {
             std::vector<PictureWay> ways;
             InputPlanner planner;
             static_cast<InputSettings&>(planner) = key.settings;
             planner.pictureCancel = stop.get();
+            bool retry[2]{};
+            planner.pictureAsIs = true;
             const auto make = [&](PictureKey asked) {
+                planner.pictureDeferred = false;
                 InputPath path;
-                const bool found = planner.planSure(asked.field, asked.pose, asked.target, asked.timing, asked.speed, path);
+                const bool found = planner.traceSure(asked.field, asked.pose, asked.target, asked.timing,
+                                                     asked.speed, path);
                 ways.push_back({std::move(asked), std::move(path), found});
+            };
+            // Publish the normal path of each orientation as it is made, before searching for a shorter one.
+            const auto publish = [&](unsigned k) {
+                progress->snapshot[k] = ways;
+                for (auto& w : progress->snapshot[k]) {
+                    const auto& a = w.key;
+                    if (w.found) omitBlockedTurns(a.field, a.pose, a.timing, a.speed, w.path.buttons);
+                }
+                progress->published.store(k + 1, std::memory_order_release);
             };
             make(key);
             if (reverse && !stop->load(std::memory_order_relaxed)) {
+                publish(0);
                 PictureKey flipped = key;
                 flipped.target = placement(reversePlacement(id));
                 make(std::move(flipped));
             }
+            if (stop->load(std::memory_order_relaxed)) return std::vector<PictureWay>{};
+            publish(1);
+            planner.pictureAsIs = false;
+            for (size_t i = 0; i < ways.size() && !stop->load(std::memory_order_relaxed); ++i) {
+                auto& w = ways[i];
+                if (!w.found) continue;
+                const auto& a = w.key;
+                planner.pictureDeferred = false;
+                planner.shortenPictureWay(a.field, a.pose, a.target, a.timing, a.speed, w.path);
+                retry[i] = planner.pictureDeferred;
+                omitBlockedTurns(a.field, a.pose, a.timing, a.speed, w.path.buttons);
+            }
+            for (size_t i = 0; i < ways.size() && !stop->load(std::memory_order_relaxed); ++i) {
+                if (!retry[i]) continue;
+                progress->snapshot[i + 2] = ways;
+                progress->published.store(unsigned(i + 3), std::memory_order_release);
+                const auto& a = ways[i].key;
+                planner.pictureRetry = true;
+                InputPath improved;
+                const auto before = planner.fasterWays;
+                if (planner.planSure(a.field, a.pose, a.target, a.timing, a.speed, improved) &&
+                    planner.fasterWays > before) ways[i].path = std::move(improved);
+            }
             if (stop->load(std::memory_order_relaxed)) ways.clear();
             return ways;
-        });
+        };
+        picture.job = thinkAside(std::move(work));
     }
 
     // The search planSure would make for these, begun now on a thread of its own (nothing with `fastest` off). Asked
     // again for the same pair it does nothing; asked for another, the search under way is given up.
+    bool spawnPolicy() const {
+        return fastest && tapHold == 1 && !unsure13 && !unsure14 && !downWhenPlaced && !waitQuickLock &&
+               !spareFrame && maxStates == 1024;
+    }
+
     void prepareFastest(const GameField& field, const PairControl& from, Placement target, const Timing& timing, int speedPercent) {
+        prepareIn(made, field, from, target, timing, speedPercent);
+    }
+    // The same for the other way round of a pair of one colour, which planFastestEquivalent compares: beside the search
+    // above, and only as many states as planSure itself may search (the ways are then those of planSure).
+    void prepareReverse(const GameField& field, const PairControl& from, int id, unsigned legal, Pair pair, const Timing& timing, const Rules& rules) {
+        if (fastestAhead != fastestStates || !canReverse(pair, true) || !reverseSettlesSame(field, id, legal, pair, rules)) return;
+        prepareIn(turned, field, from, placement(reversePlacement(id)), timing, rules.speedPercent);
+    }
+
+private:
+    friend struct InputLifetimeTest;
+    struct Made;
+    void prepareIn(Made& slot, const GameField& field, const PairControl& from, Placement target, const Timing& timing, int speedPercent) {
         if (!fastest || fastestAhead <= 0 || tapHold != 1 || unsure13 || unsure14 || from.locked) return;
-        collect();
-        if (cached && cached->is(field, from, target, speedPercent) && (cached->ahead || !cached->gaveUp)) return;
-        if (ahead.job.valid() && ahead.asked.is(field, from, target, speedPercent)) return;
-        ahead.halt();
+        slot.collect();
+        auto& [cached, ahead] = slot;
+        route::Value way;
+        if (spawnPolicy() && route::spawnWay(field, from, target, timing, speedPercent, way)) {
+            ahead.retire();
+            return;
+        }
+        if (cached && cached->is(field, from, target, speedPercent, timing) &&
+            (cached->ahead || !cached->gaveUp)) return;
+        if (ahead.job.valid() && ahead.asked.is(field, from, target, speedPercent, timing)) return;
+        ahead.retire();
         InputPath straight;
         if (!planOver(field, from, target, timing, speedPercent, straight)) return;
         Found a;
         a.field = field, a.from = from, a.target = target, a.speed = speedPercent, a.ahead = true;
+        a.timing = timing;
         a.now = FastestSearch::ends(field, from, straight.buttons, timing, speedPercent);
         if (a.now <= 1 || quickest.estimate(field, from, target, timing, speedPercent) >= a.now) {
             cached = std::move(a); // (no way can be over sooner: nothing to search)
@@ -170,19 +306,20 @@ public:
         }
         ahead.asked = a;
         ahead.stop = std::make_shared<std::atomic<bool>>(false);
-        ahead.job = std::async(std::launch::async, [a, timing, speedPercent, states = fastestAhead, stop = ahead.stop]() mutable {
+        ahead.job = thinkAside([a, states = fastestAhead, stop = ahead.stop]() mutable {
             FastestSearch search;
             search.maxStates = states, search.stop = stop.get();
-            a.found = search.find(a.field, a.from, a.target, timing, speedPercent, a.now - 1, a.buttons, a.soft, a.end);
-            a.states = search.states, a.gaveUp = search.gaveUp;
+            findEarlier(a, search);
             return a;
         });
     }
+
+public:
     // A search made ahead is under way: the thread of prepareFastest has not finished (PlacementAgent, fastestAgain: a way
     // not waited for is left as it is while one is; and tools and tests).
-    bool preparing() const { return ahead.job.valid() && ahead.job.wait_for(std::chrono::seconds(0)) != std::future_status::ready; }
+    bool preparing() const { return made.ahead.job.valid() && made.ahead.job.wait_for(std::chrono::seconds(0)) != std::future_status::ready; }
 
-    // A way to `target` when the cells unsure13 and unsure14 may be the other way (each of them on a field of its own):
+    // A way to `target` when the cells unsure13 and unsure14 may be the other way (including simultaneous differences):
     //  - plan()'s way, when it locks the pair at the target on each of those fields too (sureWays);
     //  - else such a way planned on one of those fields (steadyWays);
     //  - else a way with which, on each field where it locks the pair elsewhere, the pair is shown otherwise than on the
@@ -194,27 +331,78 @@ public:
     //  - else plan()'s way (blindWays).
     //  Then, with spareFrame, the way that holds the down button later when the one found is lost by a frame left out.
     bool planSure(const GameField& field, const PairControl& from, Placement target, const Timing& timing, int speedPercent, InputPath& out) {
-        if (!planOver(field, from, target, timing, speedPercent, out)) return false;
+        if (pictureAhead && pictureTurn && fastest && tapHold == 2 && spareFrame && !unsure13 && !unsure14) {
+            bool none = false;
+            if (takePicture(field, from, target, timing, speedPercent, out, false, &none)) return true;
+            if (none) return out = {}, false;
+        }
+        if (!traceSure(field, from, target, timing, speedPercent, out)) return false;
+        omitBlockedTurns(field, from, timing, speedPercent, out.buttons);
+        return true;
+    }
+
+    // Keep the original inputs while comparing routes and testing missed frames.
+    bool traceSure(const GameField& field, const PairControl& from, Placement target, const Timing& timing,
+                   int speedPercent, InputPath& out, bool* skipSafe = nullptr) {
+        if (skipSafe) *skipSafe = false;
+        // The required search goes on from its ordinary budget to this many states while it has found no way.
+        const int wide = !narrow && fastest && tapHold == 2 && spareFrame && !unsure13 && !unsure14 &&
+                                 timing.floorKickLimit && from == spawnPair(timing)
+                             ? std::min(fastestStates - (maxStates == 1024 ? 2 * maxStates : maxStates), WIDE_STATES)
+                             : 0;
+        widened = false;
+        const bool reached = planOver(field, from, target, timing, speedPercent, out, wide);
+        if (reached && widened) {
+            settleSkips(field, from, target, timing, speedPercent, out, skipSafe);
+            return true;
+        }
+        if (!reached) {
+            route::Value way;
+            if (!spawnPolicy() || !route::spawnWay(field, from, target, timing, speedPercent, way, &out.buttons))
+                return false;
+            out.softDropRows = way.c;
+            return true;
+        }
         if (fastest && tapHold == 1 && !unsure13 && !unsure14) {
             // (the end of the landing animation of the way above: only a way that is over sooner replaces it)
+            if (spawnPolicy()) {
+                route::Value way;
+                std::vector<uint8_t> buttons;
+                if (route::spawnWay(field, from, target, timing, speedPercent, way, &buttons)) {
+                    const int straight = FastestSearch::over(field, from, out.buttons, timing, speedPercent);
+                    if (way.a < straight) {
+                        out.buttons = std::move(buttons);
+                        out.softDropRows = way.c;
+                        ++fasterWays;
+                        framesSaved += straight - way.a;
+                    }
+                    return true;
+                }
+            }
             const int now = FastestSearch::ends(field, from, out.buttons, timing, speedPercent);
-            if (aheadWaits && ahead.job.valid() && ahead.asked.is(field, from, target, speedPercent)) ahead.job.wait();
-            collect();
-            if (cached && cached->is(field, from, target, speedPercent) && cached->now == now) {
+            const Found* known = nullptr;
+            for (Made* slot : {&made, &turned}) {
+                if (aheadWaits && slot->ahead.job.valid() &&
+                    slot->ahead.asked.is(field, from, target, speedPercent, timing)) slot->ahead.job.wait();
+                slot->collect();
+                if (!known && slot->cached && slot->cached->now == now &&
+                    slot->cached->is(field, from, target, speedPercent, timing)) known = &*slot->cached;
+            }
+            if (known) {
                 ++aheadUsed; // (worked out ahead, or by a call before this one)
             } else {
                 Found a;
                 a.field = field, a.from = from, a.target = target, a.speed = speedPercent, a.now = now;
+                a.timing = timing;
                 quickest.maxStates = fastestStates, quickest.stop = nullptr;
-                a.found = now > 1 && quickest.find(field, from, target, timing, speedPercent, now - 1, a.buttons, a.soft, a.end);
-                a.states = quickest.states, a.gaveUp = quickest.gaveUp;
-                cached = std::move(a);
+                findEarlier(a, quickest);
+                known = &made.cached.emplace(std::move(a));
                 ++aheadMissed;
             }
-            out.states += cached->states;
-            if (cached->found && cached->end < now) {
-                ++fasterWays, framesSaved += now - cached->end;
-                out.buttons = cached->buttons, out.softDropRows = cached->soft;
+            out.states += known->states;
+            if (known->found && known->end < now) {
+                ++fasterWays, framesSaved += now - known->end;
+                out.buttons = known->buttons, out.softDropRows = known->soft;
             }
         }
         if (spareFrame && tapHold > 1 && !downWhenPlaced && lostBySkip(field, from, target, timing, speedPercent, out)) {
@@ -223,6 +411,8 @@ public:
             const bool found = planOver(field, from, target, timing, speedPercent, later);
             downWhenPlaced = false;
             if (found && !lostBySkip(field, from, target, timing, speedPercent, later)) out = std::move(later), ++spareWays;
+        } else if (skipSafe && spareFrame && tapHold > 1 && !downWhenPlaced && !fastest) {
+            *skipSafe = true;
         }
         if (fastest && tapHold == 2 && spareFrame && !unsure13 && !unsure14)
             shortenPictureWay(field, from, target, timing, speedPercent, out);
@@ -233,43 +423,56 @@ public:
     //  appears: a way the search would not make shorter is left as it is without the search)
     void shortenPictureWay(const GameField& field, const PairControl& from, Placement target, const Timing& timing,
                            int speedPercent, InputPath& out) {
-        if (pictureAhead && pictureTurn) return takePicture(field, from, target, timing, speedPercent, out);
+        if (pictureAhead && pictureTurn) {
+            takePicture(field, from, target, timing, speedPercent, out);
+            return;
+        }
         if (pictureAsIs) return;
-        const int known =route::anyLoaded().load(std::memory_order_relaxed) && from == spawnPair(timing)
+        closeTapGap(field, from, target, timing, speedPercent, out);
+        delayDrop(field, from, target, timing, speedPercent, out);
+        const int known = !pictureRetry && route::anyLoaded().load(std::memory_order_relaxed) &&
+                                  from == spawnPair(timing)
                               ? route::pictureSooner(field, placementId(target), timing, speedPercent, routePolicy())
                               : -1;
-        if (known == 0 && !route::checking()) return;
+        if (known == 0 && !route::checking()) {
+            pictureDeferred = pictureCancel != nullptr;
+            return;
+        }
         const bool shorter = searchPictureWay(field, from, target, timing, speedPercent, out);
-        if (known >= 0) route::compared(shorter == (known == 1));
+        if (known >= 0) route::compared(known == 1 || !shorter);
     }
 
-    // shortenPictureWay's search; true: it made the way shorter.
-    bool searchPictureWay(const GameField& field, const PairControl& from, Placement target, const Timing& timing,
-                          int speedPercent, InputPath& out) {
-        const int now = FastestSearch::ends(field, from, out.buttons, timing, speedPercent);
-        if (now <= 1 || quickest.estimate(field, from, target, timing, speedPercent) >= now) return false;
-        // At the beginning of a new plan a released button may only have been up for one frame.
-        constexpr uint8_t kind[] = {BTN_CW | BTN_CCW, BTN_LEFT | BTN_RIGHT};
-        uint8_t changed = 0;
-        for (int k = 0; k < 2; ++k)
-            if (!(from.held & kind[k]) || heldFor[k] == 1) changed |= kind[k];
-        const auto survivesSkip = [&](const std::vector<uint8_t>& buttons) {
-            return reachesAfterMissedInput(field, from, target, timing, speedPercent, buttons);
-        };
-        InputPath other;
-        int end = 0;
-        ++pictureSearches;
-        quickest.maxStates = fastestStates, quickest.stop = pictureCancel;
-        const bool found = quickest.search<true>(field, from, target, timing, speedPercent, now - 1,
-            other.buttons, other.softDropRows, end, changed, downWhenPlaced, survivesSkip);
-        out.states += quickest.states;
-        if (found && !lostBySkip(field, from, target, timing, speedPercent, other)) {
-            out.buttons = std::move(other.buttons), out.softDropRows = other.softDropRows;
-            ++fasterWays, framesSaved += now - end;
-            return true;
+    // The way of a widened search bears a frame left out, or gives way to one that holds the down button later and
+    // does.
+    // As the pair appears each of the two tests takes at most SKIP_STATES states, and the other way, whose falls are
+    // longer to play, half of them; where they end without an answer the other way is taken only when it is no slower
+    // and waits no more. The thread of preparePicture settles them in full.
+    void settleSkips(const GameField& field, const PairControl& from, Placement target, const Timing& timing,
+                     int speedPercent, InputPath& out, bool* skipSafe) {
+        if (downWhenPlaced) return;
+        const int states = pictureCancel ? 2 * WIDE_STATES : SKIP_STATES;
+        int left = states;
+        const bool lost = lostBySkip(field, from, target, timing, speedPercent, out, &left);
+        if (!lost && left > 0) {
+            if (skipSafe) *skipSafe = true;
+            return;
         }
-        return false;
+        InputPath later;
+        downWhenPlaced = true;
+        const bool found = trace(field, from, target, timing, speedPercent, later, states / 2);
+        downWhenPlaced = false;
+        if (!found) return;
+        const auto waits = [](const InputPath& way) { return std::ranges::count(way.buttons, uint8_t(0)); };
+        if ((!lost || later.states >= states / 2) &&
+            (later.frames() > out.frames() || waits(later) > waits(out))) return;
+        left = states;
+        if (!lostBySkip(field, from, target, timing, speedPercent, later, &left) && left > 0)
+            out = std::move(later), ++spareWays;
     }
+
+    void closeTapGap(const GameField&, const PairControl&, Placement, const Timing&, int, InputPath&);
+    bool delayDrop(const GameField&, const PairControl&, Placement, const Timing&, int, InputPath&);
+    bool searchPictureWay(const GameField&, const PairControl&, Placement, const Timing&, int, InputPath&);
 
     bool canReverse(Pair pair, bool allowHeld = false) const {
         return pair.axis >= 1 && pair.axis <= MAX_COLORS && pair.axis == pair.child &&
@@ -312,6 +515,18 @@ public:
         return true;
     }
 
+    // Does a pair of one colour, the other way round, settle the same quiet field (and how do both come down)?
+    static bool reverseSettlesSame(const GameField& field, int id, unsigned legal, Pair pair, const Rules& rules, PlaceResult* drop = nullptr, PlaceResult* otherDrop = nullptr) {
+        const int reverse = reversePlacement(id);
+        if (!(legal >> reverse & 1)) return false;
+        GameField settled = field, otherBoard = field;
+        const PlaceResult one = place(settled, placement(id), pair), two = place(otherBoard, placement(reverse), pair);
+        if (drop) *drop = one;
+        if (otherDrop) *otherDrop = two;
+        Wave wave;
+        return !settled.dead() && settled == otherBoard && !findWaveFor(settled.f, wave, rules.clearCount, false);
+    }
+
     // Ex: both orientations go by their fastest route and must settle the same quiet field.
     bool planFastestEquivalent(const GameField& field, const PairControl& from, int& id, unsigned legal, Pair pair,
                                const Timing& timing, const Rules& rules, InputPath& out) {
@@ -324,12 +539,8 @@ public:
             return planHeldEquivalent(field, from, id, pair, timing, rules, out, planned, true);
 
         const Placement original = placement(id), alternative = placement(reverse);
-        GameField settled = field, otherBoard = field;
-        const PlaceResult originalDrop = place(settled, original, pair);
-        const PlaceResult otherDrop = place(otherBoard, alternative, pair);
-        Wave wave;
-        if (settled.dead() || !(settled == otherBoard) || findWaveFor(settled.f, wave, rules.clearCount, false))
-            return planned;
+        PlaceResult originalDrop, otherDrop;
+        if (!reverseSettlesSame(field, id, legal, pair, rules, &originalDrop, &otherDrop)) return planned;
 
         InputPath other;
         if (!planSure(field, from, alternative, timing, rules.speedPercent, other)) return planned;
@@ -359,7 +570,10 @@ public:
         const PathTiming original = pathTiming(field, from, first, originalDrop, timing, rules.speedPercent, ordinary);
         if (!original.check) return true;
         InputPath other;
-        if (!planSure(field, from, second, timing, rules.speedPercent, other)) return true;
+        narrow = true; // (the pair has a way already)
+        const bool reversible = planSure(field, from, second, timing, rules.speedPercent, other);
+        narrow = false;
+        if (!reversible) return true;
         const PathTiming reversed = pathTiming(field, from, second, reversedDrop, timing, rules.speedPercent, other);
         if (countEx) countComponent(CountedComponent::ExFlip);
         if (!reversed.check || reversed.check >= original.check || (rules.softDropBonus && reversed.soft < original.soft) ||
@@ -413,8 +627,14 @@ public:
             quickest.stop = nullptr;
             InputPath next;
             int end = 0;
-            if (!quickest.find(field, from, where, objective, rules.speedPercent, limit,
-                               next.buttons, next.softDropRows, end)) {
+            route::Value way;
+            const bool held = !split && route::spawnWay(field, from, where, timing, rules.speedPercent,
+                                                         way, &next.buttons);
+            if (held && way.a > limit) continue;
+            if (held && (allowSoftLoss || !rules.softDropBonus || way.c >= ordinary.soft)) {
+                next.softDropRows = way.c;
+            } else if (!quickest.find(field, from, where, objective, rules.speedPercent, limit,
+                                      next.buttons, next.softDropRows, end)) {
                 if (stateLimitHits && quickest.gaveUp) ++*stateLimitHits;
                 continue;
             }
@@ -427,6 +647,7 @@ public:
             improved = std::move(next);
         }
         if (best == ordinary.check) return false;
+        omitBlockedTurns(field, from, timing, rules.speedPercent, improved.buttons);
         path = std::move(improved);
         id = selected;
         return true;
@@ -434,63 +655,153 @@ public:
 
     // A frame of `way` from `from` in which a tap begins, taking the buttons of the frame before instead, leaves the
     // pair no way to `target` (locks it elsewhere, or no way leads there from where it is then).
-    bool lostBySkip(const GameField& field, const PairControl& from, Placement target, const Timing& timing, int speedPercent, const InputPath& way) {
+    // left: the states all these searches may still take together (settleSkips); false when they run out.
+    bool lostBySkip(const GameField& field, const PairControl& from, Placement target, const Timing& timing,
+                    int speedPercent, const InputPath& way, int* left = nullptr) {
         const detail::Cells cells(field);
         PairControl p = from;
-        InputPath rest;
         for (size_t i = 0; i < way.buttons.size() && !p.locked; ++i) {
             const uint8_t before = i ? way.buttons[i - 1] : from.held;
             if (way.buttons[i] & ~before & TAP_BUTTONS) {
                 PairControl skipped = p;
                 stepPair(skipped, cells, before, timing, speedPercent);
-                if (skipped.locked ? skipped.x != target.x || skipped.dir != target.dir : !plan(field, skipped, target, timing, speedPercent, rest)) return true;
+                if (skipped.locked ? skipped.x != target.x || skipped.dir != target.dir
+                                   : !(left && playsInto(cells, skipped, target, timing, speedPercent, way, i)) &&
+                                         !reaches(field, skipped, target, timing, speedPercent, left)) return true;
+                if (left && *left <= 0) return false;
             }
             stepPair(p, cells, way.buttons[i], timing, speedPercent);
         }
         return false;
     }
 
+    // The buttons of `way` from frame `i` on, played from `p`, lock it at `target`.
+    static bool playsInto(const detail::Cells& cells, PairControl p, Placement target, const Timing& timing,
+                          int speedPercent, const InputPath& way, size_t i) {
+        for (; i < way.buttons.size() && !p.locked; ++i) stepPair(p, cells, way.buttons[i], timing, speedPercent);
+        return p.locked && p.x == target.x && p.dir == target.dir;
+    }
+
+    // Does trace() find a way from `from`? (The search ends with the first way found.)
+    bool reaches(const GameField& field, const PairControl& from, Placement target, const Timing& timing,
+                 int speedPercent, int* left = nullptr) {
+        bool clean;
+        int soft, node;
+        int best = finish(field, from, target, timing, speedPercent, clean, soft, nullptr);
+        if (best) return true;
+        const int limit = left ? std::min(*left, WIDE_STATES) : maxStates;
+        search(field, from, target, timing, speedPercent, best, node, limit, false, 0, true);
+        if (left) *left -= int(nodes.size());
+        return best || (left && *left <= 0);
+    }
+
     // planSure's way with the cells not sure of (without spareFrame).
-    bool planOver(const GameField& field, const PairControl& from, Placement target, const Timing& timing, int speedPercent, InputPath& out) {
-        if (!plan(field, from, target, timing, speedPercent, out)) return false;
+    bool planOver(const GameField& field, const PairControl& from, Placement target, const Timing& timing,
+                  int speedPercent, InputPath& out, int wide = 0) {
+        if (!trace(field, from, target, timing, speedPercent, out, -1, nullptr, nullptr, true, wide)) return false;
         if (!unsure13 && !unsure14) return true;
-        std::vector<GameField> others;
-        // (not a cell the pair is in: it is empty)
-        const auto in = [&](int x, int y) { return (from.x == x && from.y == y) || (from.childX() == x && from.childY() == y); };
-        for (int x = 0; x < W; ++x) {
-            if ((unsure13 >> x & 1) && !in(x, ROW_13)) {
-                GameField g = field;
-                g.f.set(x, ROW_13, g.f.get(x, ROW_13) == EMPTY ? GARBAGE : EMPTY);
-                others.push_back(g);
-            }
-            if ((unsure14 >> x & 1) && !in(x, ROW_13 + 1)) {
-                GameField g = field;
-                g.row14[size_t(x)] = g.row14[size_t(x)] == EMPTY ? GARBAGE : EMPTY;
-                others.push_back(g);
-            }
-        }
-        const auto locksAt = [&](const GameField& g, const InputPath& way) {
-            PairControl p = from;
-            return lands(g, p, way, timing, speedPercent) && p.x == target.x && p.dir == target.dir;
+        constexpr unsigned columns = (1u << W) - 1;
+        unsigned unknown = (unsure13 & columns) | ((unsure14 & columns) << W);
+        const auto exclude = [&](int x, int y) {
+            if (y == ROW_13) unknown &= ~(1u << x);
+            if (y == ROW_14 && from.motion != PairControl::CEILING) unknown &= ~(1u << (x + W));
         };
-        const auto steady = [&](const InputPath& way) {
-            for (const GameField& g : others)
-                if (!locksAt(g, way)) return false;
-            return true;
+        exclude(from.x, from.y);
+        exclude(from.childX(), from.childY());
+        const auto changed = [&](unsigned mask) {
+            GameField g = field;
+            for (; mask; mask &= mask - 1) {
+                const int bit = std::countr_zero(mask);
+                if (bit < W) g.f.set(bit, ROW_13, g.f.get(bit, ROW_13) == EMPTY ? GARBAGE : EMPTY);
+                else {
+                    Cell& c = g.row14[size_t(bit - W)];
+                    c = c == EMPTY ? GARBAGE : EMPTY;
+                }
+            }
+            return g;
         };
-        if (steady(out)) return ++sureWays, true;
-        std::vector<InputPath> ways{out};
-        for (const GameField& g : others) {
+        struct Correction {
+            unsigned mask, free;
+            PairControl pose;
+        };
+        struct Result {
+            int kind = 2;
+            unsigned missed = 0;
+            std::vector<Correction> failures;
+        };
+        std::vector<InputPath> ways;
+        std::vector<Result> results;
+        unsigned least = 1u + (1u << std::popcount(unknown));
+        size_t best = 0;
+        const auto add = [&](InputPath way) {
+            for (const auto& w : ways)
+                if (way.buttons == w.buttons) return;
+            Result result;
+            std::vector<PairControl> expected;
+            PairControl original = from;
+            const detail::Cells base(field);
+            for (auto b : way.buttons) {
+                if (!original.locked) stepPair(original, base, b, timing, speedPercent);
+                expected.push_back(original);
+            }
+            while (!original.locked && expected.size() < MAX_FRAMES) {
+                stepPair(original, base, BTN_DOWN, timing, speedPercent);
+                expected.push_back(original);
+            }
+            // Partition by the cells this replay touches. Each remaining bit doubles its weight.
+            const auto visit = [&](auto&& self, unsigned mask, unsigned free) -> void {
+                const GameField g = changed(mask);
+                detail::PairCells<true> cells(g);
+                PairControl p = from;
+                int seen = -1, last = -1;
+                PairControl correction;
+                for (int frame = 0; !p.locked && frame < way.frames() + MAX_FRAMES; ++frame) {
+                    const bool input = frame < way.frames();
+                    stepPair(p, cells, input ? way.buttons[size_t(frame)] : BTN_DOWN, timing, speedPercent);
+                    last = frame;
+                    const auto& reference = size_t(frame) < expected.size() ? expected[size_t(frame)] : original;
+                    if (seen < 0 && !shownAlike(reference, p)) seen = frame;
+                    if (seen >= 0 && frame == seen + seenAfter) correction = p;
+                }
+                unsigned split = free & cells.consulted;
+                if (!p.locked || p.x != target.x || p.dir != target.dir) {
+                    const unsigned same = free & ~split;
+                    result.missed += 1u << std::popcount(same);
+                    if (result.missed > least) return;
+                    if (seen < 0 || seen >= MAX_FRAMES || (seen == last && p.locked)) result.kind = 0;
+                    else if (last < seen + seenAfter || correction.locked) result.kind = std::min(result.kind, 1);
+                    else result.failures.push_back({mask, same, correction});
+                }
+                // Branch on the first differing answer, leaving later answers unconstrained.
+                while (split && result.missed <= least) {
+                    const unsigned bit = split & (0u - split);
+                    split ^= bit;
+                    free ^= bit;
+                    self(self, mask | bit, free);
+                }
+            };
+            visit(visit, 0, unknown);
+            if (result.missed > least) return;
+            if (ways.empty() || result.missed < least || way.frames() < ways[best].frames()) best = ways.size();
+            least = result.missed;
+            ways.push_back(std::move(way));
+            results.push_back(std::move(result));
+        };
+        add(out);
+        if (!least) return ++sureWays, true;
+        const auto tryField = [&](unsigned mask) {
             InputPath way;
-            if (plan(g, from, target, timing, speedPercent, way) && locksAt(field, way)) ways.push_back(std::move(way));
-        }
-        const auto shortest = [&](auto&& good) {
-            int best = -1;
-            for (size_t i = 0; i < ways.size(); ++i)
-                if (good(ways[i]) && (best < 0 || ways[i].frames() < ways[size_t(best)].frames())) best = int(i);
-            return best;
+            PairControl p = from;
+            if (trace(changed(mask), from, target, timing, speedPercent, way) &&
+                lands(field, p, way, timing, speedPercent) && p.x == target.x && p.dir == target.dir)
+                add(std::move(way));
         };
-        if (const int best = shortest(steady); best >= 0) return out = ways[size_t(best)], ++steadyWays, true;
+        for (int x = 0; x < W; ++x) {
+            for (int bit : {x, x + W})
+                if (unknown >> bit & 1) tryField(1u << bit);
+        }
+        if (std::popcount(unknown) > 1) tryField(unknown);
+        if (!least) return out = ways[best], ++steadyWays, true;
         // (a tap first that may show it: as long as a tap is, let go as long)
         for (const uint8_t tap : {BTN_LEFT, BTN_RIGHT, BTN_CW, BTN_CCW}) {
             const bool turn = tap & (BTN_CW | BTN_CCW);
@@ -501,22 +812,44 @@ public:
                 way.buttons.push_back(k < tapHold ? tap : 0);
                 stepPair(p, field, way.buttons.back(), timing, speedPercent);
             }
-            if (p.locked || !plan(field, p, target, timing, speedPercent, rest)) continue;
+            if (p.locked || !trace(field, p, target, timing, speedPercent, rest)) continue;
             way.buttons.insert(way.buttons.end(), rest.buttons.begin(), rest.buttons.end());
             way.softDropRows = rest.softDropRows;
-            if (locksAt(field, way)) ways.push_back(std::move(way));
+            p = from;
+            if (lands(field, p, way, timing, speedPercent) && p.x == target.x && p.dir == target.dir)
+                add(std::move(way));
         }
-        // (how a way shows the cells: 2 every field it goes astray on early enough to reach the target, 1 before it
-        //  locks, 0 not every one of them)
-        const auto shows = [&](const InputPath& way) {
-            int least = 2;
-            for (const GameField& g : others)
-                if (!locksAt(g, way)) least = std::min(least, shownApart(field, g, from, way, target, timing, speedPercent));
-            return least;
+        // Only paths tied on the number of misses need a correction search.
+        struct Recovery {
+            PairControl pose;
+            unsigned mask;
+            bool reachable;
         };
-        int best = 0, kind = shows(ways[0]);
-        for (size_t i = 1; i < ways.size(); ++i)
-            if (const int k = shows(ways[i]); k > kind || (k == kind && ways[i].frames() < ways[size_t(best)].frames())) best = int(i), kind = k;
+        std::vector<Recovery> recoveries;
+        const auto reachable = [&](const PairControl& pose, unsigned mask) {
+            for (const auto& r : recoveries)
+                if (r.mask == mask && r.pose == pose) return r.reachable;
+            const bool ok = !pose.locked && reaches(changed(mask), pose, target, timing, speedPercent);
+            recoveries.push_back({pose, mask, ok});
+            return ok;
+        };
+        int kind = -1;
+        for (size_t i = 0; i < ways.size(); ++i) {
+            if (results[i].missed != least) continue;
+            int k = results[i].kind;
+            for (const auto& failure : results[i].failures) {
+                if (k < 2) break;
+                unsigned subset = 0;
+                do {
+                    if (!reachable(failure.pose, failure.mask | subset)) {
+                        k = 1;
+                        break;
+                    }
+                    subset = (subset - failure.free) & failure.free;
+                } while (subset);
+            }
+            if (k > kind || (k == kind && ways[i].frames() < ways[best].frames())) best = i, kind = k;
+        }
         out = ways[size_t(best)];
         return ++(kind == 2 ? probingWays : kind == 1 ? seenWays : blindWays), true;
     }
@@ -526,6 +859,15 @@ public:
     // spawnPair(timing) with held set.
     bool plan(const GameField& field, const PairControl& from, Placement target, const Timing& timing, int speedPercent,
               InputPath& out, int stateLimit = -1) {
+        if (!trace(field, from, target, timing, speedPercent, out, stateLimit, nullptr, nullptr, true)) return false;
+        omitBlockedTurns(field, from, timing, speedPercent, out.buttons);
+        return true;
+    }
+
+    // Evaluation needs only the original route and its timing.
+    bool trace(const GameField& field, const PairControl& from, Placement target, const Timing& timing,
+               int speedPercent, InputPath& out, int stateLimit = -1, int* straightFrames = nullptr,
+               PairControl* lock = nullptr, bool required = false, int wide = 0) {
         out.buttons.clear();
         out.softDropRows = 0;
         out.states = 0;
@@ -533,10 +875,20 @@ public:
 
         bool clean;
         int soft;
-        int best = finish(field, from, target, timing, speedPercent, clean, soft, nullptr); // frames of the best path, 0 = none
+        int best = finish(field, from, target, timing, speedPercent, clean, soft, nullptr, straightFrames ? lock
+            : nullptr);
+        // A numeric caller needs no button sequence when this first attempt is final.
+        if (straightFrames && best && clean && tapHold == 1) {
+            *straightFrames = best;
+            out.softDropRows = soft;
+            return true;
+        }
         int bestNode = -1; // the state the best path leaves the search from; -1 = the straight way from `from`
         if (!best || !clean) {
-            search(field, from, target, timing, speedPercent, best, bestNode, stateLimit < 0 ? maxStates : stateLimit);
+            // Keep the ordinary budget for improvements and hypothetical fields.
+            const bool extend = required && stateLimit < 0 && maxStates == 1024 && tapHold == 2 && spareFrame;
+            search(field, from, target, timing, speedPercent, best, bestNode,
+                   stateLimit < 0 ? maxStates : stateLimit, extend, wide);
             out.states = int(nodes.size());
         }
         if (!best) return false;
@@ -636,28 +988,75 @@ private:
         bool found = false, gaveUp = false;
         std::vector<uint8_t> buttons;
         int soft = 0, end = 0, states = 0;
-        bool is(const GameField& f, const PairControl& p, Placement t, int s) const { return field == f && from == p && target.x == t.x && target.dir == t.dir && speed == s; }
+        Timing timing{};
+        bool is(const GameField& f, const PairControl& p, Placement t, int s, const Timing& clock) const {
+            return field == f && from == p && target.x == t.x && target.dir == t.dir && speed == s && timing == clock;
+        }
     };
-    std::optional<Found> cached; // the last search finished
+    static void findEarlier(Found& a, FastestSearch& search) {
+        if (a.now <= 1) return;
+        a.found = soonerWay(search, a.field, a.from, a.target, a.timing, a.speed, a.now,
+                            a.buttons, a.soft, a.end);
+        a.states = search.states;
+        a.gaveUp = search.gaveUp;
+        if (a.gaveUp && search.maxStates > 0 && !(search.stop && search.stop->load()))
+            a.found = openingSlide(a, a.timing);
+    }
+    // On an empty field the pair can slide after landing without restarting the landing clock.
+    // Finish the turn during the slide and check the lock with the controller.
+    static bool openingSlide(Found& a, const Timing& timing) {
+        if (a.speed != 100 || timing != OTHER_MODEL_TIMING || a.from != spawnPair(timing) ||
+            !(a.field == GameField{})) return false;
+        const int distance = std::abs(a.target.x - a.from.x);
+        const int fall = 2 * (a.from.y - int(a.target.dir == DOWN)) + int(a.from.upper);
+        const int turn = fall + std::max(0, distance - 1) - timing.turnLockFrames;
+        a.buttons.assign(size_t(fall + 2 * distance + 1), BTN_DOWN);
+        if (a.target.dir != UP) a.buttons[size_t(turn)] |= a.target.dir == LEFT ? BTN_CCW : BTN_CW;
+        if (a.target.dir == DOWN) a.buttons[size_t(turn - 2)] |= BTN_CW;
+        for (int i = 0; i < distance; ++i)
+            a.buttons[size_t(fall + 2 * i)] |= a.target.x < a.from.x ? BTN_LEFT : BTN_RIGHT;
+        PairControl p = a.from;
+        a.soft = 0;
+        for (const auto button : a.buttons) {
+            if (p.locked) return false;
+            a.soft += stepPair(p, a.field, button, timing, a.speed).dropBonus;
+        }
+        a.end = int(a.buttons.size()) + FastestSearch::after(p, timing);
+        return p.locked && p.x == a.target.x && p.dir == a.target.dir && a.end < a.now;
+    }
     // The search made ahead. (A planner copied takes no search with it; one that goes waits for its thread.)
     struct Ahead {
         std::future<Found> job;
         std::shared_ptr<std::atomic<bool>> stop;
         Found asked;
+        std::vector<std::future<Found>> given; // (given up, their threads still ending)
+        // The search under way is given up: its thread is told to stop, and it is let end on its own.
+        void retire() {
+            std::erase_if(given, [](const auto& g) { return g.wait_for(std::chrono::seconds(0)) == std::future_status::ready; });
+            if (!job.valid()) return;
+            stop->store(true);
+            given.push_back(std::move(job));
+            job = {};
+        }
         void halt() {
             if (stop) stop->store(true);
             if (job.valid()) job.wait();
-            job = std::future<Found>();
+            job = {};
+            given.clear(); // (each waits for its thread, told to stop already)
         }
         Ahead() = default;
         Ahead(const Ahead&) {}
         Ahead& operator=(const Ahead&) { return halt(), *this; }
         ~Ahead() { halt(); }
-    } ahead;
-    // A search made ahead that has finished becomes the last search finished.
-    void collect() {
-        if (ahead.job.valid() && ahead.job.wait_for(std::chrono::seconds(0)) == std::future_status::ready) cached = ahead.job.get();
-    }
+    };
+    struct Made {
+        std::optional<Found> cached; // the last search finished
+        Ahead ahead;
+        // A search made ahead that has finished becomes the last search finished.
+        void collect() {
+            if (ahead.job.valid() && ahead.job.wait_for(std::chrono::seconds(0)) == std::future_status::ready) cached = ahead.job.get();
+        }
+    } made, turned; // (turned: prepareReverse)
 
     // The picture ways made ahead (preparePicture): what each was made for, and the way.
     struct PictureKey {
@@ -677,8 +1076,14 @@ private:
         InputPath path;
         bool found = false;
     };
+    struct PictureProgress {
+        std::vector<PictureWay> snapshot[4];
+        std::atomic<unsigned> published{0};
+    };
+    bool pictureDeferred = false, pictureRetry = false;
     // (A planner copied takes none with it; one that goes gives up its thread's work and waits for it.)
     struct PictureAhead {
+        std::shared_ptr<PictureProgress> progress;
         std::future<std::vector<PictureWay>> job;
         std::shared_ptr<std::atomic<bool>> stop;
         std::optional<PictureKey> asked;
@@ -701,7 +1106,14 @@ private:
         }
         PictureAhead() = default;
         PictureAhead(const PictureAhead&) {}
-        PictureAhead& operator=(const PictureAhead&) { return halt(), asked.reset(), ready.clear(), turn = 0, *this; }
+        PictureAhead& operator=(const PictureAhead&) {
+            halt();
+            progress.reset();
+            asked.reset();
+            ready.clear();
+            turn = 0;
+            return *this;
+        }
         ~PictureAhead() { halt(); }
     } picture;
     std::atomic<bool>* pictureCancel = nullptr; // (the planner of preparePicture's thread: its search is given up so)
@@ -711,19 +1123,32 @@ private:
     }
     // shortenPictureWay as a pair appears (pictureTurn): the way made ahead for it, or `out` as it is. (aheadWaits: a way
     // being made for this pair is waited for, as tests and tools that play faster than the clock have it.)
-    void takePicture(const GameField& field, const PairControl& from, Placement target, const Timing& timing, int speedPercent,
-                     InputPath& out) {
+    // none: the same search made ahead has ended without a way.
+    bool takePicture(const GameField& field, const PairControl& from, Placement target, const Timing& timing,
+                     int speedPercent, InputPath& out, bool countMiss = true, bool* none = nullptr) {
         const PictureKey key{field, from, timing, *this, target, speedPercent};
         if (aheadWaits && picture.job.valid() && picture.turn == pictureTurn) picture.job.wait();
         collectPicture();
+        const auto* ways = &picture.ready;
+        if (picture.job.valid() && picture.progress) {
+            const auto n = picture.progress->published.load(std::memory_order_acquire);
+            if (n) ways = &picture.progress->snapshot[n - 1];
+        }
         if (picture.turn == pictureTurn)
-            for (const PictureWay& w : picture.ready)
-                if (w.found && w.key == key) {
+            for (const PictureWay& w : *ways)
+                if (w.key == key) {
+                    if (!w.found) {
+                        if (none) *none = true;
+                        break;
+                    }
                     out = w.path;
                     ++pictureReady;
-                    return;
+                    if (ways != &picture.ready) ++picturePending;
+                    return true;
                 }
+        if (!countMiss) return false;
         ++pictureMissed;
+        return false;
     }
 
     // waitQuickLock: a turn pressed now would not be taken.
@@ -742,25 +1167,6 @@ private:
         if ((axis || child) && (a.upper != b.upper || a.locked != b.locked)) return false;
         return (!axis || (a.x == b.x && a.y == b.y)) && (!child || (a.childX() == b.childX() && a.childY() == b.childY()));
     }
-    // planSure: `way` played on `field` and on `g`, where it locks the pair elsewhere: 2 when the pair is shown otherwise
-    // on `g` than on `field` in a frame from which, seenAfter frames later (the way played on there), a way reaches the
-    // target; 1 when it is shown otherwise before it locks; 0 not.
-    int shownApart(const GameField& field, const GameField& g, const PairControl& from, const InputPath& way, Placement target, const Timing& timing,
-                    int speedPercent) {
-        PairControl a = from, b = from;
-        const auto button = [&](size_t i) { return i < way.buttons.size() ? way.buttons[i] : uint8_t(BTN_DOWN); };
-        size_t i = 0;
-        for (; i < size_t(MAX_FRAMES) && !b.locked; ++i) {
-            if (!a.locked) stepPair(a, field, button(i), timing, speedPercent);
-            stepPair(b, g, button(i), timing, speedPercent);
-            if (!shownAlike(a, b)) break;
-        }
-        if (b.locked) return 0;
-        for (int k = 0; k < seenAfter && !b.locked; ++k) stepPair(b, g, button(++i), timing, speedPercent);
-        InputPath rest;
-        return !b.locked && plan(g, b, target, timing, speedPercent, rest) ? 2 : 1;
-    }
-
     struct Node {
         PairControl pair;
         int parent;
@@ -774,6 +1180,9 @@ private:
     std::vector<uint8_t> macros;
     uint32_t stamp = 0;
     bool rootRelease = false;
+    bool widened = false; // the last search with `wide` went on past its ordinary budget
+    bool narrow = false;  // traceSure's required search is not widened
+    static constexpr int WIDE_STATES = 8192, SKIP_STATES = 1024;
 
     static uint8_t turnButton(uint8_t dir, uint8_t want) {
         const int d = (want - dir) & 3;
@@ -783,7 +1192,7 @@ private:
     // The straight way from p: returns the frames until the pair locks at the
     // target, 0 when it locks elsewhere. clean = nothing got in its way.
     int finish(const GameField& field, PairControl p, Placement target, const Timing& timing, int speedPercent, bool& clean, int& soft,
-               std::vector<uint8_t>* buttons) const {
+               std::vector<uint8_t>* buttons, PairControl* lock = nullptr) const {
         clean = true;
         soft = 0;
         if (tapHold > 1) return finishHeld(field, p, target, timing, speedPercent, clean, soft, buttons);
@@ -798,7 +1207,10 @@ private:
                 clean = false;
             soft += e.dropBonus;
             if (buttons) buttons->push_back(b);
-            if (e.locked) return p.x == target.x && p.dir == target.dir ? frame : 0;
+            if (e.locked) {
+                if (lock && clean && p.x == target.x && p.dir == target.dir) *lock = p;
+                return p.x == target.x && p.dir == target.dir ? frame : 0;
+            }
         }
         return 0;
     }
@@ -806,12 +1218,19 @@ private:
     // finish with taps of tapHold frames, let go as many frames between them.
     int finishHeld(const GameField& field, PairControl p, Placement target, const Timing& timing, int speedPercent, bool& clean, int& soft,
                    std::vector<uint8_t>* buttons) const {
+        const detail::Cells cells(field);
         constexpr uint8_t KIND[2] = {BTN_CW | BTN_CCW, BTN_LEFT | BTN_RIGHT};
         int on[2] = {0, 0}, off[2] = {tapHold, tapHold}; // frames each kind of tap has been pressed / let go in a row
         for (int k = 0; k < 2; ++k)
             if (p.held & KIND[k]) on[k] = heldFor[k] > 0 ? std::min(heldFor[k], tapHold) : tapHold, off[k] = 0; // (a tap held as the way begins: held to its end, then let go)
         for (int frame = 1; frame <= MAX_FRAMES; ++frame) {
             const uint8_t want[2] = {turnButton(p.dir, target.dir), uint8_t(p.x < target.x ? BTN_RIGHT : p.x > target.x ? BTN_LEFT : 0)};
+            if (!want[0] && want[1] && !p.motion && p.y <= ROW_13) {
+                // (a pair that only falls never passes a column filled up to its axis)
+                const int beside = p.x < target.x ? p.x + 1 : p.x - 1;
+                const unsigned filled = (2u << p.y) - 1;
+                if (!cells.free(beside, p.y) && (cells.occ[beside] & filled) == filled) return 0;
+            }
             uint8_t b = downWhenPlaced && (want[0] || want[1]) ? 0 : BTN_DOWN;
             for (int k = 0; k < 2; ++k) {
                 if (p.held & KIND[k]) {
@@ -822,7 +1241,7 @@ private:
                 }
             }
             const uint8_t pressed = uint8_t(b & ~p.held);
-            const ControlEvents e = stepPair(p, field, b, timing, speedPercent);
+            const ControlEvents e = stepPair(p, cells, b, timing, speedPercent);
             if (((pressed & KIND[0]) && !e.rotated) || ((pressed & KIND[1]) && !e.moved) || e.kicked || e.quickTurned) clean = false;
             for (int k = 0; k < 2; ++k) {
                 if (b & KIND[k]) ++on[k], off[k] = 0;
@@ -851,7 +1270,7 @@ private:
         // (both 0 with the frame counts of this engine: Timing::liftWaits, quickRise)
         k = k << 1 | uint64_t(p.lifted);
         k = k << 3 | p.rise;
-        k |= uint64_t(p.liftFall) << 42;
+        k |= uint64_t(p.history()) << 42;
         k |= uint64_t(p.locking) << 50;
         // (both 0 with the frame counts of this engine: Timing::turnLockFrames, quickFallFrames)
         k |= uint64_t(p.turnWait & 15) << 51;
@@ -874,12 +1293,19 @@ private:
         return false;
     }
 
-    void search(const GameField& field, const PairControl& from, Placement target, const Timing& timing, int speedPercent, int& best,
-                int& bestNode, int stateLimit) {
+    void clearSeen(int states) {
         size_t slots = 1024;
-        while (slots < size_t(maxStates) * 4) slots *= 2;
+        while (slots < size_t(states) * 4) slots *= 2;
         if (seenKey.size() != slots) seenKey.assign(slots, 0), seenStamp.assign(slots, 0), stamp = 0;
         if (++stamp == 0) std::fill(seenStamp.begin(), seenStamp.end(), 0u), stamp = 1;
+    }
+
+    // wide: with no way found within stateLimit (twice that with `extend`) the search goes on to this many states.
+    // any: it ends with the first way found.
+    void search(const GameField& field, const PairControl& from, Placement target, const Timing& timing, int speedPercent, int& best,
+                int& bestNode, int stateLimit, bool extend, int wide = 0, bool any = false) {
+        clearSeen(std::max(maxStates, stateLimit));
+        int furthest = extend ? 2 * stateLimit : stateLimit; // (while no way is found)
         nodes.clear();
         open.clear();
         const detail::Cells cells(field);
@@ -888,7 +1314,7 @@ private:
         Node root{from, -1, 0, WAIT};
         rootRelease = (from.held & TAP_BUTTONS) || from.moveWait;
         if (rootRelease) {
-            for (int k = 0; k < tapHold && !root.pair.locked; ++k) stepPair(root.pair, field, 0, timing, speedPercent), ++root.frames;
+            for (int k = 0; k < tapHold && !root.pair.locked; ++k) stepPair(root.pair, cells, 0, timing, speedPercent), ++root.frames;
             if (root.pair.locked) return;
         }
         nodes.push_back(root);
@@ -915,7 +1341,7 @@ private:
             std::pop_heap(open.begin(), open.end(), std::greater<>());
             const uint64_t top = open.back();
             open.pop_back();
-            if (best && int(top >> 32) >= best) break; // nothing left can be earlier
+            if (best && (any || int(top >> 32) >= best)) break; // nothing left can be earlier
             const int parent = int(uint32_t(top));
             for (uint8_t macro = 0; macro <= WAIT; ++macro) {
                 // (taps held: no turn and move together - which of them the game does first in a frame is not known)
@@ -923,9 +1349,9 @@ private:
                 if (macro != WAIT && (TAPS[macro] & (BTN_CW | BTN_CCW)) && locked(nodes[size_t(parent)].pair)) continue;
                 Node n{nodes[size_t(parent)].pair, parent, nodes[size_t(parent)].frames, macro};
                 if (macro != WAIT)
-                    for (int k = 0; k < tapHold && !n.pair.locked; ++k) stepPair(n.pair, field, TAPS[macro], timing, speedPercent), ++n.frames;
+                    for (int k = 0; k < tapHold && !n.pair.locked; ++k) stepPair(n.pair, cells, TAPS[macro], timing, speedPercent), ++n.frames;
                 for (int k = 0; k < (macro == WAIT ? 1 : tapHold) && !n.pair.locked; ++k)
-                    stepPair(n.pair, field, 0, timing, speedPercent), ++n.frames;
+                    stepPair(n.pair, cells, 0, timing, speedPercent), ++n.frames;
                 if (n.pair.locked) {
                     if (n.pair.x == target.x && n.pair.dir == target.dir && (!best || n.frames < best))
                         nodes.push_back(n), best = n.frames, bestNode = int(nodes.size()) - 1;
@@ -933,7 +1359,14 @@ private:
                 }
                 if (best && int(priority(n)) >= best) continue;
                 if (seen(pack(n.pair))) continue;
-                if (int(nodes.size()) >= stateLimit) return;
+                if (int(nodes.size()) >= stateLimit && (best || int(nodes.size()) >= furthest)) {
+                    if (best || wide <= furthest) return;
+                    stateLimit = furthest = wide;
+                    widened = true;
+                    clearSeen(wide);
+                    for (const Node& known : nodes) seen(pack(known.pair));
+                    seen(pack(n.pair));
+                }
                 nodes.push_back(n);
                 const int index = int(nodes.size()) - 1;
                 // The straight way from here, unless a column stands in it.
@@ -959,3 +1392,5 @@ private:
 };
 
 } // namespace juraic::ai
+
+#include "picture_search.h"

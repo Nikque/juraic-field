@@ -1257,6 +1257,94 @@ static void testRow13ReachedFromLastSeen() {
     std::cout << "of two placements that leave the twelve rows alike, not the one the pair seen last could not reach is found (" << soon << " times)\n";
 }
 
+// The placements Follower::presses counts as reached in so many frames of presses are those the game's controller (stepPair) reaches
+// with every button in as many, all that takes time between two presses taken away: the fall, the frames of a move, the wait
+// after a quick turn. Pairs in the rows 11 to 13 over fields nearly as high, pieces in the 14th row over columns of any height:
+// such a piece is a wall for the child of a pair in the 13th row.
+using Presses = std::array<int, PLACEMENTS>;
+Presses pressesOf(const PairControl&, const GameField&, const Timing&, bool);
+// (a private function of the class, named in an explicit instantiation)
+template <auto Function> struct PressesOf {
+    friend Presses pressesOf(const PairControl& from, const GameField& g, const Timing& t, bool together) { return Function(from, g, t, together); }
+};
+template struct PressesOf<&Follower::presses>;
+static Presses pressesPlayed(const PairControl& from, const GameField& g, Timing t, bool together) {
+    constexpr int MOST = 4; // (Follower::PRESSES_MOST)
+    t.quickTurnGain = t.liftGain = t.quickFall = 0;
+    Presses out;
+    out.fill(-1);
+    const detail::Cells cells(g);
+    std::vector<PairControl> now{from}, next;
+    std::set<std::tuple<int, int, int, bool, bool>> seen;
+    for (int n = 0; n <= MOST; ++n, now.swap(next)) {
+        next.clear();
+        for (const PairControl& p : now) {
+            if (int& at = out[size_t(placementId(p.placement()))]; at < 0) at = n;
+            for (const int side : {0, int(BTN_LEFT), int(BTN_RIGHT)})
+                for (const int turn : {0, int(BTN_CW), int(BTN_CCW)}) {
+                    if (!(side | turn) || (!together && side && turn)) continue;
+                    PairControl q = p;
+                    const ControlEvents e = stepPair(q, cells, uint8_t(side | turn), t, 0);
+                    q.held = 0, q.repeat = 0, q.moveWait = 0, q.quickLock = 0, q.gain = 0;
+                    if (!together && e.moved) q.quickWindow = 0; // (one press a frame: a move between the two of a quick turn has it begin anew)
+                    if (seen.emplace(q.x, q.y, q.dir, q.upper, q.quickWindow > 0).second) next.push_back(q);
+                }
+        }
+    }
+    return out;
+}
+static void testPressesAsTheGame() {
+    const auto text = [](const PairControl& p, const GameField& g) {
+        int h[W];
+        g.heights(h);
+        std::string s = " (columns";
+        for (int x = 0; x < W; ++x) s += " " + std::to_string(h[x]) + (g.row14[size_t(x)] ? "+" : "");
+        return s + ", the pair in column " + std::to_string(p.x) + ", row " + std::to_string(p.y) + ", turned " + std::to_string(p.dir) + (p.upper ? ", upper half)" : ")");
+    };
+    const auto fieldOf = [](const int (&h)[W], unsigned row14) {
+        GameField g;
+        for (int x = 0; x < W; ++x) {
+            for (int y = 0; y < h[x]; ++y) g.f.set(x, y, GARBAGE);
+            if (row14 >> x & 1) g.row14[size_t(x)] = GARBAGE;
+        }
+        return g;
+    };
+    // The child right of the axis, a piece in the 14th row over it: turned to stand, the pair does not move right in that frame. It lies
+    // one column on, the child left of the axis, after a second turn.
+    const Timing rules[] = {realGameTiming(), recordedRules(Timing{})};
+    for (const Timing& t : rules) {
+        const GameField g = fieldOf({11, 10, 11, 10, 11, 11}, 0b110100);
+        PairControl p = spawnPair(t);
+        p.x = 3, p.y = 12, p.dir = RIGHT, p.upper = false, p.gain = 0;
+        const int n = pressesOf(p, g, t, true)[size_t(placementId({4, LEFT}))];
+        check(n == 2, "a pair turned and moved into a piece of the 14th row is counted " + std::to_string(n) + " frames of presses away, not 2" + text(p, g));
+    }
+    Rng rng(20270102, 15);
+    int pairs = 0, stopped = 0;
+    while (pairs < 20000) {
+        const Timing& t = rules[pairs & 1];
+        int h[W];
+        for (int& c : h) c = 9 + int(rng.below(4));
+        const unsigned row14 = unsigned(rng.below(64));
+        const GameField g = fieldOf(h, row14), open = fieldOf(h, 0);
+        PairControl p = spawnPair(t);
+        p.x = int8_t(rng.below(W)), p.y = int8_t(10 + rng.below(3)), p.dir = uint8_t(rng.below(4)), p.upper = rng.below(2), p.gain = 0;
+        const detail::Cells cells(g);
+        if (!cells.free(p.x, p.y) || !cells.free(p.childX(), p.childY())) continue;
+        ++pairs;
+        for (const bool together : {false, true}) {
+            const Presses counted = pressesOf(p, g, t, together), played = pressesPlayed(p, g, t, together);
+            for (int id = 0; id < PLACEMENTS; ++id)
+                check(counted[size_t(id)] == played[size_t(id)],
+                      "placement " + std::to_string(id) + " is counted " + std::to_string(counted[size_t(id)]) + " frames of presses away, the game's controller reaches it in " +
+                          std::to_string(played[size_t(id)]) + (together ? ", a move and a turn in one frame" : ", one press a frame") + text(p, g));
+            stopped += counted != pressesOf(p, open, t, together);
+        }
+    }
+    check(stopped > 5000, "the pieces of the 14th row stop too few of the pairs drawn: " + std::to_string(stopped));
+    std::cout << "frames of presses to each placement: those of the game's controller for " << pairs << " pairs (" << stopped << " of the " << 2 * pairs << " counts are others without the pieces of the 14th row)\n";
+}
+
 // Garbage that falls on a column twelve high goes into its 13th row, which the screen does not show (on rounds drawn as
 // the real game, a pair begun over such a column was planned as if the 13th row were empty and locked two columns
 // short). Fields with columns twelve high and garbage let fall as the game lets it (dropGarbage): the 13th rows
@@ -4135,10 +4223,13 @@ static void testWindowReleaseBounded() {
     check(d.played == 1 && d.playing(), "the pair for the missing-window test was not begun");
     Reading hidden = first;
     hidden.side[1].unsure = 1;
-    for (int k = 0; k < 100 && d.playing(); ++k, ++at) f.step(hidden, at), d.tick(f, at);
+    // (the picture of the other side goes on changing: with both standing still the game itself would be taken as stopped)
+    for (int k = 0; k < 100 && d.playing(); ++k, ++at) hidden.side[0].unsure = k / 2 % 2, f.step(hidden, at), d.tick(f, at);
+    hidden.side[0].unsure = 0;
     check(!d.playing(), "the engine did not lock the pair for the missing-window test");
     hidden.side[1].nextRead[0] = hidden.side[1].nextRead[1] = false;
     for (int k = 0; k < f.tracker.timing.nextSlide + 4; ++k, ++at) {
+        hidden.side[0].unsure = k / 2 % 2;
         f.step(hidden, at);
         const uint8_t b = d.tick(f, at);
         check(b == (k < f.tracker.timing.nextSlide ? 0 : BTN_DOWN),
@@ -4271,17 +4362,19 @@ static void testWindowHalfMoving() {
     check(d.played == 1 && d.playing(), "the pair for the half-moving-window test was not begun");
     Reading hidden = first;
     hidden.side[1].unsure = 1;
-    for (int k = 0; k < 100 && d.playing(); ++k, ++at) f.step(hidden, at), d.tick(f, at);
+    // (the picture of the other side goes on changing: with both standing still the game itself would be taken as stopped)
+    const auto moving = [&](Reading r) { return r.side[0].unsure = int(at / 2 % 2), r; };
+    for (int k = 0; k < 100 && d.playing(); ++k, ++at) f.step(moving(hidden), at), d.tick(f, at);
     check(!d.playing(), "the engine did not lock the pair for the half-moving-window test");
     // One reading otherwise (a picture read wrong): the button is held.
     Reading half = hidden;
     half.side[1].next[0] = {3, 3}, half.side[1].nextRead[1] = false;
-    f.step(half, at);
+    f.step(moving(half), at);
     check(d.tick(f, at) == BTN_DOWN, "one reading of the window otherwise lets the down button go"), ++at;
-    for (int k = 0; k < 3; ++k, ++at) f.step(hidden, at), d.tick(f, at);
+    for (int k = 0; k < 3; ++k, ++at) f.step(moving(hidden), at), d.tick(f, at);
     // Moving: read otherwise in readings in a row.
     for (int k = 0; k < f.tracker.timing.nextSlide + 5; ++k, ++at) {
-        f.step(half, at);
+        f.step(moving(half), at);
         const uint8_t b = d.tick(f, at);
         check(b == (k >= 1 && k < 1 + f.tracker.timing.nextSlide ? 0 : BTN_DOWN),
               "a window moving with one pair read does not give a bounded release at its reading " + std::to_string(k) + " (" + std::to_string(int(b)) + ")");
@@ -5643,7 +5736,7 @@ static void testLiftedAfterLying() {
     check(d.played == 1 && d.playing(), "the pair to be lifted was not begun");
     Reading hidden = first;
     hidden.side[1].unsure = 1;
-    for (int k = 0; k < 100 && d.playing(); ++k) run(hidden, 1);
+    for (int k = 0; k < 100 && d.playing(); ++k) hidden.side[0].unsure = k / 2 % 2, run(hidden, 1); // (the other side goes on moving)
     check(!d.playing(), "the engine did not lock the pair to be lifted");
     // Upright on the third column, its child down.
     Reading lying = base;
@@ -5719,7 +5812,7 @@ static void testTurnedOverAGap() {
     check(d.played == 1 && d.playing(), "the pair to be turned was not begun");
     Reading hidden = first;
     hidden.side[1].unsure = 1;
-    for (int k = 0; k < 100 && d.playing(); ++k) run(hidden, 1);
+    for (int k = 0; k < 100 && d.playing(); ++k) hidden.side[0].unsure = k / 2 % 2, run(hidden, 1); // (the other side goes on moving)
     check(!d.playing(), "the engine did not lock the pair to be turned");
     // On the second column in its 12th row, its child up in the 13th.
     Reading lying = base;
@@ -8494,6 +8587,15 @@ static void testPixelTotals(bool speed) {
 int main(int argc, char** argv) {
     if (argc == 2 && std::string(argv[1]) == "--after-stop") return testStillAfterTheStop(), 0;
     if (argc == 2 && std::string(argv[1]) == "--other-side") return testOpponentSplitShown(), 0;
+    if (argc == 2 && std::string(argv[1]) == "--presses") {
+        try {
+            testPressesAsTheGame();
+        } catch (const std::exception& e) {
+            std::cout << "FAILED: " << e.what() << '\n';
+            return 1;
+        }
+        return 0;
+    }
     const bool speedPixels = argc == 2 && std::string(argv[1]) == "--speed";
     testPixelTotals(speedPixels);
     if (speedPixels || (argc == 2 && std::string(argv[1]) == "--pixels")) return 0;

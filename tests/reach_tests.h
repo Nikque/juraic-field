@@ -613,8 +613,9 @@ static void testReachFirstFastest() {
         search.maxStates = ai::FASTEST_READ_STATES;
         std::vector<uint8_t> sooner;
         int soft = 0, end = 0;
-        if (search.findSooner(field, born, placement(id), timing, rules.speedPercent,
-                              ai::FastestSearch::ends(field, born, path.buttons, timing, rules.speedPercent), sooner, soft, end))
+        // Use the recorded bound so the slide fits within the same state limit as the decision.
+        if (ai::soonerWay(search, field, born, placement(id), timing, rules.speedPercent,
+                          ai::FastestSearch::ends(field, born, path.buttons, timing, rules.speedPercent), sooner, soft, end))
             path.buttons = sooner;
         for (int f = 0; f < 400; ++f) {
             buttons[0] = f < path.frames() ? path.buttons[size_t(f)] : uint8_t(0);
@@ -650,16 +651,17 @@ static void testReachFirstFastest() {
         const int f = fastest(level(-1), id);
         saved << ' ' << (f > 0 ? timing.straightFrames(id - 6, 3, 0) - f : 0);
     }
-    // A step on the way (columns 3 and 4 one high, the pair to column 5 on three) and a torn pair (laid on columns 2 and 3,
-    // column 3 one high): no way over soonest - the straight way's frames.
+    // The slide locks on frame 24 with three frames already rested. Replay on garbage to avoid a chain.
     ai::reachFirstFrames(level(5, 3, 4), pairs[0], timing, rules.speedPercent, 0, frames);
     const int step = frames[5];
     ai::reachFirstFrames(level(-1, 3, 3), pairs[0], timing, rules.speedPercent, 0, frames);
     const int torn = frames[8];
     std::cout << "reach first: saved by the way over soonest, upright on columns 1 to 6:" << saved.str() << "; step " << step
               << ", torn " << torn << '\n';
-    check(fastest(level(5, 3, 4), 5) == 0 && step == timing.straightFrames(5, 3, 0) && torn == timing.straightFrames(2, 3, 2),
-          "reach first: a step on the way and a torn pair go the straight way");
+    const auto stepped = level(5, 3, 4);
+    check(step == 49 && fastest(stepped, 5) == step && played(level(-1, 3, 4), 5) == step &&
+              torn == timing.straightFrames(2, 3, 2),
+          "reach first: play the faster step and keep the straight split");
     // Fields made at random, columns in the way: every placement has the frames a round takes for it.
     // Where that is longer than the formula, a chain fired there is not within the frames of the formula, but within its own.
     int longer = 0, all = 0, fired = 0;

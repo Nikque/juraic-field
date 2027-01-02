@@ -96,6 +96,32 @@ int main(){
         check(expectedRight,"... and the side expected after it is the one the game has");
     }
     {
+        // Which buttons a frame went by with, told from where the pair is after it (PredictiveInput::brought): the last
+        // ones given, or those before them.
+        int changed=0,right=0,apart=0,none=0;
+        for(const bool taken : {true,false}){
+            ProbeAgent c;play::realgame::PredictiveInput in(c,0);Round q;q.start(Rules{},50,2);
+            for(int f=0;f<900 && q.state==RoundState::Playing;++f){
+                const auto o=ai::observe(q,1);
+                uint8_t command=in.tick(o);
+                const auto before=in.earlier();
+                const bool other=before.has_value();
+                if(other!=(in.expected() && command!=in.plannedAt(o.frame-1)))++none;
+                if(!taken && other)command=*before;
+                const uint8_t buttons[]={0,command};PlayerEvents events[2];q.step(buttons,events);
+                const Player& now=q.player[1];
+                if(!other || now.phase!=Phase::Control || in.expected()->phase!=Phase::Control)continue;
+                const auto b=in.brought(now.pair.x,now.pair.y,now.pair.upper,now.pair.dir);
+                ++changed,right+=taken?b.given:b.stayed,apart+=b.given!=b.stayed;
+                if(!taken)in.undelivered(),none+=in.earlier().has_value();
+            }
+        }
+        check(changed>100 && right==changed && apart>50 && !none,"the pair shows whether a frame went by with the buttons given for it or with those before them");
+        ProbeAgent d;play::realgame::PredictiveInput late(d,2);Round q;q.start(Rules{},50,2);bool told=false;
+        for(int f=0;f<300;++f){late.tick(ai::observe(q,1));told=told || late.earlier();const uint8_t buttons[]={0,late.plannedAt(q.frame)};PlayerEvents events[2];q.step(buttons,events);}
+        check(!told,"... and nothing is told of buttons that take more than a frame to reach the game");
+    }
+    {
         // A pair a column off at the same height (a button a frame late): the clocks of its fall are kept.
         play::realgame::PoseInputModel m;Round p;p.start(Rules{},50,2);
         bool tested=false,kept=false,resetOnHeight=false;

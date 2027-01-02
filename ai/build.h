@@ -1,4 +1,7 @@
 #pragma once
+#ifdef __ANDROID__
+#include "../core/mobile_cpu.h"
+#endif
 // Building the main chain: a beam search over the pairs that are known and,
 // after them, several made-up sequences of pairs ("queues"). For every first
 // placement the largest chain found below it is taken in each queue and the
@@ -14,12 +17,15 @@
 #include "lv38_tail.h"
 #include "lv38_head.h"
 #include "params.h"
+#include "steady.h"
 #include "../core/rng.h"
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdlib>
+#include <exception>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -121,6 +127,36 @@ inline constexpr const char* const BASE_FORMS[] = {
     "a...../a...ba/abbbaa",        //
 };
 
+struct BasePattern {
+    struct Square { uint8_t x, y, letter; };
+    Square square[4 * W]{};
+    int count = 0;
+    unsigned touching[4]{};
+};
+
+inline constexpr auto BASE_PATTERNS = [] {
+    std::array<BasePattern, std::size(BASE_FORMS)> patterns{};
+    for (size_t i = 0; i < patterns.size(); ++i) {
+        auto& p = patterns[i];
+        const char* form = BASE_FORMS[i];
+        int rows = 1, width = 0;
+        for (const char* c = form; *c; ++c) rows += *c == '/';
+        while (form[width] && form[width] != '/') ++width;
+        for (int y = 0; y < rows; ++y) for (int x = 0; x < width; ++x) {
+            const char* c = form + y * (width + 1) + x;
+            if (*c == '.') continue;
+            const int letter = *c - 'a';
+            p.square[p.count++] = {uint8_t(x), uint8_t(rows - 1 - y), uint8_t(letter)};
+            const auto touch = [&](char other) {
+                if (other != '.' && other != *c) p.touching[letter] |= 1u << (other - 'a');
+            };
+            if (x + 1 < width) touch(c[1]);
+            if (y + 1 < rows) touch(c[width + 1]);
+        }
+    }
+    return patterns;
+}();
+
 // How many pieces of the field stand where one of the forms wants them, for the
 // form and corner that fit best. A form fits as long as every piece on its cells
 // agrees with it: one colour for one letter, different colours for letters that
@@ -128,39 +164,28 @@ inline constexpr const char* const BASE_FORMS[] = {
 // `forms`: only the first so many of the list (0 = all of them).
 inline int baseCells(const BitField& f, int forms = 0) {
     int best = 0;
-    int left = forms > 0 ? forms : int(sizeof(BASE_FORMS) / sizeof(*BASE_FORMS));
-    for (const char* form : BASE_FORMS) {
-        if (left-- <= 0) break;
-        int rows = 1, width = 0;
-        for (const char* c = form; *c; ++c) rows += *c == '/';
-        for (const char* c = form; *c && *c != '/'; ++c) ++width;
+    for (const auto& pattern : BASE_PATTERNS) {
         for (int side = 0; side < 2; ++side) {
-            Cell colour[4] = {EMPTY, EMPTY, EMPTY, EMPTY};
+            Cell colour[4]{};
             int n = 0;
             bool fits = true;
-            const auto at = [&](int x, int row) { return form[row * (width + 1) + x]; };
-            for (int row = 0; row < rows && fits; ++row)
-                for (int x = 0; x < width && fits; ++x) {
-                    const char letter = at(x, row);
-                    if (letter == '.') continue;
-                    const Cell v = f.get(side ? W - 1 - x : x, rows - 1 - row);
-                    if (v == EMPTY) continue;
-                    Cell& c = colour[letter - 'a'];
-                    if (v == GARBAGE || (c != EMPTY && c != v)) fits = false;
-                    c = v, ++n;
-                }
-            // letters that touch must differ
-            for (int row = 0; row < rows && fits; ++row)
-                for (int x = 0; x < width && fits; ++x) {
-                    const char letter = at(x, row);
-                    if (letter == '.') continue;
-                    const Cell c = colour[letter - 'a'];
-                    if (c == EMPTY) continue;
-                    if (x + 1 < width && at(x + 1, row) != '.' && at(x + 1, row) != letter && colour[at(x + 1, row) - 'a'] == c) fits = false;
-                    if (row + 1 < rows && at(x, row + 1) != '.' && at(x, row + 1) != letter && colour[at(x, row + 1) - 'a'] == c) fits = false;
-                }
-            if (fits && n > best) best = n;
+            for (int i = 0; i < pattern.count; ++i) {
+                const auto s = pattern.square[i];
+                const Cell v = f.get(side ? W - 1 - s.x : s.x, s.y);
+                if (v == EMPTY) continue;
+                Cell& c = colour[s.letter];
+                if (v == GARBAGE || (c != EMPTY && c != v)) { fits = false; break; }
+                c = v;
+                ++n;
+            }
+            if (!fits || n <= best) continue;
+            for (int i = 0; i < 4; ++i)
+                if (colour[i] != EMPTY)
+                    for (unsigned bits = pattern.touching[i]; bits; bits &= bits - 1)
+                        if (colour[i] == colour[juraic::detail::lowest(bits)]) fits = false;
+            if (fits) best = n;
         }
+        if (forms > 0 && --forms == 0) break;
     }
     return best;
 }
@@ -226,9 +251,9 @@ inline bool canSkipKeys(const Trial* trials, int count, int longest, int best, i
 // (The points of a trial drop and the terms for valleys and hills are put together
 // as in Ama's evaluation: licenses/Ama-NOTICE.txt.)
 template<bool MainOnly = false>
-inline int buildValue(BuildTrials& scratch, const GameField& g, const Rules& rules, const Timing& timing, const Params& p, int* mainPoints = nullptr,
+inline int plainValue(BuildTrials& scratch, const GameField& g, const Rules& rules, const Timing& timing, const Params& p, int* mainPoints = nullptr,
                       KeyPlan* mainTrigger = nullptr, bool building = false, BuildCuts* cuts = nullptr
-                      , BuildFloor* floor = nullptr
+                      , BuildFloor* floor = nullptr, int* lightValue = nullptr
                       ) {
 #ifdef JURAIC_DECISION_METRICS
     if (metrics::active()) {
@@ -272,6 +297,7 @@ inline int buildValue(BuildTrials& scratch, const GameField& g, const Rules& rul
     // A key piece left out is a debt: the fuller the field, the less room and time to pay it. (With
     // two or more left out a short attack is hard to answer, with one it is easier. So one at most
     // is counted; from keyNoneFrom cells on, none.)
+    const int standingBest = best;
     const auto readKeys = [&] {
         // The same chains carried on with a key piece (detect.h): a chain that one piece more
         // would make longer is worth the waves that stand, evKeyedWave for each wave the key
@@ -350,7 +376,7 @@ inline int buildValue(BuildTrials& scratch, const GameField& g, const Rules& rul
                 if (rules.palette[size_t(c)] == t.color) fire |= 1u << c;
         }
         const int colors = rules.colorsInPlay();
-        v += p.evFire * pairHolds(std::popcount(fire), colors) / 1000;
+        v += p.evFire * pairHolds(juraic::detail::ones(fire), colors) / 1000;
     }
     // Pieces of one colour next to each other.
     v += p.evLink * (BitField::cells(k.u) + BitField::cells(k.r));
@@ -384,7 +410,87 @@ inline int buildValue(BuildTrials& scratch, const GameField& g, const Rules& rul
         readKeys();
         return v + best;
     }
+    // Both scores include the same shape terms. Replace only the chain contribution.
+    if (lightValue) *lightValue = int(unsigned(v) - unsigned(best) + unsigned(standingBest));
     return v;
+}
+
+// (a program that counts what the plain way does goes it alone, and so does one made without the SSE version of FieldBits)
+#if defined(JURAIC_BUILD_WIDE) && (!JURAIC_SSE || defined(JURAIC_DECISION_METRICS) || defined(JURAIC_COUNT_COMPONENTS) || defined(JURAIC_LV38_PART_AUDIT))
+#undef JURAIC_BUILD_WIDE
+#endif
+#ifdef JURAIC_BUILD_WIDE
+} // namespace juraic::ai
+namespace juraic_wide::ai {
+// plainValue once more, made with the AVX-512 instructions for registers of 16 bytes (ai/build_wide.cpp). The structures
+// are those of juraic::ai, which that file knows under its own name.
+int wideValue(void* scratch, const void* field, const void* rules, const void* timing, const void* params, int* mainPoints,
+              void* mainTrigger, bool building, void* cuts, void* floor, bool mainOnly, int* lightValue);
+} // namespace juraic_wide::ai
+namespace juraic_wide2::ai {
+int wideValue(void* scratch, const void* field, const void* rules, const void* timing, const void* params, int* mainPoints,
+              void* mainTrigger, bool building, void* cuts, void* floor, bool mainOnly, int* lightValue);
+} // namespace juraic_wide2::ai
+namespace juraic::ai {
+// Has the processor the instructions ai/build_wide.cpp is made with, and does the system keep their registers?
+inline bool wideProcessor(bool avx2 = false) {
+    unsigned r[4];
+    juraic::detail::cpuid(0, r);
+    if (r[0] < 7) return false;
+    juraic::detail::cpuid(1, r);
+    constexpr unsigned first = 1u << 12 | 1u << 22 | 1u << 23 | 1u << 27 | 1u << 28 | 1u << 29; // FMA MOVBE POPCNT OSXSAVE AVX F16C
+    if ((r[2] & first) != first) return false;
+#if defined(_MSC_VER)
+    const uint64_t kept = _xgetbv(0);
+#else
+    unsigned kept, high;
+    __asm__ volatile("xgetbv" : "=a"(kept), "=d"(high) : "c"(0));
+#endif
+    const unsigned mask = avx2 ? 6 : 0xE6;
+    if ((kept & mask) != mask) return false;
+    juraic::detail::cpuid(7, r);
+    constexpr unsigned wide = 1u << 3 | 1u << 5 | 1u << 8 | 1u << 16 | 1u << 17 | 1u << 28 | 1u << 30 | 1u << 31; // BMI1 AVX2 BMI2 AVX-512 F DQ CD BW VL
+    if (avx2) {
+        constexpr unsigned needed = 1u << 3 | 1u << 5 | 1u << 8;
+        if ((r[1] & needed) != needed || !juraic::detail::detectFastPext()) return false;
+    } else if ((r[1] & wide) != wide || !(r[2] >> 12 & 1)) return false; // (BITALG)
+    juraic::detail::cpuid(0x80000000u, r);
+    if (r[0] < 0x80000001u) return false;
+    juraic::detail::cpuid(0x80000001u, r);
+    return r[2] >> 5 & 1; // LZCNT
+}
+// JURAIC_BOARDS=plain in the environment: the plain way on every processor. For the training of a PGO build, which would
+// otherwise never run the way most processors go (tools/native_training.py), and for the tests.
+inline bool plainBoardsAsked() {
+    const char* value = std::getenv("JURAIC_BOARDS");
+    return value && std::strcmp(value, "plain") == 0;
+}
+inline bool useAvx2 = !wideProcessor() && wideProcessor(true);
+inline bool wideBoards = !plainBoardsAsked() && (useAvx2 || wideProcessor());
+#endif
+// The line a check writes of the way the fields were valued (tools/native_training.py --recheck goes both).
+inline const char* boardsLine() {
+#ifdef JURAIC_BUILD_WIDE
+    if (wideBoards && useAvx2) return "boards: AVX2\n";
+    if (wideBoards) return "boards: AVX-512\n";
+#endif
+    return "boards: plain\n";
+}
+
+// The value of a field, by the fastest way this processor has; the same number by every way.
+template<bool MainOnly = false>
+inline int buildValue(BuildTrials& scratch, const GameField& g, const Rules& rules, const Timing& timing, const Params& p, int* mainPoints = nullptr,
+                      KeyPlan* mainTrigger = nullptr, bool building = false, BuildCuts* cuts = nullptr,
+                      BuildFloor* floor = nullptr, int* lightValue = nullptr) {
+#ifdef JURAIC_BUILD_WIDE
+    if (wideBoards && quickTrials) {
+        const auto value = useAvx2 ? juraic_wide2::ai::wideValue : juraic_wide::ai::wideValue;
+        return value(&scratch, &g, &rules, &timing, &p, mainPoints, mainTrigger, building, cuts, floor, MainOnly,
+                     lightValue);
+    }
+#endif
+    return plainValue<MainOnly>(scratch, g, rules, timing, p, mainPoints, mainTrigger, building, cuts, floor,
+        lightValue);
 }
 
 inline int buildValue(const GameField& g, const Rules& rules, const Timing& timing, const Params& p, int* mainPoints = nullptr,
@@ -503,7 +609,7 @@ public:
     Crew(int helpers, Start&& start) {
         try {
             threads.reserve(size_t(helpers > 0 ? helpers : 0)); // (push_back below does not reallocate)
-            for (int i = 0; i < helpers; ++i) threads.push_back(start([this, i] { work(nullptr, i); }));
+            for (int i = 0; i < helpers; ++i) threads.push_back(start([this, i] { steadyThread(), work(nullptr, i); }));
         } catch (...) {
             close();
             throw;
@@ -522,7 +628,7 @@ public:
         std::lock_guard<std::mutex> lock(pool.m);
         while (int(pool.threads.size()) < requested) {
             const int index = int(pool.threads.size());
-            pool.threads.emplace_back([&sharedPool = pool, index] { sharedPool.work(nullptr, index); });
+            pool.threads.emplace_back([&sharedPool = pool, index] { steadyThread(), sharedPool.work(nullptr, index); });
         }
         return pool;
     }
@@ -534,6 +640,9 @@ public:
     template <class F>
     void each(size_t parts, F&& fn, bool quick = true, int helpers = -1) {
         if (helpers < 0) helpers = this->helpers();
+#ifdef __ANDROID__
+        helpers = mobile_cpu::available(helpers);
+#endif
         if (helpers == 0 || parts < 2) {
             for (size_t k = 0; k < parts; ++k) fn(k);
             return;
@@ -547,6 +656,7 @@ public:
         }
         cv.notify_all();
         work(&job, -1);
+        if (job.error) std::rethrow_exception(job.error);
     }
 
 private:
@@ -564,9 +674,13 @@ private:
         int active = 0;             // parts that are being worked on
         bool quick = true;
         std::function<void(size_t)> run;
+        std::exception_ptr error;
     };
     // own = null: a helper, until the crew closes. Otherwise the thread that gave `own`, until all of it is done.
     void work(Job* own, int worker) {
+#ifdef __ANDROID__
+        if (!own) mobile_cpu::lowerPriority();
+#endif
         std::unique_lock<std::mutex> lock(m);
         for (;;) {
             Job* job = nullptr;
@@ -585,8 +699,14 @@ private:
             const size_t k = job->next++;
             ++job->active;
             lock.unlock();
-            job->run(k);
-            lock.lock();
+            try {
+                job->run(k);
+            } catch (...) {
+                lock.lock();
+                if (!job->error) job->error = std::current_exception();
+                job->next = job->parts;
+            }
+            if (!lock.owns_lock()) lock.lock();
             if (--job->active == 0 && job->next >= job->parts) cv.notify_all();
         }
         if (own) jobs.erase(std::find(jobs.begin(), jobs.end(), own));
@@ -598,6 +718,41 @@ private:
     std::vector<std::thread> threads;
     bool closing = false;
 };
+
+// Marked fields have unique generation indices, including those retained by the ordinary beam.
+template<class Node, class Better>
+inline void keepCutSlots(std::vector<Node>& base, std::vector<Node>& marked, int slots, size_t count, Better better) {
+    if (marked.empty()) return;
+    std::vector<uint8_t> chosen(count);
+    for (const Node& n : base) chosen[size_t(n.order)] = 1;
+    const auto end = std::remove_if(marked.begin(), marked.end(),
+        [&](const Node& n) { return chosen[size_t(n.order)]; });
+    const auto last = marked.begin() + std::min(std::ptrdiff_t(slots), end - marked.begin());
+    std::partial_sort(marked.begin(), last, end, better);
+    for (auto it = marked.begin(); it != last; ++it) {
+        it->extra = true;
+        base.push_back(*it);
+    }
+}
+
+// All retained fields are evaluated before the next trim, with no deadline check in this pass.
+template<class Node>
+inline void scoreRetained(std::vector<Node>& nodes, const Rules& rules, const Timing& timing, const Params& p,
+                          Crew* crew, int helpers) {
+    const auto score = [&](size_t begin, size_t end) {
+        static thread_local BuildTrials scratch;
+        for (size_t i = begin; i < end; ++i) {
+            auto& n = nodes[i];
+            n.value = buildValue(scratch, n.g, rules, timing, p, nullptr, nullptr, true) - n.lost;
+        }
+    };
+    const size_t count = nodes.size();
+    if (!crew || count < 128) return score(0, count);
+    crew->each((count + 63) / 64, [&](size_t k) {
+        score(k * 64, std::min(count, k * 64 + 64));
+    }, true, helpers);
+}
+
 
 class Builder {
 public:
@@ -906,21 +1061,6 @@ private:
         return a.value != b.value ? a.value > b.value : a.order < b.order;
     }
 
-    static void keepCutSlots(std::vector<Node>& base, std::vector<Node>& marked, int slots) {
-        std::sort(marked.begin(), marked.end(), betterNode);
-        const size_t primary = base.size();
-        int kept = 0;
-        for (auto& node : marked) {
-            if (kept == slots) break;
-            const auto keptBefore = base.begin() + primary;
-            const auto same = [&](const Node& ordinary) { return ordinary.order == node.order; };
-            if (std::any_of(base.begin(), keptBefore, same)) continue;
-            node.extra = true;
-            base.push_back(node);
-            ++kept;
-        }
-    }
-
     // Keep one continuation of a small digging move alive. The chain found
     // underneath still has to compete with those under the ordinary moves.
     static void trimLayer(std::vector<Node>& nodes, size_t keep, unsigned digRoots) {
@@ -1185,10 +1325,11 @@ private:
                         if (readCuts) {
                             BuildCuts cuts;
                             auto& cut = cutFor(c);
-                            cut.fullValue = buildValue(scratch, c.g, rules, timing, p, nullptr, nullptr, true, &cuts) - c.lost;
+                            cut.fullValue = buildValue(scratch, c.g, rules, timing, p, nullptr, nullptr, true, &cuts,
+                                nullptr, sift ? &c.value : nullptr) - c.lost;
                             cut.cutMain = cuts.main;
                             cut.cutShape = cuts.count() > 0;
-                            c.value = sift ? scalar(c.g) - c.lost : cut.fullValue;
+                            c.value = sift ? c.value - c.lost : cut.fullValue;
                         } else {
                             if (prune) {
                                 if (top.size() < size_t(width)) {
@@ -1270,13 +1411,13 @@ private:
 #ifdef JURAIC_DECISION_METRICS
                 metrics::Scope evaluationTimer(metrics::Part::EvalBatch);
 #endif
-                static thread_local BuildTrials scratch;
-                for (Node& n : w.next)
-                    n.value = readCuts ? cutFor(n).fullValue : buildValue(scratch, n.g, rules, timing, p, nullptr, nullptr, true) - n.lost;
+                if (readCuts) {
+                    for (Node& n : w.next) n.value = cutFor(n).fullValue;
+                } else scoreRetained(w.next, rules, timing, p, crew, helpers);
             }
             trimLayer(w.next, size_t(width), w.digRoots);
             std::sort(w.next.begin(), w.next.end(), betterNode);
-            if (slots) keepCutSlots(w.next, marked, slots);
+            if (slots) keepCutSlots(w.next, marked, slots, w.cutValues.size(), betterNode);
             w.layer.swap(w.next);
             if (answer) w.answerLayer.swap(w.answerNext);
             if (reach.on) w.reachLayer.swap(w.reachNext);

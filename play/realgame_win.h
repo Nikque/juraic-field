@@ -1,4 +1,5 @@
 #pragma once
+#include "english.h"
 // The mode in which Juraic plays the second player of the real game running on the same PC (the Windows build
 // only): the real game's offline versus of two players, a person on 1P. Never for a match over a network.
 // This part holds what the screen of the mode sets: which of the two AIs plays and at which level. Each time the
@@ -129,6 +130,13 @@ struct RealGameMode {
     int shownLevel() const { return styleLevel(level, style); }
     // Lv50 を選んでいる。控えは Lv39Ex なので、level と ex は Lv39Ex のまま持つ。
     int selectedNet = 0;
+    bool readsPairs() const {
+#if JURAIC_REALGAME_MEMORY
+        return listedPairs && sourceFirst();
+#else
+        return false;
+#endif
+    }
     static constexpr bool lv50Offered() {
 #if JURAIC_NET_SEAT && JURAIC_REALGAME_MEMORY
         return true;
@@ -412,7 +420,7 @@ struct RealGameMode {
     bool startPlaying(std::unique_ptr<juraic::ai::Agent> agent, std::wstring& error, std::unique_ptr<juraic::ai::Agent> spare = nullptr,
                       std::unique_ptr<juraic::ai::Agent> netSeat = {}) {
         const Hold hold(state);
-        if (reading != Reading::On) return error = L"先に「読み取り開始」で実機のウィンドウを選択してください", false;
+        if (reading != Reading::On) return error = ui::tr(L"先に「読み取り開始」で実機のウィンドウを選択してください"), false;
         if (!pad.running() && !pad.start(error)) return false;
 #if JURAIC_REALGAME_MEMORY
         if (sourceFirst()) {
@@ -437,7 +445,7 @@ struct RealGameMode {
                 setup.record = record.folder() / (primaryStarts > 1 ? L"primary-" + std::to_wstring(primaryStarts) : std::wstring(L"primary"));
                 setup.rawBytes = uint64_t(48) << 20;
             }
-            if (setup.program.empty()) return error = L"実機の実行ファイルの場所を取得できません", false;
+            if (setup.program.empty()) return error = ui::tr(L"実機の実行ファイルの場所を取得できません"), false;
             primary.press = [this](uint8_t b) {
                 // (a press asked for by hand comes first: the menus; and while the driver of the pictures has taken
                 //  over, the pad is its own. Buttons held back so are told so: the play sends them again with the next
@@ -465,7 +473,7 @@ struct RealGameMode {
             return true;
         }
 #endif
-#if JURAIC_NET_SEAT
+#if JURAIC_NET_SEAT && JURAIC_REALGAME_MEMORY
         if (netSeat) setNetReason("実機の実行ファイルを特定できません");
         if (netSeat) record.event(tracker.frame, "網の席を使わない理由　実機の実行ファイルを特定できません");
 #endif
@@ -494,7 +502,7 @@ struct RealGameMode {
 #endif
         const Hold hold(state);
         if (!playing) return;
-#if JURAIC_NET_SEAT
+#if JURAIC_NET_SEAT && JURAIC_REALGAME_MEMORY
         setNetReason("対局中のレベル変更");
         if (netSeat) record.event(tracker.frame, "網の席を使わない理由　対局中のレベル変更です");
 #endif
@@ -742,7 +750,8 @@ struct RealGameMode {
         stopPress();
         pad.setWay(to);
         padError.clear();
-        if (reading == Reading::On && padOnReading && !pad.start(padError)) padError = L"入力方式を開始できません: " + padError;
+        if (reading == Reading::On && padOnReading && !pad.start(padError))
+            padError = ui::tr(L"入力方式を開始できません: ") + padError;
         presser = realgame::MenuPresser{}, picker = {};
         // Do not retry starting the pad immediately when pad.start just failed; padError remains shown on screen.
         if (played && padError.empty()) restartWanted = true;
@@ -777,8 +786,8 @@ struct RealGameMode {
     void watchPrimary() {
         const auto s = primary.status();
         const auto now = realgame::PrimaryRuntime14::clockUs();
-        // (bound, and the seat read in a sample of late: a reader stays bound for seconds while it reads nothing)
-        if (s.cpuSeat || (s.reader.state == "bound" && realgame::primarySeatFresh14(s.seatReadUs, now))) primaryLost = 0;
+        // (bound, and the seat read of late: a reader stays bound for seconds while it reads nothing)
+        if (s.cpuSeat || realgame::primarySeatRead14(s.reader.state == "bound", s.round, s.seatReadUs, s.reader.bothUs, now)) primaryLost = 0;
         else if (tracker.side[driver.me].inHand) ++primaryLost;
         if (primaryLost < PRIMARY_LOST || !spareAgent || !offlineRound()) return;
         // (what the reading had as the driver of the pictures takes over, for the record)
@@ -843,31 +852,55 @@ struct RealGameMode {
     // (for the screen of the mode, with the parts for finding faults: how the play by the memory first goes)
     std::wstring primaryLine() const {
         const auto s=primary.status();
-        return L"メモリ読み取り: 取得 "+std::to_wstring(s.reader.samples)+L" フレーム（欠落 "+std::to_wstring(s.reader.stepsMore)+L"、3 ms 超の待ち "+std::to_wstring(s.reader.lateWaits)+
-            L"）　操作 "+std::to_wstring(s.frames)+L" フレーム（補完 "+std::to_wstring(s.filled)+L"、予測との不一致 "+std::to_wstring(s.corrections)+L"、再捕捉 "+std::to_wstring(s.recovered)+
-            L"）　入力遅延 "+std::to_wstring(s.delay)+(s.measured>=0?L"（実測 "+std::to_wstring(s.measured)+L"）":L"")+L"　最大処理時間 "+std::to_wstring(s.slowestUs/1000)+L" ms"+
-            L"　思考 "+std::to_wstring(s.thinking[0])+L" 回（時間切れで打ち切り "+std::to_wstring(s.thinking[1])+L"、探索幅を縮小 "+std::to_wstring(s.thinking[2])+L"、2 組先までの計画 "+std::to_wstring(s.thinking[3])+L"）";
+        return ui::tr(L"メモリ読み取り: 取得 ") + std::to_wstring(s.reader.samples) + ui::tr(L" フレーム（欠落 ") +
+               std::to_wstring(s.reader.stepsMore) + ui::tr(L"、3 ms 超の待ち ") + std::to_wstring(s.reader.lateWaits) +
+               ui::tr(L"）　操作 ") + std::to_wstring(s.frames) + ui::tr(L" フレーム（補完 ") +
+               std::to_wstring(s.filled) + ui::tr(L"、予測との不一致 ") + std::to_wstring(s.corrections) +
+               ui::tr(L"、再捕捉 ") + std::to_wstring(s.recovered) + ui::tr(L"）　入力遅延 ") +
+               std::to_wstring(s.delay) +
+               (s.measured >= 0 ? ui::tr(L"（実測 ") + std::to_wstring(s.measured) + ui::tr(L"）") : L"") +
+               ui::tr(L"　最大処理時間 ") + std::to_wstring(s.slowestUs / 1000) + L" ms" + ui::tr(L"　思考 ") +
+               std::to_wstring(s.thinking[0]) + ui::tr(L" 回（時間切れで打ち切り ") + std::to_wstring(s.thinking[1]) +
+               ui::tr(L"、探索幅を縮小 ") + std::to_wstring(s.thinking[2]) + ui::tr(L"、2 組先までの計画 ") +
+               std::to_wstring(s.thinking[3]) + ui::tr(L"）");
     }
     std::wstring memoryText() const {
         if(sourceFirst()){
-            if (!primaryPlaying) return L"メモリ読み取り: 「2P の操作を開始」で開始します（読み取り専用）";
-            if(primaryFallback.load())return L"メモリ読み取り: メモリを読み取れないため、画面認識で操作中（読み取れ次第、戻ります）";
+            if (!primaryPlaying) return ui::tr(L"メモリ読み取り: 「2P の操作を開始」で開始します（読み取り専用）");
+            if(primaryFallback.load())return ui::tr(L"メモリ読み取り: メモリを読み取れないため、画面認識で操作中（読み取れ次第、戻ります）");
             const auto s=primary.status();
-            const std::wstring base=s.reader.state=="bound"?(s.round?L"メモリ読み取り: 両プレイヤーを読み取って操作中":L"メモリ読み取り: 両プレイヤーを読み取り中（対戦開始待ち）"):
-                s.reader.state=="no_process"?L"メモリ読み取り: 実機のプロセスが見つかりません":
-                s.reader.state=="no_access"?L"メモリ読み取り: 実機のプロセスを開けません（実機が管理者権限で動いている場合は、本ソフトも管理者権限で起動してください）":
-                primaryLost>=PRIMARY_LOST?L"メモリ読み取り: 対戦中ですが、メモリから両プレイヤーのデータを読み取れません（AI は操作していません）":L"メモリ読み取り: 両プレイヤーのデータを検索中";
-            return base+(DEBUG_PARTS?L"　組数 "+std::to_wstring(s.pairs)+L"　欠落 "+std::to_wstring(s.skipped)+L"　補正 "+std::to_wstring(s.repaired)+L"　画面認識への切り替え "+std::to_wstring(primaryFallbacks)+L" 回":L"");
+            const std::wstring base =
+                s.reader.state == "bound"
+                    ? (s.round ? ui::tr(L"メモリ読み取り: 両プレイヤーを読み取って操作中")
+                               : ui::tr(L"メモリ読み取り: 両プレイヤーを読み取り中（対戦開始待ち）"))
+                : s.reader.state == "no_process" ? ui::tr(L"メモリ読み取り: 実機のプロセスが見つかりません")
+                : s.reader.state == "no_access"
+                    ? ui::tr(
+                          L"メモリ読み取り: 実機のプロセスを開けません（実機が管理者権限で動いている場合は、本ソフトも管理者権限で起動してください）")
+                : primaryLost >= PRIMARY_LOST
+                    ? ui::tr(
+                          L"メモリ読み取り: 対戦中ですが、メモリから両プレイヤーのデータを読み取れません（AI は操作していません）")
+                    : ui::tr(L"メモリ読み取り: 両プレイヤーのデータを検索中");
+            return base + (DEBUG_PARTS ? ui::tr(L"　組数 ") + std::to_wstring(s.pairs) + ui::tr(L"　欠落 ") +
+                                             std::to_wstring(s.skipped) + ui::tr(L"　補正 ") +
+                                             std::to_wstring(s.repaired) + ui::tr(L"　画面認識への切り替え ") +
+                                             std::to_wstring(primaryFallbacks) + ui::tr(L" 回")
+                                       : L"");
         }
-        if(playing && !offlineRound())return L"実機のオフラインの対戦を確認できるまで、AI は操作しません";
-        if(!memoryEnabled)return L"盤面: 画面認識";
-        if(memoryMotionBound)return memoryMotionRunning?(follow.memoryNextAvailable(driver.me)?L"メモリ: 操作中の組と NEXT を照合して操作中":L"メモリ: 操作中の組を追跡して操作中（NEXT は画面認識）"):L"メモリ: 操作待機中";
-        if(memoryUsed)return L"盤面: メモリから両プレイヤーの 14 段を取得。操作対象を照合中（NEXT は画面認識）";
+        if(playing && !offlineRound())return ui::tr(L"実機のオフラインの対戦を確認できるまで、AI は操作しません");
+        if(!memoryEnabled)return ui::tr(L"盤面: 画面認識");
+        if (memoryMotionBound)
+            return memoryMotionRunning ? (follow.memoryNextAvailable(driver.me)
+                                              ? ui::tr(L"メモリ: 操作中の組と NEXT を照合して操作中")
+                                              : ui::tr(L"メモリ: 操作中の組を追跡して操作中（NEXT は画面認識）"))
+                                       : ui::tr(L"メモリ: 操作待機中");
+        if(memoryUsed)return ui::tr(L"盤面: メモリから両プレイヤーの 14 段を取得。操作対象を照合中（NEXT は画面認識）");
         const auto s=memory.status();
-        if(s.state==realgame::Follow14State::NeedScan)return L"盤面: メモリアドレスを検索中。現在は画面認識";
-        if(s.state==realgame::Follow14State::NoProcess || s.state==realgame::Follow14State::Unsupported)return L"盤面: メモリ未接続または未対応。現在は画面認識";
-        if(s.state==realgame::Follow14State::RoundUnknown)return L"メモリ待機: 対戦開始時からの確認が必要です。現在は画面認識";
-        return L"盤面: メモリを照合中。現在は画面認識";
+        if(s.state==realgame::Follow14State::NeedScan)return ui::tr(L"盤面: メモリアドレスを検索中。現在は画面認識");
+        if (s.state == realgame::Follow14State::NoProcess || s.state == realgame::Follow14State::Unsupported)
+            return ui::tr(L"盤面: メモリ未接続または未対応。現在は画面認識");
+        if(s.state==realgame::Follow14State::RoundUnknown)return ui::tr(L"メモリ待機: 対戦開始時からの確認が必要です。現在は画面認識");
+        return ui::tr(L"盤面: メモリを照合中。現在は画面認識");
     }
 #else
     bool cancelOffered() const { return true; }
@@ -911,7 +944,7 @@ struct RealGameMode {
         // (the pad of 2P is there from the menus on: the real game gives it the row of 2P)
         padError.clear();
         pad.aim(w, windowProgram(w)); // (keys go to this window, and are those of this program's settings)
-        if (padOnReading && !pad.running() && !pad.start(padError)) padError = L"入力方式を開始できません: " + padError;
+        if (padOnReading && !pad.running() && !pad.start(padError)) padError = ui::tr(L"入力方式を開始できません: ") + padError;
         menu = realgame::Menu::None, presser = realgame::MenuPresser{};
         picker = {}, characterCursor = {};
         keyboardSeat2 = {};
@@ -928,9 +961,10 @@ struct RealGameMode {
                   std::to_string(layout.baseHeight) + "\n";
         header += "lag " + std::to_string(lag) + " to begin with, the press " + PRESS_RECORD_NAMES[pressButton] + "\n";
         header += "each line: the frame of the clock (1/60 s), then what happened\n";
-        if (DEBUG_PARTS && !record.open(folder / L"realgame" / stamp, header)) recordError = L"記録を作成できませんでした（" + (folder / L"realgame").wstring() + L"）";
+        if (DEBUG_PARTS && !record.open(folder / L"realgame" / stamp, header))
+            recordError = ui::tr(L"記録を作成できませんでした（") + (folder / L"realgame").wstring() + ui::tr(L"）");
         if(record.isOpen() && !juraic::inputdiag::trace.open(folder / L"realgame" / stamp / L"input-diagnostics.tsv",&RealGameMode::clockTime))
-            recordError=L"診断ログを作成できません（AI の操作は続けます）";
+            recordError=ui::tr(L"診断ログを作成できません（AI の操作は続けます）");
         if (DEBUG_PARTS && record.isOpen()) film.open(record.folder() / L"film"), topFilm.open(record.folder() / L"film");
         notes.clear();
 #if JURAIC_REALGAME_MEMORY

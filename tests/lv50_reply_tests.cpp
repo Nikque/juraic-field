@@ -455,6 +455,539 @@ static void sameReading(Dice& dice) {
     }
 }
 
+// The tree's share of a guide that reads by a thread of its own: it asks again when there is something new. False: no answer within 20 seconds.
+static bool untilMixed(beam::Guide& guide, const View& v, uint32_t open, float (&g)[PLACEMENTS]) {
+    guide.mix(v, open, g);
+    for (int k = 0; k < 200000 && guide.late(); ++k) {
+        if (guide.fresher() || !guide.busy()) guide.mix(v, open, g);
+        else std::this_thread::sleep_for(std::chrono::microseconds(100));
+    }
+    return guide.state() == beam::Guide::Mixed;
+}
+
+// A guide that reads by a thread of its own, held where a reading begins until it is let go.
+struct HeldGuide {
+    beam::Guide guide;
+    explicit HeldGuide(const beam::Mix& mix) : guide(mix) {
+        guide.begins = [this] {
+            ++begun;
+            for (int had = let; had < begun; had = let) let.wait(had);
+        };
+    }
+    ~HeldGuide() { go(1 << 20); }
+    void go(int more = 1) { let += more, let.notify_all(); }
+    bool begins(int n) const { // the nth reading has begun
+        for (int k = 0; k < 20000 && begun < n; ++k) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        return begun == n;
+    }
+    std::atomic<int> begun{0}, let{0};
+};
+
+// A position with the shares of a reading that is waited for.
+struct Asked {
+    Position p;
+    uint32_t open = 0;
+    float right[PLACEMENTS]{};
+    bool same(const float (&g)[PLACEMENTS]) const { return !std::memcmp(right, g, sizeof g); }
+};
+static std::unique_ptr<Asked> asked(Dice& dice, beam::Guide& still) {
+    auto a = std::make_unique<Asked>();
+    do {
+        while (!makePosition(a->p, dice, dice.chance(50) ? Kind::Heavy : Kind::Any)) {}
+        a->open = legalPlacements(a->p.view.pub.player[a->p.view.seat].field);
+        std::fill_n(a->right, PLACEMENTS, 0.0f), still.mix(a->p.view, a->open, a->right);
+    } while (still.state() != beam::Guide::Mixed);
+    return a;
+}
+
+// The answer the tree waits for is read before that of the pair to come, and mixed in while the other is still read. What was asked for in between and is
+// not wanted any more is not read, and a reading under way that is not wanted any more is left. In whatever order they are asked for, the answers are
+// those of a reading that is waited for.
+static void askedFor(Dice& dice) {
+    beam::Mix mix;
+    mix.answer = 0.5f, mix.known = 2;
+    beam::Guide still(mix);
+    mix.wait = mix.stop = false, mix.part = 0;
+    for (int k = 0; k < 20; ++k) {
+        const auto a = asked(dice, still), b = asked(dice, still), c = asked(dice, still);
+        float g[PLACEMENTS]{}, h[PLACEMENTS]{};
+        HeldGuide held(mix);
+        beam::Guide& guide = held.guide;
+        const auto told = [&] { // (a second look: the answer is taken under a lock)
+            for (int n = 0; n < 20000 && !guide.fresher(); ++n) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            return guide.fresher();
+        };
+        if (k % 2) { // the first is under way as the next are asked for
+            guide.mix(a->p.view, a->open, g);
+            CHECK(held.begins(1) && guide.late() && !guide.fresher());
+            guide.early(c->p.view), guide.early(b->p.view);
+            CHECK(guide.mine.dropped == 1);
+        } else { // the next pair's is under way, and the one behind it is not wanted any more
+            guide.early(a->p.view);
+            CHECK(held.begins(1));
+            guide.early(c->p.view);
+            guide.mix(a->p.view, a->open, g);
+            CHECK(guide.late() && !guide.fresher() && guide.mine.dropped == 1);
+            guide.early(b->p.view);
+        }
+        held.go();
+        CHECK(told() && held.begins(2) && guide.busy());
+        guide.mix(a->p.view, a->open, g);
+        CHECK(guide.state() == beam::Guide::Mixed && !guide.late() && guide.busy() && a->same(g));
+        guide.mix(b->p.view, b->open, h);
+        CHECK(guide.late());
+        held.go();
+        CHECK(told());
+        guide.mix(b->p.view, b->open, h);
+        CHECK(guide.state() == beam::Guide::Mixed && b->same(h) && !guide.busy() && held.begun == 2 && guide.mine.dropped == 1);
+    }
+    mix.stop = true;
+    // A root queued behind a stopped reading is left before the worker can take it.
+    {
+        Dice cases(318);
+        const auto a = asked(cases, still), b = asked(cases, still), c = asked(cases, still);
+        float g[PLACEMENTS]{};
+        HeldGuide held(mix);
+        auto& guide = held.guide;
+        guide.early(a->p.view);
+        CHECK(held.begins(1));
+        guide.mix(b->p.view, b->open, g);
+        guide.leave();
+        guide.early(c->p.view);
+        CHECK(guide.mine.dropped == 1);
+        held.go(3);
+        for (int k = 0; k < 20000 && guide.busy(); ++k) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        guide.mix(c->p.view, c->open, g);
+        CHECK(held.begun == 2 && guide.state() == beam::Guide::Mixed && c->same(g));
+    }
+    const auto mixed = [](HeldGuide& held, const Asked& a) { // let go, the reading begun last is the answer
+        held.go();
+        for (int n = 0; n < 20000 && !held.guide.fresher(); ++n) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        float g[PLACEMENTS]{};
+        held.guide.mix(a.p.view, a.open, g);
+        return held.guide.state() == beam::Guide::Mixed && a.same(g);
+    };
+    for (int k = 0; k < 50; ++k) {
+        const auto a = asked(dice, still), b = asked(dice, still);
+        float g[PLACEMENTS]{};
+        HeldGuide held(mix);
+        beam::Guide& guide = held.guide;
+        if (k >= 40) { // (the root's, but the tree has gone on)
+            guide.mix(a->p.view, a->open, g);
+            CHECK(held.begins(1));
+            guide.leave(), guide.early(b->p.view);
+            held.go();
+            CHECK(held.begins(2) && guide.mine.stopped == 1 && !guide.fresher());
+            guide.mix(b->p.view, b->open, g);
+            CHECK(guide.late() && mixed(held, *b) && !guide.busy());
+            continue;
+        }
+        if (k % 4 == 0) { // (the root's: not for the next pair's)
+            guide.mix(a->p.view, a->open, g);
+            CHECK(held.begins(1));
+            guide.early(b->p.view);
+            CHECK(mixed(held, *a) && guide.mine.stopped == 0 && held.begins(2));
+            guide.mix(b->p.view, b->open, g);
+            CHECK(mixed(held, *b) && guide.mine.stopped == 0);
+            continue;
+        }
+        if (k % 4 == 1) guide.mix(a->p.view, a->open, g);
+        else guide.early(a->p.view);
+        CHECK(held.begins(1));
+        if (k % 4 == 1) guide.mix(b->p.view, b->open, g);
+        else guide.early(b->p.view);
+        if (k % 4 == 3) { // (wanted again before it was left: read anew, without the other)
+            guide.mix(a->p.view, a->open, g);
+            held.go();
+            CHECK(held.begins(2) && mixed(held, *a) && guide.mine.stopped == 1 && guide.mine.dropped == 1 && !guide.busy());
+            continue;
+        }
+        held.go();
+        CHECK(held.begins(2) && guide.mine.stopped == 1);
+        guide.mix(b->p.view, b->open, g);
+        CHECK(guide.late() && mixed(held, *b) && !guide.busy());
+        guide.mix(a->p.view, a->open, g);
+        CHECK(guide.late() && held.begins(3) && mixed(held, *a) && guide.mine.stopped == 1 && guide.mine.failed == 0);
+    }
+    mix.part = 1;
+    beam::Guide guide(mix);
+    for (int k = 0; k < 60; ++k) {
+        const std::unique_ptr<Asked> all[] = {asked(dice, still), asked(dice, still), asked(dice, still)};
+        float g[PLACEMENTS]{};
+        for (int n = dice.below(8); n > 0; --n) {
+            const Asked& a = *all[dice.below(3)];
+            if (dice.chance(50)) guide.early(a.p.view);
+            else guide.mix(a.p.view, a.open, g);
+            std::this_thread::sleep_for(std::chrono::microseconds(dice.below(3000)));
+        }
+        const Asked& last = *all[dice.below(3)];
+        std::fill_n(g, PLACEMENTS, 0.0f);
+        guide.mix(last.p.view, last.open, g);
+        for (int n = 0; n < 20000 && guide.late(); ++n) { // (as the tree does)
+            if (guide.fresher() || !guide.busy()) guide.mix(last.p.view, last.open, g);
+            else std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        CHECK(guide.state() == beam::Guide::Mixed && last.same(g));
+    }
+    CHECK(guide.mine.failed == 0);
+    std::printf("asked for: 60 answers of the last position, %d others left under way, %d not begun\n", int(guide.mine.stopped), int(guide.mine.dropped));
+}
+
+// The samples read so far are told as a reading of that many would tell them, and what is told on the way changes nothing of the answer. The tree takes them
+// while it waits: shares as of those samples, and the part of them that tops the attack drawn to the mean of the placements. A reading left on the way
+// and one that fails leave what they had.
+struct Inside {
+    friend void partly(Inside, Dice&);
+    friend void deadline(Inside, int);
+    friend void thirdPair(Inside, Dice&);
+};
+template<auto reader, auto params> struct InsideTest {
+    friend void partly(Inside, Dice& dice) { run(dice); }
+    friend void deadline(Inside, int index) { runDeadline(index); }
+    static void runDeadline(int index) {
+        Dice dice(82300 + index);
+        for (int attempt = 0; attempt < 30; ++attempt) {
+            const auto p = position(dice);
+            const auto& v = p->view;
+            const unsigned open = legalPlacements(v.pub.player[v.seat].field);
+            View next = v;
+            ++next.pub.player[v.seat].scoring.pool;
+            beam::Mix mix;
+            mix.answer = 0.5f, mix.known = 2, mix.exact = 1;
+            beam::Guide once(mix);
+            (once.*params).beamQueues = 1;
+            float expected[PLACEMENTS]{};
+            once.mix(v, open, expected);
+            mix.wait = false;
+            bool sampled = false;
+            for (bool partial : {true, false}) {
+                mix.part = partial ? 1 : 0;
+                mix.stop = partial;
+                std::atomic<bool> paused{false}, release{false};
+                beam::Guide guide(mix);
+                auto& worker = guide.*reader;
+                const auto share = worker.some;
+                worker.some = [&](const ai::BuildResult& r) {
+                    if (share) share(r);
+                    paused = true;
+                    release.wait(false);
+                };
+                struct Release {
+                    std::atomic<bool>& flag;
+                    ~Release() { flag = true; flag.notify_all(); }
+                } guard{release};
+                float g[PLACEMENTS]{};
+                guide.mix(v, open, g);
+                for (int i = 0; i < 20000 && !paused && guide.busy(); ++i)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                if (!paused && partial && !guide.busy()) break;
+                CHECK(paused);
+                sampled = true;
+                guide.early(next);
+                guide.mix(v, open, g);
+                CHECK(guide.late() && guide.mine.dropped == 0);
+                CHECK(guide.state() == (partial ? beam::Guide::Partly : beam::Guide::Reading));
+                if (partial) CHECK(!std::memcmp(g, expected, sizeof g));
+                std::printf("case %d partial %d missing %d\n", index, int(partial),
+                            int(guide.state() == beam::Guide::Reading));
+                release = true;
+                release.notify_all();
+                for (int i = 0; i < 20000 && guide.busy(); ++i)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                CHECK(!guide.busy() && guide.mine.failed == 0);
+                const auto answers = beam::counts.answer.load();
+                guide.mix(v, open, g);
+                CHECK(guide.state() == beam::Guide::Mixed && !guide.late());
+                guide.mix(next, open, g);
+                CHECK(guide.state() == beam::Guide::Mixed && beam::counts.answer == answers);
+                guide.generation(1);
+                guide.mix(next, open, g);
+                CHECK(guide.state() == beam::Guide::Reading);
+            }
+            if (sampled) return;
+        }
+        CHECK(false);
+    }
+    friend void thirdPair(Inside, Dice& dice) { variants(dice); }
+    static bool equal(const ai::BuildResult& a, const ai::BuildResult& b) {
+        return a.best == b.best && a.told == b.told && a.alive == b.alive && a.depth == b.depth && a.nodes == b.nodes && !std::memcmp(a.each, b.each, sizeof a.each) &&
+               !std::memcmp(a.sum, b.sum, sizeof a.sum) && !std::memcmp(a.points, b.points, sizeof a.points);
+    }
+    static void variants(Dice& dice) {
+        auto p = position(dice);
+        const auto& rules = p->setup.rules;
+        const auto sequence = makeTsumo(rules, 183);
+        for (int first : {0, 1, 91, 125, 127, 130}) {
+            View v = p->view;
+            v.pub.player[v.seat].nextPair = first + 1;
+            v.past = std::min(first, TSUMO_PAIRS);
+            for (int k = 0; k < v.past; ++k) {
+                const Pair x = sequence.pair(k);
+                v.dealt[size_t(k)] = uint8_t(x.axis * 8 + x.child);
+            }
+            for (int k = 0; k < 2; ++k) v.band[k] = sequence.pair(first + k);
+            const auto a = reply::dealsOf(v, v.band, 2, 8, 130);
+            const auto b = reply::dealsOf(v, v.band, 2, 16, 130);
+            for (int q = 0; q < 8; ++q) {
+                int counts[8]{};
+                unsigned head = 0;
+                for (int k = 0; k < TSUMO_PAIRS; ++k) {
+                    const Pair x = k < first + 2 ? sequence.pair(k) : a.at(q, k - first - 2);
+                    if (2 * k < rules.correctedPieces()) head |= (1u << x.axis) | (1u << x.child);
+                    ++counts[x.axis], ++counts[x.child];
+                    const Pair y = a.at(q, k), z = b.at(q, k);
+                    CHECK(y.axis == z.axis && y.child == z.child);
+                    if (k + first + 2 >= TSUMO_PAIRS && k + first + 2 - TSUMO_PAIRS < first + 2) {
+                        const Pair old = sequence.pair(k + first + 2);
+                        CHECK(y.axis == old.axis && y.child == old.child);
+                    }
+                }
+                CHECK(std::popcount(head) <= 3);
+                for (int k = 0; k < 4; ++k) CHECK(counts[rules.palette[size_t(k)]] == 64);
+            }
+        }
+        beam::Mix m;
+        m.answer = 0.5f, m.exact = 1, m.known = 2, m.ahead = true;
+        auto on = m;
+        CHECK(on.set("bdeal", 1) && on.set("bthird", 1) && on.set("btogether", 1));
+        for (int i = 0; i < 8; ++i) {
+            auto pos = position(dice);
+            View v = pos->view;
+            const uint32_t open = legalPlacements(v.pub.player[v.seat].field);
+            float a[PLACEMENTS]{}, b[PLACEMENTS]{};
+            beam::Guide plain(m), changed(on);
+            CHECK(plain.mix(v, open, a) == changed.mix(v, open, b));
+            CHECK(!std::memcmp(a, b, sizeof a) && !std::memcmp(plain.over(), changed.over(), sizeof a));
+            v.aheadCount = 0;
+            ai::Params q = ai::agentParams("lv39ex", ai::Params{});
+            q.beamLastValues = 0;
+            const auto o = reply::outlookOf(v);
+            reply::Beam both;
+            both.deal = both.together = true;
+            const auto read = [&](int samples, int threads) {
+                q.beamQueues = samples;
+                return both.search(v, o.coming + 1, o.struck(), v.band, 2 + i % 2, q, threads);
+            };
+            std::vector<ai::BuildResult> parts;
+            both.some = [&](const auto& x) { parts.push_back(x); };
+            const auto result = read(8, 1);
+            both.some = {};
+            CHECK(equal(result, read(8, 2)));
+            both.separateSamples = true;
+            CHECK(equal(result, read(8, 1)));
+            for (const auto& x : parts) CHECK(equal(x, read(x.told, 1)));
+        }
+        // Compare the answer at the 28 ms decision with and without a published third-pair sample.
+        int partial = 0;
+        for (int attempt = 0; attempt < 30 && partial < 2; ++attempt) {
+            const bool late = partial == 0;
+            const auto pos = position(dice);
+            View v = pos->view;
+            v.aheadCount = 0;
+            v.bandCount = 2;
+            const uint32_t open = legalPlacements(v.pub.player[v.seat].field);
+            auto async = on;
+            async.wait = false;
+            std::atomic<bool> entered{false}, release{false}, publish{!late};
+            std::chrono::steady_clock::time_point arrived;
+            beam::Guide guide(async), ref(on);
+            struct Finish {
+                std::atomic<bool>& flag;
+                std::atomic<bool>& publish;
+                ~Finish() {
+                    publish = true;
+                    publish.notify_all();
+                    flag = true;
+                    flag.notify_all();
+                }
+            } finish{release, publish};
+
+            float first[PLACEMENTS]{}, fallback[PLACEMENTS]{}, expected[PLACEMENTS]{};
+            guide.mix(v, open, first);
+            for (int i = 0; i < 5000 && guide.busy(); ++i)
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            CHECK(!guide.busy());
+            guide.mix(v, open, first);
+            CHECK(guide.state() == beam::Guide::Mixed);
+            const auto give = (guide.*reader).some;
+            guide.begins = [&] { publish.wait(false); };
+            (guide.*reader).some = [&, give](const auto& r) {
+                give(r);
+                if (!entered) arrived = std::chrono::steady_clock::now();
+                entered = true;
+                release.wait(false);
+            };
+            v.bandCount = 3;
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(28);
+            guide.mix(v, open, fallback);
+            if (late) CHECK(guide.state() == beam::Guide::Older && !std::memcmp(first, fallback, sizeof first));
+            std::this_thread::sleep_until(deadline);
+            float now[PLACEMENTS]{};
+            guide.mix(v, open, now);
+            if (late) {
+                CHECK(guide.state() == beam::Guide::Older && !std::memcmp(first, now, sizeof first));
+                publish = true;
+                publish.notify_all();
+                for (int i = 0; i < 5000 && !entered && guide.busy(); ++i)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                if (!entered) continue;
+                std::fill_n(now, PLACEMENTS, 0.f);
+                guide.mix(v, open, now);
+            } else if (!entered || arrived >= deadline) continue;
+            (ref.*params).beamQueues = 1;
+            ref.mix(v, open, expected);
+            if (!std::memcmp(first, expected, sizeof first)) continue;
+            CHECK(guide.state() == beam::Guide::Partly && !std::memcmp(now, expected, sizeof now));
+            std::printf("third sample at %lld us, decision at 28000 us, used %d pairs\n",
+                        static_cast<long long>(std::chrono::duration_cast<std::chrono::microseconds>(
+                            arrived - deadline).count()) + 28000, late ? 2 : 3);
+            ++partial;
+        }
+        CHECK(partial == 2);
+    }
+    static constexpr int SAMPLES = 8;
+    static void run(Dice& dice) {
+        ai::Params q = ai::agentParams("lv39ex", ai::Params{});
+        q.beamLastValues = 0;
+        Dice other(10203);
+        variants(other);
+        int steps = 0, differ = 0, lifted = 0;
+        bool checkedStart = false;
+        for (int k = 0; k < 30; ++k) {
+            const auto p = position(dice);
+            const View& v = p->view;
+            const auto o = reply::outlookOf(v);
+            reply::Beam plain, telling;
+            std::vector<ai::BuildResult> told;
+            telling.some = [&](const ai::BuildResult& r) { told.push_back(r); };
+            const auto read = [&](reply::Beam& beam, int samples, int threads) {
+                q.beamQueues = samples;
+                return beam.search(v, o.coming + 1, o.struck(), v.band, 2, q, threads);
+            };
+            const ai::BuildResult right = read(plain, SAMPLES, 1), r = read(telling, SAMPLES, 1);
+            CHECK(equal(right, r) && equal(right, read(telling, SAMPLES, 2)) && plain.deeper == telling.deeper && plain.wider == telling.wider && plain.most == telling.most);
+            CHECK(told.empty() || told.size() == SAMPLES - 1); // (none where no sample differs from the others)
+            for (size_t n = 0; n < told.size(); ++n, ++steps) {
+                CHECK(equal(told[n], read(plain, int(n) + 1, 1)));
+                differ += told[n].best != right.best;
+            }
+            if (!checkedStart && !told.empty()) {
+                checkedStart = true;
+                telling.firstSample = 3;
+                told.clear();
+                CHECK(equal(right, read(telling, SAMPLES, 1)));
+                CHECK(told.size() == SAMPLES - 3 && told.front().told == 3);
+            }
+        }
+        CHECK(checkedStart);
+        beam::Mix mix;
+        mix.answer = 0.5f, mix.known = 2, mix.exact = 1;
+        beam::Mix here = mix;
+        here.wait = false;
+        int stopped = 0, failed = 0;
+        for (int k = 0; k < 40; ++k) {
+            here.part = k % 4 == 3 ? 3 : 1;
+            std::atomic<int> read{0}, let{0};
+            std::atomic<bool> breaks{false};
+            beam::Guide guide(here), still(mix);
+            struct Open { // (let go at the end)
+                std::atomic<int>& let;
+                ~Open() { let = 1 << 20, let.notify_all(); }
+            } open{let};
+            CHECK((guide.*reader).firstSample == here.part);
+            (guide.*reader).firstSample = 1; // Also exercise the receiver with earlier samples.
+            const auto share = (guide.*reader).some;
+            (guide.*reader).some = [&](const ai::BuildResult& r) {
+                share(r), ++read;
+                for (int had = let; had < read; had = let) let.wait(had);
+                if (breaks) throw std::bad_alloc();
+            };
+            const auto reached = [&](int n) { // that many samples are told (or the reading is over)
+                for (int i = 0; i < 20000 && read < n && guide.busy(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                return read >= n;
+            };
+            const auto p = position(dice);
+            const View& v = p->view;
+            const uint32_t can = legalPlacements(v.pub.player[v.seat].field);
+            float g[PLACEMENTS]{};
+            guide.mix(v, can, g);
+            if (!reached(1)) { --k; continue; } // (no sample differs)
+            const auto look = [&](int samples) { // what is told now is of that many
+                float right[PLACEMENTS]{}, over[PLACEMENTS]{}, mean = 0;
+                (still.*params).beamQueues = samples;
+                beam::Guide once(mix);
+                (once.*params).beamQueues = samples;
+                const float share = once.mix(v, can, right);
+                std::copy_n(once.over(), PLACEMENTS, over);
+                std::fill_n(g, PLACEMENTS, 0.0f);
+                CHECK(guide.mix(v, can, g) == share && !std::memcmp(g, right, sizeof g));
+                if (samples == SAMPLES) return !std::memcmp(guide.over(), over, sizeof over);
+                const float most = *std::max_element(over, over + PLACEMENTS);
+                for (int id = 0; id < PLACEMENTS; ++id) {
+                    const float n = over[id] * float(samples), now = guide.over()[id] * float(samples + 1);
+                    CHECK(now >= n - 1e-4f && now <= n + most + 1e-4f); // (the mean of the placements, as one sample more)
+                    mean = std::max(mean, now - n), lifted += now > n + 1e-4f;
+                }
+                for (int id = 0; id < PLACEMENTS; ++id) { // (the same for all that may be made)
+                    const float more = guide.over()[id] * float(samples + 1) - over[id] * float(samples);
+                    CHECK(std::fabs(more - mean) < 1e-4f || std::fabs(more) < 1e-4f);
+                }
+                return true;
+            };
+            if (here.part == 3) { // (not before the third)
+                CHECK(!guide.fresher() && guide.state() == beam::Guide::Reading);
+                let = 2, let.notify_all();
+                CHECK(reached(3) && guide.fresher() && look(3) && guide.state() == beam::Guide::Partly && guide.late());
+            } else {
+                CHECK(guide.fresher() && look(1) && guide.state() == beam::Guide::Partly && guide.late() && !guide.fresher());
+                let = 1, let.notify_all();
+                CHECK(reached(2) && guide.fresher() && look(2) && guide.late() && guide.busy());
+            }
+            if (k % 4 == 1) { // another is asked for: this one is left, and found again as far as it was read
+                const auto other = position(dice);
+                const View& w = other->view;
+                guide.mix(w, legalPlacements(w.pub.player[w.seat].field), g);
+                let = 1 << 20, let.notify_all();
+                for (int i = 0; i < 20000 && guide.busy(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                CHECK(guide.mine.stopped == 1 && guide.mine.failed == 0);
+                ++stopped;
+                guide.mix(v, can, g);
+                CHECK(guide.late());
+            } else if (k % 4 == 2) { // no memory on the way
+                breaks = true, let = 1 << 20, let.notify_all();
+                for (int i = 0; i < 20000 && guide.busy(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                CHECK(guide.mine.failed == 1 && guide.fresher() && look(2) && guide.state() == beam::Guide::Partly && !guide.late() && !guide.fresher() && !guide.busy());
+                CHECK(look(2) && !guide.late() && !guide.busy());
+                ++failed;
+                continue;
+            } else let = 1 << 20, let.notify_all();
+            for (int i = 0; i < 20000 && guide.busy(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            CHECK(guide.fresher() && look(SAMPLES) && guide.state() == beam::Guide::Mixed && !guide.late() && !guide.fresher());
+            CHECK(guide.mine.arrived == 1 && guide.mine.parts > 0);
+        }
+        here.part = 0;
+        beam::Guide whole(here);
+        CHECK(!(whole.*reader).some);
+        std::printf("told on the way: %d answers of some samples, %d of them with another best placement, %d drawn to the mean; %d readings left, %d failed\n",
+                    steps, differ, lifted, stopped, failed);
+        CHECK(steps > 0 && differ > 0 && lifted > 0 && stopped > 0 && failed > 0);
+    }
+    static std::unique_ptr<Position> position(Dice& dice) { // one that a guide answers
+        for (;;) {
+            auto p = std::make_unique<Position>();
+            if (!makePosition(*p, dice, Kind::Any)) continue;
+            beam::Mix mix;
+            mix.answer = 0.5f, mix.known = 2, mix.exact = 1;
+            beam::Guide guide(mix);
+            (guide.*params).beamQueues = 1;
+            float g[PLACEMENTS]{};
+            guide.mix(p->view, legalPlacements(p->view.pub.player[p->view.seat].field), g);
+            if (guide.state() == beam::Guide::Mixed) return p;
+        }
+    }
+};
+template struct InsideTest<&beam::Guide::reply_, &beam::Guide::params_>;
+
 // With the pairs beyond the window known, the reading goes on after its first answer: never a placement for the worse, the tree is
 // told only of what is new, and it ends when the tree rests. Without those pairs, nothing goes on.
 struct Transfer { friend void checkTransfer(Transfer); };
@@ -479,6 +1012,14 @@ template<class Job, auto hand, auto turn, auto next, auto reader, auto asked> st
 };
 template struct TransferTest<beam::Guide::Job, &beam::Guide::handOver, &beam::Guide::turn_, &beam::Guide::next_, &beam::Guide::reply_, &beam::Guide::asked_>;
 
+// Nothing a further reading finds could change what the tree is told.
+struct Settled {};
+bool settledAnswer(Settled, beam::Guide&, const View&);
+template <auto last, auto whole, auto lookAt> struct SettledTest {
+    friend bool settledAnswer(Settled, beam::Guide& g, const View& v) { return (*whole)(g.*last, (g.*lookAt)(v)); }
+};
+template struct SettledTest<&beam::Guide::last_, &beam::Guide::whole, &beam::Guide::lookAt>;
+
 static void goingOn(Dice& dice) {
     checkTransfer(Transfer{});
     reply::Kept previous(8);
@@ -498,7 +1039,7 @@ static void goingOn(Dice& dice) {
         for (int k = 0; k < millis && !done(); ++k) std::this_thread::sleep_for(std::chrono::milliseconds(1));
         return done();
     };
-    int better = 0, told = 0;
+    int better = 0, told = 0, resumed = 0;
     for (int done = 0; done < 30;) {
         Position p;
         if (!makePosition(p, dice, done % 2 ? Kind::Any : Kind::Under)) continue;
@@ -537,19 +1078,111 @@ static void goingOn(Dice& dice) {
                 better += guide.over()[id] > over[id], over[id] = guide.over()[id];
             }
         }
+        const int64_t begun = guide.mine.further; // (none where the first reading had left nothing to read)
         guide.rest();
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
         guide.mix(v, open, g);
-        const int64_t micros = guide.mine.furtherMicros;
-        std::this_thread::sleep_for(std::chrono::milliseconds(5));
-        CHECK(!guide.fresher() && guide.mine.furtherMicros == micros);
+        for (int id = 0; id < PLACEMENTS; ++id) CHECK(guide.over()[id] >= over[id]);
+        if (begun > asked && guide.mine.reached == reached && !settledAnswer(Settled{}, guide, v)) {
+            ++resumed;
+            CHECK(wait(20000, [&] { return guide.mine.further > begun; }));
+            guide.mix(v, open, g);
+            for (int id = 0; id < PLACEMENTS; ++id) CHECK(guide.over()[id] >= over[id]);
+        }
     }
-    std::printf("reading on: %d positions, %d new answers, %d placements that now top the attack in more samples\n", int(guide.mine.further), told, better);
-    CHECK(told > 0 && better > 0 && guide.mine.cut == 0);
+    std::printf("reading on: %d positions, %d taken up again, %d new answers, %d placements that now top the attack in more samples\n", int(guide.mine.further), resumed, told, better);
+    CHECK(told > 0 && better > 0 && resumed > 0 && guide.mine.cut == 0);
 }
 
+static void wantedAgain(Dice& dice) {
+    beam::Mix mix;
+    mix.answer = 0.5f, mix.known = 2, mix.ahead = true, mix.exact = 1, mix.wait = false, mix.more = true;
+    int again = 0;
+    for (int tries = 0; again < 20 && tries < 3000; ++tries) {
+        Position p;
+        if (!makePosition(p, dice)) continue;
+        p.world.known = int(p.pairs.size());
+        const View v = view(p.world, p.view.seat);
+        View next = v;
+        ++next.pub.player[v.seat].scoring.pool;
+        const uint32_t open = legalPlacements(v.pub.player[v.seat].field);
+        float g[PLACEMENTS]{};
+        HeldGuide held(mix);
+        beam::Guide& guide = held.guide;
+        guide.further();
+        guide.mix(v, open, g);
+        if (guide.state() != beam::Guide::Reading) continue;
+        ++again;
+        const auto wait = [](const auto& done) {
+            for (int k = 0; k < 20000 && !done(); ++k) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            return done();
+        };
+        CHECK(held.begins(1));
+        guide.early(next), guide.mix(v, open, g);
+        CHECK(guide.late() && guide.mine.dropped == 0);
+        guide.leave();
+        guide.mix(v, open, g);
+        CHECK(guide.late() && guide.mine.dropped == 1);
+        held.go();
+        CHECK(wait([&] { return !guide.busy(); }) && held.begun == 1);
+        guide.mix(v, open, g);
+        CHECK(guide.state() == beam::Guide::Mixed && !guide.late());
+        CHECK(wait([&] { return guide.mine.further + guide.mine.reached > 0; })); // (or there is nothing left to read)
+    }
+    CHECK(again == 20);
+}
+
+// Asked for again while it is read, after another position: the other one is not read, and the answer is taken, and read on, as soon as it is there.
+struct Again { friend void checkAgain(Again, Dice& dice); };
+template <auto lock, auto busy, auto want> struct AgainTest {
+    friend void checkAgain(Again, Dice& dice) { run(dice); }
+    static void run(Dice& dice) {
+        beam::Mix mix;
+        mix.answer = 0.5f, mix.known = 2, mix.ahead = true, mix.exact = 1, mix.wait = false, mix.more = true;
+        mix.stop = false; // (one that is left at once is read from its start: askedFor)
+        beam::Guide guide(mix);
+        guide.further();
+        const auto wait = [](const auto& done) {
+            for (int k = 0; k < 20000 && !done(); ++k) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            return done();
+        };
+        const auto reads = [&](bool alone) {
+            std::lock_guard<std::mutex> g(guide.*lock);
+            return guide.*busy && !(alone && ((guide.*want)[0] || (guide.*want)[1]));
+        };
+        int again = 0;
+        for (int tries = 0; again < 20 && tries < 3000; ++tries) {
+            Position p;
+            if (!makePosition(p, dice)) continue;
+            p.world.known = int(p.pairs.size());
+            const View v = view(p.world, p.view.seat);
+            View other = v;
+            ++other.pub.player[v.seat].scoring.pool;
+            const uint32_t open = legalPlacements(v.pub.player[v.seat].field);
+            float g[PLACEMENTS]{};
+            const int64_t read = beam::counts.answer;
+            guide.mix(v, open, g);
+            if (guide.state() != beam::Guide::Reading) continue;
+            while (guide.busy() && !reads(false)) {}
+            guide.mix(other, open, g), guide.mix(v, open, g);
+            const bool under = guide.late() && reads(true) && beam::counts.answer == read; // (not if it was read by then)
+            CHECK(wait([&] { return !guide.busy(); }));
+            if (!under) continue;
+            ++again;
+            CHECK(beam::counts.answer == read + 1);
+            guide.mix(v, open, g);
+            CHECK(guide.state() == beam::Guide::Mixed && !guide.late());
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        std::printf("asked for again: %d positions, %d read on\n", again, int(guide.mine.further));
+        CHECK(again == 20 && guide.mine.dropped >= again && guide.mine.further > 0);
+    }
+};
+template struct AgainTest<&beam::Guide::lock_, &beam::Guide::busy_, &beam::Guide::want_>;
+
 // The boards a wide reading was left with, kept by a narrow one a pair later: it finds no less than the wide one had behind the
-// placement made since. Without them it does.
+// placement made since, unless that is fired by the placement to make now and the player chokes as it ends (that counts for nothing).
+// Without them it finds less.
 static void carriedOn(Dice& dice) {
     ai::Params wide = ai::agentParams("lv39ex", ai::Params{});
     wide.beamWidth = 200, wide.beamDepth = 30, wide.beamQueues = 1, wide.beamLastValues = 0;
@@ -584,7 +1217,18 @@ static void carriedOn(Dice& dice) {
         ++compared;
         reply::Beam with, without;
         with.held = &kept;
-        CHECK(most(with.search(u, need, n.struck(), u.ahead, u.aheadCount, narrow)) >= a.each[0][a.best]);
+        if (most(with.search(u, need, n.struck(), u.ahead, u.aheadCount, narrow)) < a.each[0][a.best]) {
+            uint32_t dies = 0;
+            reply::losing(u, u.ahead[0], 1, &dies);
+            bool fires = false;
+            for (; dies; dies &= dies - 1) {
+                GameField g = u.pub.player[me].field;
+                place(g, placement(std::countr_zero(dies)), u.ahead[0]);
+                Wave wave;
+                fires = fires || stepWave(g.f, wave, false);
+            }
+            CHECK(fires);
+        }
         less += most(without.search(u, need, n.struck(), u.ahead, u.aheadCount, narrow)) < a.each[0][a.best];
     }
     std::printf("a pair later: %d of 40 find less without the boards kept\n", less);
@@ -793,7 +1437,87 @@ static void poolStopMismatch() {
     CHECK(b.each[0][firstId] == a.each[0][firstId]);
 }
 
+// Enumerate second moves independently, including shots on the first move.
+struct Selection { friend void verifyWins(Selection); };
+template<class Sample, auto choose, auto need> struct WinTest {
+    friend void verifyWins(Selection) { run(); }
+    static void run() {
+        reply::Beam beam;
+        beam.*need = 10;
+        std::vector<Sample> samples(8);
+        int expected[PLACEMENTS]{};
+        for (auto& sample : samples) sample.paths.resize(PLACEMENTS + 1);
+        for (int id = 0; id < PLACEMENTS; ++id) {
+            for (int k = 0; k <= PLACEMENTS; ++k) {
+                int wins = 0;
+                for (int q = 0; q < 8; ++q) {
+                    auto& paths = samples[q].paths;
+                    auto& row = paths[k];
+                    row.best[id] = (id * 7 + k * 13 + q * (k + 3)) % 19;
+                    if (row.best[id]) row.active |= 1u << id;
+                    wins += std::max(paths[0].best[id], row.best[id]) >= 10;
+                }
+                expected[id] = std::max(expected[id], wins);
+            }
+        }
+        (beam.*choose)(samples, 8);
+        for (int id = 0; id < PLACEMENTS; ++id) {
+            int wins = 0;
+            for (const auto& sample : samples) wins += sample.best[id] >= 10;
+            CHECK(wins == expected[id]);
+        }
+    }
+};
+template struct WinTest<reply::Beam::Told, &reply::Beam::choose, &reply::Beam::need_>;
+
+// The first reading and the one that goes on share the values of their boards: the same answers as with values of its own. Those of
+// other settings are of no use, and none are held while the tree rests.
+struct SharedBoards { friend void compareBoards(SharedBoards); };
+template<auto first, auto next, auto bank> struct BoardTest {
+    friend void compareBoards(SharedBoards) { BoardTest::compare(); }
+    static void compare() {
+        beam::Guide guide(beam::Mix{});
+        auto& a = guide.*first;
+        auto& b = guide.*next;
+        auto& store = a.*bank;
+        CHECK(store == b.*bank);
+        Dice dice;
+        auto params = ai::agentParams("lv39ex", ai::Params{});
+        params.beamDepth = 6, params.beamQueues = 2, params.beamWidth = 32, params.beamLastValues = 0;
+        for (int i = 0; i < 12; ++i) {
+            Position p;
+            while (!makePosition(p, dice)) {}
+            p.world.known = int(p.pairs.size()), p.world.beyond = true;
+            const View v = view(p.world, p.view.seat);
+            CHECK(v.aheadCount >= 4);
+            const auto o = reply::outlookOf(v);
+            const auto run = [&](reply::Beam& beam) {
+                return beam.search(v, o.coming + 1, o.struck(), v.ahead, v.aheadCount, params);
+            };
+            params.evChain = -params.evChain;
+            run(a);
+            params.evChain = -params.evChain;
+            params.beamWidth = 16;
+            run(a);
+            params.beamWidth = 32;
+            reply::Beam cold;
+            const auto x = run(b), y = run(cold);
+            CHECK(x.best == y.best && x.alive == y.alive && x.nodes == y.nodes && x.told == y.told && x.depth == y.depth);
+            CHECK(!std::memcmp(x.each, y.each, sizeof x.each) && !std::memcmp(x.sum, y.sum, sizeof x.sum) && !std::memcmp(x.points, y.points, sizeof x.points));
+            CHECK(b.wider == cold.wider && b.deeper == cold.deeper && b.most == cold.most);
+            std::weak_ptr<reply::Values> used = store->open(v.setup->rules, v.setup->timing, params);
+            guide.rest();
+            CHECK(used.expired());
+        }
+    }
+};
+template struct BoardTest<&beam::Guide::reply_, &beam::Guide::deep_, &reply::Beam::values_>;
+
 int main(int argc, char** argv) {
+    if (argc == 3 && std::string(argv[1]) == "--deadline") {
+        deadline(Inside{}, std::stoi(argv[2]));
+        return failures ? 1 : 0;
+    }
     const std::filesystem::path folder = argc > 1 ? argv[1] : "lv50";
     WayTable::Header head{};
     std::ifstream file(folder / "ways.bin", std::ios::binary);
@@ -804,6 +1528,13 @@ int main(int argc, char** argv) {
     file.close();
     std::string error;
     if (!loadWays(folder, error)) return std::printf("FAILED: %s\n", error.c_str()), 1;
+    if (argc == 3 && std::string(argv[2]) == "third") {
+        Dice dice(10203);
+        thirdPair(Inside{}, dice);
+        return failures ? 1 : 0;
+    }
+    verifyWins(Selection{});
+    compareBoards(SharedBoards{});
     poolStopMismatch();
     railOrders();
     railLosing();
@@ -822,11 +1553,17 @@ int main(int argc, char** argv) {
         answers(other, 3, 1, Kind::Steps);
     }
     sameReading(dice);
+    Dice own(77); // (how many it draws is up to the threads)
+    checkAgain(Again{}, own);
+    askedFor(dice);
+    partly(Inside{}, dice);
     lines(dice, 12000, Kind::Late);
     arrivals(dice, 7, 60);
     answers(dice, 2, 100, Kind::High, reply::SAMPLES);
     shares(dice, 15);
     goingOn(dice);
+    Dice repeated(77);
+    wantedAgain(repeated);
     carriedOn(dice);
     std::printf(failures ? "%d FAILED\n" : "all passed\n", failures);
     return failures ? 1 : 0;

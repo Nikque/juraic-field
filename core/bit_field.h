@@ -55,7 +55,11 @@ inline uint64_t pdep64(uint64_t v, uint64_t m) { return _pdep_u64(v, m); }
 __attribute__((target("bmi2"))) inline uint64_t pext64(uint64_t v, uint64_t m) { return _pext_u64(v, m); }
 __attribute__((target("bmi2"))) inline uint64_t pdep64(uint64_t v, uint64_t m) { return _pdep_u64(v, m); }
 #endif
+#ifdef JURAIC_WIDE
+constexpr bool fastPext = true; // (on every processor with these instructions)
+#else
 inline bool fastPext = detectFastPext();
+#endif
 #else
 inline bool fastPext = false;
 inline uint64_t pext64(uint64_t, uint64_t) { return 0; }
@@ -64,7 +68,9 @@ inline uint64_t pdep64(uint64_t, uint64_t) { return 0; }
 // The number of bits set. A processor on which PEXT is fast has an instruction for it, which is
 // then used as it is. (The library's own function asks on every call whether the processor has
 // one and carries a way without it: in the middle of the AI's search that is most of its code.)
-#if defined(_MSC_VER) && JURAIC_SSE
+#ifdef JURAIC_WIDE
+inline int countBits(uint64_t v) { return ones(v); }
+#elif defined(_MSC_VER) && JURAIC_SSE
 inline int countBitsFast(uint64_t v) { return int(__popcnt64(v)); } // only where fastPext is true
 __declspec(noinline) inline int countBitsAnywhere(uint64_t v) { return std::popcount(v); }
 inline int countBits(uint64_t v) { return fastPext ? countBitsFast(v) : countBitsAnywhere(v); }
@@ -89,15 +95,19 @@ struct Links {
 struct BitField {
     std::array<FieldBits, 3> plane;
 
-    FieldBits occupied() const { return plane[0] | plane[1] | plane[2]; }
+    FieldBits occupied() const { return inAny(plane[0], plane[1], plane[2]); }
     FieldBits colorMask(Cell code) const {
         FieldBits m = code & 1 ? plane[0] : occupied().without(plane[0]);
         m = code & 2 ? m & plane[1] : m.without(plane[1]);
         return code & 4 ? m & plane[2] : m.without(plane[2]);
     }
     // Colours 1..5 (codes 6 and 7 have both upper planes set).
+#if defined(JURAIC_WIDE) && !defined(JURAIC_WIDE2)
+    FieldBits normal() const { return ofThree<0x76>(plane[0], plane[1], plane[2]); }
+#else
     FieldBits normal() const { return occupied().without(plane[1] & plane[2]); }
-    FieldBits garbage() const { return (plane[1] & plane[2]).without(plane[0]); }
+#endif
+    FieldBits garbage() const { return inBothWithout(plane[1], plane[2], plane[0]); }
 
     Cell get(int x, int y) const {
         return Cell(int(plane[0].get(x, y)) | int(plane[1].get(x, y)) << 1 | int(plane[2].get(x, y)) << 2);
@@ -125,10 +135,10 @@ struct BitField {
     Links links() const {
         const FieldBits n = normal() & MASK_12;
         Links k;
-        k.u = (n & n.down()).without((plane[0] ^ plane[0].down()) | (plane[1] ^ plane[1].down()) |
-                                     (plane[2] ^ plane[2].down()));
-        k.r = (n & n.left()).without((plane[0] ^ plane[0].left()) | (plane[1] ^ plane[1].left()) |
-                                     (plane[2] ^ plane[2].left()));
+        k.u = inBothWithout(n, n.down(), orDiffer(orDiffer(plane[0] ^ plane[0].down(), plane[1], plane[1].down()),
+                                                  plane[2], plane[2].down()));
+        k.r = inBothWithout(n, n.left(), orDiffer(orDiffer(plane[0] ^ plane[0].left(), plane[1], plane[1].left()),
+                                                  plane[2], plane[2].left()));
         k.d = k.u.up();
         k.l = k.r.right();
         return k;
@@ -141,8 +151,8 @@ struct BitField {
     struct Seeds { FieldBits three, pairU, pairR; };
     static Seeds seeds(const Links& k) {
         const FieldBits udAnd = k.u & k.d, lrAnd = k.l & k.r, udOr = k.u | k.d, lrOr = k.l | k.r;
-        const FieldBits two = udAnd | lrAnd | (udOr & lrOr);
-        return {(udAnd & lrOr) | (lrAnd & udOr), two & k.u & two.down(), two & k.r & two.left()};
+        const FieldBits two = orBoth(udAnd | lrAnd, udOr, lrOr);
+        return {orBoth(udAnd & lrOr, lrAnd, udOr), inAll(two, k.u, two.down()), inAll(two, k.r, two.left())};
     }
     // Is there any group of four or more? No flood fill.
     bool hasClear() const {
@@ -161,7 +171,7 @@ struct BitField {
     static int cells(FieldBits b) { return detail::countBits(b.low()) + detail::countBits(b.high()); }
     // Garbage pieces (visible rows only) touching the given cleared cells.
     FieldBits garbageNextTo(FieldBits cleared) const {
-        return garbage() & MASK_12 & (cleared.up() | cleared.down() | cleared.left() | cleared.right());
+        return inAll(garbage(), MASK_12, inAny(cleared.up(), cleared.down(), cleared.left() | cleared.right()));
     }
 
     void erase(FieldBits cells) {
@@ -282,9 +292,9 @@ inline bool findWave(const BitField& f, Wave& w, bool details = true) {
     const Links k = f.links();
     const BitField::Seeds s = BitField::seeds(k);
     if ((s.three | s.pairU | s.pairR).empty()) return false;
-    const FieldBits seed = s.three | s.pairU | s.pairU.up() | s.pairR | s.pairR.right();
+    const FieldBits seed = inAny(inAny(s.three, s.pairU, s.pairU.up()), s.pairR, s.pairR.right());
     w = {};
-    w.cleared = seed | (seed & k.u).up() | (seed & k.d).down() | (seed & k.r).right() | (seed & k.l).left();
+    w.cleared = inAny(inAny(seed, (seed & k.u).up(), (seed & k.d).down()), (seed & k.r).right(), (seed & k.l).left());
     if constexpr (Garbage) w.garbage = f.garbageNextTo(w.cleared);
     w.pieces = BitField::cells(w.cleared);
     if (!details) return true;
@@ -313,7 +323,7 @@ inline bool findWave(const BitField& f, Wave& w, bool details = true) {
             rest.columns(c);
             int x = 0;
             while (!c[x]) ++x;
-            const FieldBits g = BitField::group(FieldBits::cell(x, std::countr_zero(unsigned(c[x]))), k);
+            const FieldBits g = BitField::group(FieldBits::cell(x, detail::lowest(unsigned(c[x]))), k);
             ++w.groups;
             w.groupBonus += groupBonus(BitField::cells(g));
             rest = rest.without(g);

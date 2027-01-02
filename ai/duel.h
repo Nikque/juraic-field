@@ -35,6 +35,7 @@
 // on the other cases begin. With tallPaths the frame of the lock is then
 // taken from the buttons InputPlanner finds.
 #include "input.h"
+#include "way_bound.h"
 #include "observe.h"
 #include "route_table.h"
 #include <chrono>
@@ -83,19 +84,48 @@ struct SpawnInput {
     int frames = 0, soft = 0, rested = 0;
 };
 
+inline SpawnInput placementInput(InputPlanner& planner, InputPath& path, const GameField& field, PairControl pair,
+                                 Placement target, const Timing& timing, int speed, bool rest) {
+    int frames = 0;
+    if (!planner.trace(field, pair, target, timing, speed, path, -1, &frames, &pair)) return {};
+    if (!frames) {
+        frames = path.frames();
+        if (rest) for (const uint8_t b : path.buttons) stepPair(pair, field, b, timing, speed);
+    }
+    return {frames, path.softDropRows, rest ? restedFrames(pair, timing) : 0};
+}
+
 inline SpawnInput heldPlacementInput(const GameField& field, PairControl pair, Placement target, const Timing& timing, int speed) {
     static thread_local InputPlanner planner;
     static thread_local InputPath path;
-    if (!planner.plan(field, pair, target, timing, speed, path)) return {};
+    if (!planner.trace(field, pair, target, timing, speed, path)) return {};
     for (const uint8_t b : path.buttons) stepPair(pair, field, b, timing, speed);
     return {path.frames(), path.softDropRows, restedFrames(pair, timing)};
+}
+
+inline SpawnInput delayedInput(const GameField& field, PairControl& pose, Placement target, const Timing& timing,
+                               int speed, int& delay) {
+    SpawnInput result;
+    const int requested = delay;
+    delay = 0;
+    for (; delay < requested; ++delay) {
+        auto next = pose;
+        stepPair(next, field, 0, timing, speed);
+        if (next.locked) break;
+        const auto path = heldPlacementInput(field, next, target, timing, speed);
+        if (!path.frames) break;
+        pose = next;
+        result = path;
+    }
+    return result;
 }
 
 inline SpawnInput tallSpawnInput(const GameField& field, Placement target, const Timing& timing, int speed) {
     // (a table of these ways, when one is loaded for this clock and speed: ai/route_table.h)
     if (const route::Table* table = route::tableFor(route::Kind::Straight, timing, speed)) {
         route::Value v;
-        const bool held = table->find(field, placementId(target), v) && route::takenStraight(v, timing);
+        const bool held = table->find(field, placementId(target), v) &&
+                          (table->expanded() || route::takenStraight(v, timing));
         route::counted(held);
         if (held) {
             if (!route::checking()) return {v.a, v.b, v.c};
@@ -109,6 +139,7 @@ inline SpawnInput tallSpawnInput(const GameField& field, Placement target, const
 
 struct FastestWay {
     int end = 0, lock = 0, soft = 0;
+    bool fromTable = false;
 };
 
 // Route inputs depend on occupied cells and the state of the pair. Their
@@ -197,14 +228,14 @@ inline FastestWay searchFastestEnd(const GameField& field, const PairControl& fr
                                    int speed, int limit) {
     static thread_local InputPlanner planner;
     static thread_local InputPath path;
-    if (!planner.plan(field, from, target, timing, speed, path)) return {};
+    if (!planner.trace(field, from, target, timing, speed, path)) return {};
     const int now = FastestSearch::ends(field, from, path.buttons, timing, speed);
     static thread_local FastestSearch search;
     search.maxStates = limit;
     static thread_local std::vector<uint8_t> buttons;
-    int soft = 0, found = 0;
-    if (search.findSooner(field, from, target, timing, speed, now, buttons, soft, found))
-        return {FastestSearch::over(field, from, buttons, timing, speed), int(buttons.size()), soft};
+    int soft = 0, found = 0, played = 0;
+    if (soonerWay(search, field, from, target, timing, speed, now, buttons, soft, found, &played))
+        return {played, int(buttons.size()), soft};
     return {};
 }
 
@@ -215,20 +246,36 @@ using FastestClock = std::chrono::steady_clock;
 inline thread_local FastestClock::time_point fastestReadBy = FastestClock::time_point::max();
 
 inline FastestWay fastestEnd(const GameField& field, const PairControl& from, int64_t, Placement target, const Timing& timing,
-                             int speed, int states = 0) {
+                             int speed, int states = 0, route::BoardIndex* index = nullptr) {
 #ifdef JURAIC_DECISION_METRICS
     FastestRequestMetrics requestMetrics;
 #endif
     const int limit = states > 0 ? std::min(states, FASTEST_READ_STATES) : FASTEST_READ_STATES;
     // (a table of these ways, when one is loaded for this clock, speed and limit and the pair is as it appears:
     //  ai/route_table.h)
-    if (limit == route::FASTEST_LIMIT)
+    route::Value way;
+    if (route::spawnWay(field, from, target, timing, speed, way)) {
+        const auto direct = tallSpawnInput(field, target, timing, speed);
+        const int end = direct.frames + timing.landAfterLock(direct.rested);
+        if (direct.frames && end <= way.a) {
+            if (!timing.landThenLock) return {end, direct.frames, direct.soft, true};
+            return {};
+        }
+        return {way.a, way.b, way.c, true};
+    }
+    if (limit == route::FASTEST_LIMIT && route::tableClock(timing) == route::clockTiming(route::Clock::Default))
         if (const route::Table* table = route::tableFor(route::Kind::Fastest, timing, speed); table && from == spawnPair(timing)) {
             route::Value v;
-            // (a way whose pair lay so long that the game may wait for less after its lock than the table counts is searched:
-            //  the tables have none)
+            // The search compares capped waits. The tree stores the actual end at the game clock's minimum.
+            // A longer wait can change the winner if it delays this route.
             const int least = FastestSearch::leastWait(timing);
-            const bool held = table->find(field, placementId(target), v) && (!v.a || v.a - v.b > least || timing.lockWait == least);
+            bool held = table->find(field, placementId(target), v, index);
+            if (held && table->expanded()) {
+                held = timing.lockWait == table->game.lockWait ||
+                       (timing.lockWait > table->game.lockWait && v.a >= v.b + timing.lockWait);
+            } else if (held) {
+                held = !v.a || v.a - v.b > least || timing.lockWait == least;
+            }
             route::counted(held);
             if (held) {
                 if (!route::checking()) return {v.a, v.b, v.c};
@@ -244,6 +291,7 @@ inline FastestWay fastestEnd(const GameField& field, const PairControl& from, in
     if (route::bigCaches()) {
         // (on the heap: a thread's static storage takes room from its stack on some systems, and this is about 20 MB)
         static thread_local std::unique_ptr<FastestWayCache<4096>> large;
+        if (late && !large) return {};
         if (!large) large = std::make_unique<FastestWayCache<4096>>();
         if (late) return large->find(field, from, target, timing, speed, limit, kept) ? kept : FastestWay{};
         return large->get(field, from, target, timing, speed, limit, compute);
@@ -273,7 +321,7 @@ inline FastestWay fastestBound(const GameField& field, const PairControl& from, 
 inline SpawnInput picturePlacementInput(InputPlanner& planner, const GameField& field, PairControl from,
                                          Placement target, const Timing& timing, int speed) {
     InputPath path;
-    if (!planner.planSure(field, from, target, timing, speed, path) ||
+    if (!planner.traceSure(field, from, target, timing, speed, path) ||
         planner.lostBySkip(field, from, target, timing, speed, path)) return {};
     for (const auto button : path.buttons) stepPair(from, field, button, timing, speed);
     if (!from.locked || placementId(from.placement()) != placementId(target)) return {};
@@ -291,21 +339,32 @@ public:
         for (auto& slot : slots) slot.known = 0;
     }
 
-    SpawnInput get(const GameField& field, Placement target) {
+    // Include all frames actually spent waiting in the cached duration.
+    SpawnInput get(const GameField& field, Placement target, int requested = 0) {
         const FieldBits occupied = field.f.occupied();
         unsigned ceiling = 0;
         for (int x = 0; x < W; ++x) ceiling |= unsigned(field.row14[x] != EMPTY) << x;
         uint64_t key = occupied.low() ^ std::rotl(occupied.high(), 25) ^ uint64_t(ceiling);
         Slot& slot = slots[splitmix64(key) % slots.size()];
-        if (!slot.known || slot.occupied != occupied || slot.ceiling != ceiling) {
+        if (!slot.known || slot.occupied != occupied || slot.ceiling != ceiling || slot.delay != requested) {
+            slot.delay = requested;
             slot.occupied = occupied;
             slot.ceiling = ceiling;
             slot.known = 0;
         }
         const int id = placementId(target);
         if (!(slot.known >> id & 1)) {
-            slot.input[id] = picture ? picturePlacementInput(*picture, field, spawnPair(clock), target, clock, speedPercent)
-                                     : tallSpawnInput(field, target, clock, speedPercent);
+            if (requested) {
+                auto pose = spawnPair(clock);
+                int delay = requested;
+                slot.input[id] = delayedInput(field, pose, target, clock, speedPercent, delay);
+                if (!delay) slot.input[id] = tallSpawnInput(field, target, clock, speedPercent);
+                else slot.input[id].frames += delay;
+            } else {
+                slot.input[id] = picture
+                    ? picturePlacementInput(*picture, field, spawnPair(clock), target, clock, speedPercent)
+                    : tallSpawnInput(field, target, clock, speedPercent);
+            }
             slot.known |= 1u << id; // Includes unreachable routes, as in the ordinary table fallback.
         }
         return slot.input[id];
@@ -315,6 +374,7 @@ private:
     struct Slot {
         FieldBits occupied{};
         unsigned ceiling = 0, known = 0;
+        int delay = 0;
         std::array<SpawnInput, PLACEMENTS> input{};
     };
     InputPlanner* picture;
@@ -394,17 +454,15 @@ struct Duel {
     // the column the pair appears in and its placement (both pieces), or next to them.
     int tallPaths = 0;
     SpawnInputCache* spawnInputs = nullptr; // Borrowed for one Gaze search, including its copied duels.
-    // Params::handWait of the player who reads, for his own seat: player i leaves a pair alone this many
-    // frames before its first button, so placeFast locks it that many frames later. 0 = the fastest input.
-    // (On the safe side: the pair falls a little while it waits and a wait may end early, so the real lock is
-    // never later than this and a few frames earlier at most. The rows of soft drop are counted as with the
-    // fastest input.)
+    // Leave a new pair alone for up to this many frames while its target stays reachable.
+    // Count the lock, landing and down points from the pose after the wait.
     int wait[2] = {0, 0};
     // Observation::fastestRead: the seats whose pairs go the way over soonest, counted from the frame a pair appeared in
     // (or, for the pair the Observation saw in mid-air, from that frame and where it was then: inHand).
     // FASTEST_BOUND: every pair is checked no later than the end of the landing that FastestSearch::estimate counts on at
     // least. FASTEST_OWN: the next pair of the seat (the one in mid-air, or the first to appear: firstMoves) no later than
     // the end of the way a search finds (fastestEnd); the later ones as the straight way.
+    const Observation::QuietWays* quietWays = nullptr;
     uint8_t fastestSeat[2] = {0, 0};
     int firstMoves[2] = {0, 0}; // Player::moves when the Duel was made: the pair it locks next is the next one
     int fastestStates[2] = {0, 0}; // Observation::fastestReadStates
@@ -433,6 +491,7 @@ struct Duel {
     Duel() = default;
     // The observation must be of two players.
     explicit Duel(const Observation& o, uint64_t garbageSeed = 0) : rules(&o.rules), timing(&o.timing), frame(o.frame), state(o.state), nextGarbageOrder(o.nextGarbageOrder) {
+        if (o.quietWays.seat >= 0) quietWays = &o.quietWays;
         const int airSeat = o.ownAirSeat >= 0 ? o.ownAirSeat : o.me;
         for (int i = 0; i < 2; ++i) {
             garbageRng[i] = Rng(garbageSeed, DUEL_GARBAGE_STREAM + uint64_t(i));
@@ -669,11 +728,31 @@ public:
     // in (-1: that frame).
     void place(int i, Placement target, Pair pair, int64_t lockFrame, int softDropRows, int rested = 0, int64_t ready = -1) {
         DuelPlayer& p = player[i];
+        if (quietWays && quietWays->seat == i && p.moves == firstMoves[i] && p.spawnFrame >= 0 &&
+            !wait[i] && ready < 0 && samePair(pair, quietWays->pair)) {
+            const auto& input = quietWays->input[placementId(target)];
+            if (input.frames) {
+                lockFrame = p.spawnFrame + input.frames - 1;
+                softDropRows = input.soft;
+                rested = input.rested;
+            }
+        }
         const bool fastest = lockFrame < 0; // (placeFast: the frame of the lock is worked out here)
         int buttonFrames = 0, buttonSoft = 0; // the fastest buttons, when the tables do not describe the way (tallPaths)
         // (Timing::landThenLock: the tables are those of DEFAULT_TIMING, so the buttons are taken on any field)
         const bool held = fastest && appearingInAir(i);
-        if (fastest && !held && (tallPaths > 0 || timing->landThenLock)) {
+        int delay = fastest && !held ? wait[i] : 0;
+        PairControl delayed{};
+        if (delay > 0) {
+            delayed = spawnPair(*timing);
+            const bool cached = spawnInputs && !fastestSeat[i];
+            const auto path = cached
+                ? spawnInputs->get(p.field, target, delay)
+                : delayedInput(p.field, delayed, target, *timing, rules->speedPercent, delay);
+            if (cached) delay = 0;
+            buttonFrames = path.frames, buttonSoft = path.soft, rested = path.rested;
+        }
+        if (fastest && !held && !buttonFrames && (tallPaths > 0 || timing->landThenLock)) {
             int h[W], top = 0;
             p.field.heights(h);
             const int childX = target.childX();
@@ -700,8 +779,8 @@ public:
             const bool next = p.moves == firstMoves[i];
             const bool seen = inHand[i].known && next;
             if (seen || p.spawnFrame >= 0) {
-                const PairControl from = seen ? inHand[i].pair : spawnPair(*timing);
-                const int64_t at = seen ? inHand[i].frame : (ready >= 0 ? ready : p.spawnFrame) + wait[i];
+                const PairControl from = seen ? inHand[i].pair : delay > 0 ? delayed : spawnPair(*timing);
+                const int64_t at = seen ? inHand[i].frame : (ready >= 0 ? ready : p.spawnFrame) + delay;
                 if (fastestSeat[i] == Observation::FASTEST_BOUND) {
                     const FastestWay bound = fastestBound(p.field, from, target, *timing, rules->speedPercent);
                     soonest = at + bound.end - 1 + timing->checkFrames;
@@ -718,6 +797,7 @@ public:
                     if (way.end > 0) {
                         soonest = at + way.end - 1 + timing->checkFrames, soonestLock = at + way.lock - 1, soonestSoft = way.soft;
                         soonestRest = timing->landFrames - (way.end - way.lock);
+                        recorded = way.fromTable;
                     }
                 }
             }
@@ -746,7 +826,7 @@ public:
             rested = timing->dropRested();
             softDropRows = SPAWN_Y - r.lockY + timing->dropLockPoints + timing->dropLandPoints; // a point for every row with the down key, and those of landing with it
         }
-        if (fastest && !held && wait[i] > 0) lockFrame += wait[i]; // (slow hands)
+        if (delay > 0) lockFrame += delay; // (slow hands)
         const int toCheck = timing->lockToCheck(r.split, r.lockY, rested);
         int64_t check = lockFrame + toCheck;
         // (the soonest way. With a piece left to fall: from its lock, the fall and then the landing - game/player.h;

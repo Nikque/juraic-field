@@ -80,6 +80,7 @@ class ReplayCache {
         Duel duel;
         DuelExchangeTrace trace;
         int64_t ignition;
+        int main = -1;
     };
     std::multimap<Key, Reading> readings;
 
@@ -92,7 +93,8 @@ class ReplayCache {
 public:
     Duel run(const Observation& o, const PlanSet& mine, const Plan* path, const PlanSet& theirs,
              const Plan* reply, const Params& p, uint64_t seed, KnownReplay& replay,
-             DuelExchangeTrace* trace = nullptr, int64_t* ignition = nullptr) {
+             DuelExchangeTrace* trace = nullptr, int64_t* ignition = nullptr, int** main = nullptr) {
+        if (main) *main = nullptr;
         const Key key{seed, placements(path), placements(reply), trace != nullptr};
         int targets[2] = {-1, -1};
         if (path) targets[mine.who] = path->id[0];
@@ -108,7 +110,7 @@ public:
         const auto [first, last] = readings.equal_range(key);
         if (!replay.stop()) {
             for (auto it = first; it != last; ++it) {
-                const auto& prior = it->second;
+                auto& prior = it->second;
                 // A hit must warm the current selection's held paths exactly
                 // as a replay would. A different prior input requires a replay.
                 if (!prior.before.matches(before, prior.after)) continue;
@@ -119,6 +121,7 @@ public:
                 }
                 if (trace) *trace = prior.trace;
                 if (ignition) *ignition = prior.ignition;
+                if (main) *main = &prior.main;
                 return prior.duel;
             }
         }
@@ -128,8 +131,10 @@ public:
         replay.trace = nullptr;
         duel.exchangeTrace = nullptr;
         if (ignition) *ignition = check;
-        if (!replay.stop())
-            readings.emplace(key, Reading{before, held(), duel, trace ? *trace : DuelExchangeTrace{}, check});
+        if (!replay.stop()) {
+            auto it = readings.emplace(key, Reading{before, held(), duel, trace ? *trace : DuelExchangeTrace{}, check});
+            if (main) *main = &it->second.main;
+        }
         return duel;
     }
 };
@@ -160,7 +165,8 @@ inline std::optional<Endpoint> read(const Observation& o, const PlanSet& mine, c
     trace.initialMoves[him] = o.opponent().moves;
     auto* recorded = p.lv38TwoWaveMainCover || audit ? &trace : nullptr;
     replay.trace = recorded;
-    const auto d = cache ? cache->run(o, mine, &path, theirs, reply, p, seed, replay, recorded)
+    int* savedMain = nullptr;
+    const auto d = cache ? cache->run(o, mine, &path, theirs, reply, p, seed, replay, recorded, nullptr, &savedMain)
                          : playOut(o, mine, &path, theirs, reply, p, seed, true, nullptr, &replay);
     replay.trace = nullptr;
     if (replay.stop()) return {};
@@ -175,9 +181,11 @@ inline std::optional<Endpoint> read(const Observation& o, const PlanSet& mine, c
     if (!lost && path.fireDepth == path.count && path.chains && us.chain.chains != path.chains &&
         (!p.lv38TwoWaveMainCover || path.count != 1)) return {};
     const int above = aboveOther(o, me, p);
+    const int main = savedMain && *savedMain >= 0 ? *savedMain : boardMain(o, us.field);
+    if (savedMain) *savedMain = main;
     Endpoint result{us.incoming.running(), us.incoming.settled(), us.fallen,
         std::max(0, rival.incoming.total() + rival.fallen - above),
-        boardMain(o, us.field), us.spawnFrame, rival.spawnFrame, lost, won};
+        main, us.spawnFrame, rival.spawnFrame, lost, won};
     if (p.lv38TwoWaveMainCover || audit) {
         result.firstWaves = trace.turns[me][1].waves;
         result.rivalFall = rival.fallen;

@@ -58,6 +58,81 @@
 
 namespace juraic::ai {
 
+// Only the ordinary plans enter this table. A refutation adds tactical plans
+// and removes a legal move, neither of which changes these outcomes.
+struct WinTable {
+    unsigned has = 0;
+    int worst[PLACEMENTS]{}, wonIdle[PLACEMENTS]{};
+
+    void read(const Observation& o, const PlanSet& mine, const PlanSet& theirs, const Params& p, int rate,
+        uint64_t seed) {
+        for (const Plan& s : mine.plans) has |= 1u << s.id[0];
+        for (int r = 0; size_t(r) <= theirs.plans.size(); ++r) {
+            bool wins[PLACEMENTS]{}, quiet[PLACEMENTS]{};
+            for (const Plan& s : mine.plans) {
+                const int id = s.id[0];
+                const bool building = p.x3WinBuild && !s.fireDepth && !quiet[id] && (r == 0 || wonIdle[id]);
+                if ((wins[id] || (r && !worst[id])) && !building) continue;
+                const Duel d = playOut(o, mine, &s, theirs, r ? &theirs.plans[size_t(r - 1)] : nullptr, p, seed);
+                if (duelValue(d, o.me, o, p, rate, seed) >= -(VALUE_LOST / 2)) {
+                    wins[id] = true;
+                    if (!s.fireDepth) quiet[id] = true;
+                }
+            }
+            for (int id = 0; id < PLACEMENTS; ++id) worst[id] = (r == 0 || worst[id]) && wins[id], wonIdle[id]
+                = (r == 0 || wonIdle[id]) && quiet[id];
+        }
+    }
+};
+
+
+// Scoped to one decision with fixed observation, rules, parameters and seed.
+struct RivalReplies {
+    std::optional<Duel> next;
+    std::optional<Replies> replies;
+    std::optional<int> own;
+
+    int ownMain(const Observation& o, const Params& p) {
+        if (!own) readMainChain(o.self().field, o.rules, o.timing, p, &own.emplace());
+        return *own;
+    }
+
+    bool prepare(const Observation& o, const Params& p, uint64_t seed) {
+        if (next) return replies.has_value();
+        Duel& d = next.emplace(o, seed);
+        const int him = 1 - o.me;
+        if (d.player[him].phase != DuelPhase::Control && !toPairOf(d, him, o.frame + 6000)) return false;
+        repliesOf(d.player[him].field, o.rules, o.timing, p, replies.emplace());
+        return true;
+    }
+
+    const Replies* original(const Observation& o) const {
+        if (!replies) return nullptr;
+        const auto& g = next->player[1 - o.me].field;
+        const auto& f = o.opponent().field;
+        return g.f == f.f && g.row14 == f.row14 ? &*replies : nullptr;
+    }
+};
+
+
+struct FollowStarts {
+    unsigned legal, seen = 0, fires = 0, builds = 0;
+    GameField after[PLACEMENTS];
+
+    explicit FollowStarts(const GameField& g) : legal(legalPlacements(g)) {}
+
+    void read(const GameField& g, Pair pair, int id, const Rules& rules) {
+        const unsigned bit = 1u << id;
+        if (seen & bit) return;
+        seen |= bit;
+        auto& f = after[id];
+        f = g;
+        juraic::place(f, placement(id), pair);
+        if (anyClear(f.f, rules)) fires |= bit;
+        else if (!f.dead()) builds |= bit;
+    }
+};
+
 // The tactics of X3: which placement, given the plans of both players and the searches. When a choice is made, how
 // long it may take and what the opponent is seen as is X3Pace's (pace.h).
 class X3Agent : public X3Pace {
@@ -78,8 +153,7 @@ public:
     // (a thread of X3Pace may be inside decide(): it must have ended before the members below go)
     ~X3Agent() override {
         finish();
-        dropEarly();
-        dropRival();
+        endSearches();
     }
     void startRound(int seat, uint64_t seed) override {
         X3Pace::startRound(seat, seed);
@@ -208,8 +282,9 @@ protected:
                 const int id = std::countr_zero(ids);
                 const Placement target = placement(id);
                 InputPath path;
-                if (planner.planSure(o.self().field, from, target, o.timing, o.rules.speedPercent, path) &&
-                    !planner.lostBySkip(o.self().field, from, target, o.timing, o.rules.speedPercent, path))
+                bool safe = false;
+                if (planner.traceSure(o.self().field, from, target, o.timing, o.rules.speedPercent, path, &safe) &&
+                    (safe || !planner.lostBySkip(o.self().field, from, target, o.timing, o.rules.speedPercent, path)))
                     reached |= 1u << id;
             }
             return reached;
@@ -904,8 +979,15 @@ protected:
         int added = 0;      // the pieces that start it
         bool keeps = false; // it leaves his main chain (keepsMain)
     };
-    std::vector<Standing> standing(const Observation& o, int hisKeyed) const {
+    std::vector<Standing> standing(const Observation& o, int hisKeyed, const Replies* saved) const {
         std::vector<Standing> all;
+        if (saved) {
+            for (int i = 0; i < saved->count; ++i) {
+                const auto& t = saved->item[i];
+                all.push_back({t.points, t.frames, t.added, atLeastPercent(t.mainAfter, p.x3CrushKeep, hisKeyed)});
+            }
+            return all;
+        }
         const GameField& his = o.opponent().field;
         Trials trials;
         BitField after[W * MAX_COLORS];
@@ -933,7 +1015,7 @@ protected:
     // With x3CrushPairs 2 or 3 the plans that fire with the second or the third pair on the screen are read in the same
     // way, when no plan of the pair in hand has passed - those of the second pair before those of the third: the first
     // placement of the plan is made (kind CrushBuild), and the next choice reads again.
-    int crush(const Observation& o, unsigned legal, int rate, uint64_t seed) {
+    int crush(const Observation& o, unsigned legal, int rate, uint64_t seed, RivalReplies& answers) {
         metrics::Scope scope(metrics::Part::Crush);
         const int me = o.me;
         if (theirs.pairCount == 0 || o.opponent().phase == Phase::Dead) return -1;
@@ -951,11 +1033,12 @@ protected:
         std::vector<const Plan*> chains =
             both(mine, [&](const Plan& s) { return s.fireDepth >= 1 && s.fireDepth <= pairs && s.sent >= p.x3Crush && (legal >> s.id[0] & 1); });
         if (chains.empty()) return ++crushCounts.none, -1;
-        int mainKeyed = 0, hisKeyed = 0;
-        readMainChain(o.self().field, o.rules, o.timing, p, &mainKeyed);
+        const int mainKeyed = answers.ownMain(o, p);
+        int hisKeyed = 0;
         std::erase_if(chains, [&](const Plan* s) { return !keepsMain(*s, mainKeyed); });
         if (chains.empty()) return ++crushCounts.spends, -1;
-        readMainChain(o.opponent().field, o.rules, o.timing, p, &hisKeyed);
+        if (const auto* saved = answers.original(o)) hisKeyed = saved->main;
+        else readMainChain(o.opponent().field, o.rules, o.timing, p, &hisKeyed);
         const int waiting = aboveOther(o, me, p);
         struct Candidate {
             const Plan* plan;
@@ -973,7 +1056,7 @@ protected:
         std::stable_sort(keep.begin() + 1, keep.end(), [](const Plan* a, const Plan* b) { return a->sent > b->sent; });
         for (const Plan* x : both(theirs, [](const Plan& x) { return !x.fireDepth; })) keep.push_back(x);
         // ... and the largest chain that stands on his field, that one piece fires and that leaves his main chain.
-        const std::vector<Standing> stands = standing(o, hisKeyed);
+        const std::vector<Standing> stands = standing(o, hisKeyed, answers.original(o));
         int ready = 0;
         for (const Standing& t : stands)
             if (t.keeps && t.added == 1 && t.points > ready) ready = t.points;
@@ -1134,19 +1217,31 @@ protected:
 
     bool pressureFollowUp(const Observation& o, const Plan& attack, const Duel& quiet, const Plan& response,
                           bool spentMain, uint64_t seed) const {
+        FollowStarts starts(quiet.player[o.me].field);
+        return pressureFollowUp(o, attack, quiet, response, spentMain, seed, starts);
+    }
+
+    bool pressureFollowUp(const Observation& o, const Plan& attack, const Duel& quiet, const Plan& response,
+                          bool spentMain, uint64_t seed, FollowStarts& starts) const {
         const int limit = std::min(mine.knownCount, int(std::size(attack.id)));
         if (attack.count >= limit) return false;
         const DuelPlayer& own = quiet.player[o.me];
         if (own.phase != DuelPhase::Control) return false;
         const auto fire = [&](const GameField& field, const Plan& prefix) {
             const Pair pair = mine.pair[prefix.count];
-            const unsigned legal = legalPlacements(field);
+            const bool first = prefix.count == attack.count;
+            const unsigned legal = first ? starts.legal : legalPlacements(field);
             for (int id = 0; id < PLACEMENTS; ++id) {
                 if (exchangeOutOfTime(75)) return false;
                 if (!(legal >> id & 1)) continue;
-                GameField after = field;
-                juraic::place(after, placement(id), pair);
-                if (!anyClear(after.f, o.rules)) continue;
+                if (first) {
+                    starts.read(own.field, pair, id, o.rules);
+                    if (!(starts.fires >> id & 1)) continue;
+                } else {
+                    GameField after = field;
+                    juraic::place(after, placement(id), pair);
+                    if (!anyClear(after.f, o.rules)) continue;
+                }
                 Plan combined = prefix;
                 combined.id[combined.count++] = int8_t(id);
                 const Duel d = playOut(o, mine, &combined, theirs, &response, p, seed, true);
@@ -1163,13 +1258,21 @@ protected:
         // only when we can still place it while the committed chain runs.
         const auto extend = [&](auto&& next, const GameField& field, const Plan& prefix, int setups) -> bool {
             const Pair pair = mine.pair[prefix.count];
-            const unsigned legal = legalPlacements(field);
+            const bool first = prefix.count == attack.count;
+            const unsigned legal = first ? starts.legal : legalPlacements(field);
             for (int id = 0; id < PLACEMENTS; ++id) {
                 if (exchangeOutOfTime(75)) return false;
                 if (!(legal >> id & 1)) continue;
-                GameField after = field;
-                juraic::place(after, placement(id), pair);
-                if (after.dead() || anyClear(after.f, o.rules)) continue;
+                GameField after;
+                if (first) {
+                    starts.read(own.field, pair, id, o.rules);
+                    if (!(starts.builds >> id & 1)) continue;
+                    after = starts.after[id];
+                } else {
+                    after = field;
+                    juraic::place(after, placement(id), pair);
+                    if (after.dead() || anyClear(after.f, o.rules)) continue;
+                }
                 Plan setup = prefix;
                 setup.id[setup.count++] = int8_t(id);
                 if (setups == 1) {
@@ -1189,7 +1292,7 @@ protected:
                (attack.count + 3 <= limit && extend(extend, own.field, attack, 2));
     }
 
-    int midgamePressure(const Observation& o, unsigned legal, uint64_t seed) {
+    int midgamePressure(const Observation& o, unsigned legal, uint64_t seed, RivalReplies& answers) {
         metrics::Scope scope(metrics::Part::MidgamePressure);
         const int him = 1 - o.me;
         // A minimum hit must take the opponent to the crowded part of the field.
@@ -1211,11 +1314,10 @@ protected:
         for (const auto* list : {&theirs.plans, &theirs.tactical})
             for (const Plan& s : *list) responses.push_back(&s);
         std::stable_sort(responses.begin(), responses.end(), [](const Plan* a, const Plan* b) { return a->sent > b->sent; });
-        Duel before(o, seed);
-        if (before.player[him].phase != DuelPhase::Control && !toPairOf(before, him, o.frame + 6000)) return -1;
+        if (!answers.prepare(o, p, seed)) return -1;
+        const Duel& before = *answers.next;
         const GameField& field = before.player[him].field;
-        Replies standingReplies;
-        repliesOf(field, o.rules, o.timing, p, standingReplies);
+        const Replies& standingReplies = *answers.replies;
         BuildResult rivalBuild;
         for (const Plan* attack : attacks) {
             if (exchangeOutOfTime(75)) return -1;
@@ -1226,6 +1328,7 @@ protected:
             bool holds = true;
             bool drewMain = false;
             int largestAnswered = 0;
+            std::optional<FollowStarts> starts;
             for (const Plan* response : responses) {
                 if (exchangeOutOfTime(75)) return -1;
                 int64_t replyCheck;
@@ -1239,7 +1342,8 @@ protected:
                     rival.chain.chains == response->chains && response->sent >= attack->sent + W &&
                     atLeastPercent(response->points, p.x3PokeKeep, standingReplies.main) &&
                     !atLeastPercent(response->mainAfter, p.x3PokeKeep, response->points);
-                if (revealed && pressureFollowUp(o, *attack, quiet, *response, spentMain, seed)) {
+                if (revealed && !starts) starts.emplace(quiet.player[o.me].field);
+                if (revealed && pressureFollowUp(o, *attack, quiet, *response, spentMain, seed, *starts)) {
                     drewMain |= spentMain;
                     if (spentMain) largestAnswered = std::max(largestAnswered, response->points);
                     continue;
@@ -1565,7 +1669,7 @@ protected:
         const auto pose = air ? *air : appearingPair(o.self(), o.rules, o.timing);
         shortOffer = read.reachable([&](int id) {
             InputPath path;
-            return trial.planSure(o.self().field, pose, placement(id), o.timing, o.rules.speedPercent, path);
+            return trial.traceSure(o.self().field, pose, placement(id), o.timing, o.rules.speedPercent, path);
         });
         return ordinary;
     }
@@ -1766,7 +1870,8 @@ protected:
             }
         }
         // The kinds of moves in their order: each sets `kind` and returns its placement, or -1 (not this kind).
-        int id = win(o, legal, rate, seed, sharedRival.prepared ? &sharedRival : nullptr);
+        WinTable outcomes;
+        int id = win(o, legal, rate, seed, outcomes, sharedRival.prepared ? &sharedRival : nullptr);
         bool readRival = false;
         if (id >= 0 && p.readMidgame && p.checkKnownExchange && p.handWait == 0 && !outOfTime()) {
             metrics::Scope scope(metrics::Part::WinRecheck);
@@ -1805,7 +1910,8 @@ protected:
                 auditBranches |= AuditWin;
 #endif
                 remaining &= ~(1u << id);
-                id = remaining ? win(o, remaining, rate, seed, sharedRival.prepared ? &sharedRival : nullptr) : -1;
+                id = remaining ? win(o, remaining, rate, seed, outcomes, sharedRival.prepared ? &sharedRival
+                    : nullptr) : -1;
                 if (!recheck) break;
                 retaken = true;
                 if (exchangeOutOfTime(75)) {
@@ -1938,20 +2044,21 @@ protected:
                 if (survive != id) return kind = Answer, survive;
             }
         } else {
+            RivalReplies answers;
             if (p.x3AllClear > 0) id = clearInReach(o, legal);
             if (id < 0 && p.pokeExchange) {
-                id = exchangePoke(o, legal, rate, seed);
+                id = exchangePoke(o, legal, rate, seed, answers);
                 if (id >= 0) recordLv37Part(o, "exchange_poke", -1, id, 0, kind);
             }
             if (id < 0 && p.readMidgame && p.x3Poke) {
-                id = midgamePressure(o, legal, seed);
+                id = midgamePressure(o, legal, seed, answers);
                 if (id >= 0) recordLv37Part(o, "midgame_pressure", -1, id, 0, kind);
             }
             // Crush: the opponent cannot answer in time an attack that keeps the own main chain, and taking it saturates
             // his field (x3Crush; crush above).
-            if (id < 0 && p.x3Crush > 0) id = crush(o, legal, rate, seed);
+            if (id < 0 && p.x3Crush > 0) id = crush(o, legal, rate, seed, answers);
             if (id < 0 && p.x3Poke && p.pokeExchange != 2) {
-                id = poke(o, legal, rate, seed);
+                id = poke(o, legal, rate, seed, answers);
                 if (id >= 0 && kind == Poke)
                     recordPart(legacyPokeLog, o, "legacy_poke", -1, id, 0, kind, mine.knownCount ? mine.pair[0] : Pair{});
             }
@@ -2055,34 +2162,22 @@ protected:
             quick.spawnFrame >= late.spawnFrame || o.rules.rateAt(quick.spawnFrame) != rate ||
             sent < delayed->sent || sent < regular.player[1 - o.me].incoming.settled() ||
             stop() || !outlasts(o, earlier->id[0], rate, seed, rival, earlier)) return baseline;
-        return knownWinFire(o, mine, theirs, *earlier, p, seed, alternative, stop) ? earlier->id[0] : baseline;
+        return knownWinFire(o, theirs, *earlier, alternative, stop) ? earlier->id[0] : baseline;
     }
 
-    int win(const Observation& o, unsigned legal, int rate, uint64_t seed, Rival* shared = nullptr) {
+    int win(const Observation& o, unsigned legal, int rate, uint64_t seed) {
+        WinTable outcomes;
+        return win(o, legal, rate, seed, outcomes);
+    }
+
+    int win(const Observation& o, unsigned legal, int rate, uint64_t seed, WinTable& outcomes, Rival* shared
+        = nullptr) {
         metrics::Scope scope(metrics::Part::Win);
-        const int me = o.me;
         Rival local;
         Rival& rival = shared ? *shared : local;
-        int worst[PLACEMENTS];
-        // (x3WinBuild) the same of the plans that only build: the round is won below that placement whatever
-        // the opponent does and without firing anything more - it is won already.
-        int wonIdle[PLACEMENTS];
-        unsigned has = 0;
-        for (const Plan& s : mine.plans) has |= 1u << s.id[0];
-        for (int r = 0; r < replies(); ++r) {
-            bool wins[PLACEMENTS]{}, quiet[PLACEMENTS]{};
-            for (const Plan& s : mine.plans) {
-                const int id = s.id[0];
-                const bool building = p.x3WinBuild && !s.fireDepth && !quiet[id] && (r == 0 || wonIdle[id]);
-                if ((wins[id] || (r && !worst[id])) && !building) continue;
-                const Duel d = playOut(o, mine, &s, theirs, reply(r), p, seed);
-                if (duelValue(d, me, o, p, rate, seed) >= -(VALUE_LOST / 2)) {
-                    wins[id] = true;
-                    if (!s.fireDepth) quiet[id] = true;
-                }
-            }
-            for (int id = 0; id < PLACEMENTS; ++id) worst[id] = (r == 0 || worst[id]) && wins[id], wonIdle[id] = (r == 0 || wonIdle[id]) && quiet[id];
-        }
+        if (!outcomes.has || p.thinkBudget > 0 || shared || fastestReadBy != FastestClock::time_point::max())
+            outcomes.read(o, mine, theirs, p, rate, seed);
+        const auto& [has, worst, wonIdle] = outcomes;
         // x3WinBuild. A round that is won already: the pair goes where the beam search puts it, among the
         // placements that keep it won - the AI builds on as it does at any other time. (Before, the first of the
         // winning placements was taken without a search, and the pairs were piled up anywhere: it lost nothing,
@@ -2518,7 +2613,7 @@ protected:
 
     // Poke: a chain that leaves the main chain whole and gains against his best answer. Nothing is on its way.
     // -1: none.
-    int poke(const Observation& o, unsigned legal, int rate, uint64_t seed) {
+    int poke(const Observation& o, unsigned legal, int rate, uint64_t seed, RivalReplies& answers) {
         metrics::Scope scope(metrics::Part::LegacyPoke);
         const int me = o.me;
         // (x3PokeFrom: no poke yet on a field of fewer cells. Nothing of what follows is needed then - the own field and
@@ -2527,8 +2622,7 @@ protected:
         // The three chains this part compares, named by what they count: mainKeyed and hisKeyed are the main chains
         // as buildValue sees them, a key piece that is still missing counted in; hisDirect is what he can fire as
         // his field stands - a trial drop without a key piece, or one of his pairs on the screen.
-        int mainKeyed = 0;
-        readMainChain(o.self().field, o.rules, o.timing, p, &mainKeyed);
+        const int mainKeyed = answers.ownMain(o, p);
         const int now = positionValue(o.self(), o.opponent(), o.rules, o.timing, p, rate, seed);
         if (p.x3PokeAt > 0 && o.opponent().field.f.count() >= p.x3PokeAt) {
             // x3PokeAt: his field is nearly full. Whatever he could answer with, he has no room to take it.
@@ -2545,11 +2639,20 @@ protected:
         // What the opponent can fire at a poke: the largest chain a trial drop starts on his field, and how long it runs.
         int hisDirect = 0, hisFrames = 0;
         if (p.x3PokeRead || p.x3PokeUnanswered || p.x3PokeNet == 3) {
-            Trials trials;
-            detect(o.opponent().field, o.rules, o.timing, p.trialMaxAdd, trials);
-            for (int i = 0; i < trials.count; ++i)
-                if (trials.item[i].chains >= o.rules.chainRequirement && trials.item[i].points > hisDirect)
-                    hisDirect = trials.item[i].points, hisFrames = trials.item[i].frames + o.timing.lockToCheck(0, 0, o.timing.dropRested()) + o.timing.nextFrames + 1; // (as a plan's endFrame - lockFrame: from the lock)
+            if (const auto* saved = answers.original(o)) {
+                for (int i = 0; i < saved->count; ++i) {
+                    const Reply& r = saved->item[i];
+                    if (r.points > hisDirect) hisDirect = r.points, hisFrames = r.frames + o.timing.lockToCheck(0, 0,
+                        o.timing.dropRested()) + o.timing.nextFrames + 1;
+                }
+            } else {
+                Trials trials;
+                detect(o.opponent().field, o.rules, o.timing, p.trialMaxAdd, trials);
+                for (int i = 0; i < trials.count; ++i)
+                    if (trials.item[i].chains >= o.rules.chainRequirement && trials.item[i].points > hisDirect)
+                        hisDirect = trials.item[i].points, hisFrames = trials.item[i].frames + o.timing.lockToCheck(0,
+                            0, o.timing.dropRested()) + o.timing.nextFrames + 1;
+            }
         }
         // Near a full field one mostly pokes; with anything that does not
         // break much of the main chain; and normally not when the opponent holds an answer of
@@ -2561,7 +2664,8 @@ protected:
         int hisKeyed = 0;
         int ownCells = 0;
         if (p.x3PokeUnanswered || p.x3PokeNet == 3) {
-            readMainChain(o.opponent().field, o.rules, o.timing, p, &hisKeyed);
+            if (const auto* saved = answers.original(o)) hisKeyed = saved->main;
+            else readMainChain(o.opponent().field, o.rules, o.timing, p, &hisKeyed);
             ownCells = o.self().field.f.count();
             for (const Plan& x : theirs.plans) // (his main chain as his pairs can fire it, when a trial drop does not show it)
                 if (x.fireDepth && int64_t(x.sent) * rate > hisDirect) hisDirect = x.sent * rate, hisFrames = int(x.endFrame - x.lockFrame);
@@ -2686,14 +2790,12 @@ protected:
     //      chain, reaches pokeExchangeMargin percent of his main chain and leaves pokeExchangeLeft garbage or more;
     //  (3) he takes it: his field holds pokeExchangeRoom cells or more with what lands.
     // A chain of a later pair on the screen (pokeExchangeDepth) is built towards by the first placement of its plan.
-    int exchangePoke(const Observation& o, unsigned legal, int rate, uint64_t seed) {
+    int exchangePoke(const Observation& o, unsigned legal, int rate, uint64_t seed, RivalReplies& answers) {
         metrics::Scope scope(metrics::Part::ExchangePoke);
         const int me = o.me, him = 1 - me;
         if (!p.pokeExchange || !rivalBeamWhole || p.handWait != 0 || !theirs.pairCount || o.self().incoming.total() || o.opponent().incoming.total() ||
             chainRunning(o, him) || o.self().scoring.allClear || o.opponent().scoring.allClear || exchangeOutOfTime(75)) return -1;
         ++exchangeCounts.asked;
-        int mainKeyed = 0;
-        readMainChain(o.self().field, o.rules, o.timing, p, &mainKeyed);
         const int depthMost = std::clamp(p.pokeExchangeDepth, 1, 3);
         // (a plan whose chain a later pair fires: the pairs before it must clear nothing)
         const auto clearsBefore = [&](const Plan& s) {
@@ -2708,7 +2810,8 @@ protected:
         for (const auto* list : {&mine.plans, &mine.tactical})
             for (const Plan& s : *list) {
                 if (s.fireDepth < 1 || s.fireDepth > depthMost || s.count != s.fireDepth || s.chains < 1 || s.chains > 3 || s.allClear ||
-                    s.sent < p.pokeExchangeMin || !(legal >> s.id[0] & 1) || !atLeastPercent(s.mainAfter, p.pokeExchangeKeep, mainKeyed)) continue;
+                    s.sent < p.pokeExchangeMin || !(legal >> s.id[0] & 1) || !atLeastPercent(s.mainAfter,
+                        p.pokeExchangeKeep, answers.ownMain(o, p))) continue;
                 if (s.fireDepth > 1 && clearsBefore(s)) continue;
                 chains.push_back(&s);
             }
@@ -2719,20 +2822,29 @@ protected:
             return a->sent > b->sent;
         });
         // His field as he next holds a pair, the chains that stand on it and his main chain.
-        Duel before(o, seed);
-        if (before.player[him].phase != DuelPhase::Control && !toPairOf(before, him, o.frame + 6000)) return ++exchangeCounts.lands, -1;
+        if (!answers.prepare(o, p, seed)) return ++exchangeCounts.lands, -1;
+        const Duel& before = *answers.next;
         const GameField& field = before.player[him].field;
-        Replies standing;
-        repliesOf(field, o.rules, o.timing, p, standing);
+        const Replies& standing = *answers.replies;
         int hisKeyed = 0;
-        readMainChain(o.opponent().field, o.rules, o.timing, p, &hisKeyed);
+        if (const auto* saved = answers.original(o)) hisKeyed = saved->main;
+        else readMainChain(o.opponent().field, o.rules, o.timing, p, &hisKeyed);
         // His main chain as he can fire it (points) and how long it runs: a trial drop, or a plan of his on the screen.
         int64_t his = 0, hisFrames = 0, hisEnd = -1; // (hisEnd: Plan::endFrame of his plan on the screen; -1: a trial drop)
-        Trials trials;
-        detect(o.opponent().field, o.rules, o.timing, p.trialMaxAdd, trials);
-        for (int i = 0; i < trials.count; ++i)
-            if (trials.item[i].chains >= o.rules.chainRequirement && trials.item[i].points > his)
-                his = trials.item[i].points, hisFrames = trials.item[i].frames + o.timing.lockToCheck(0, 0, o.timing.dropRested()) + o.timing.nextFrames + 1, hisEnd = -1; // (as a plan's endFrame - lockFrame: from the lock)
+        if (const auto* saved = answers.original(o)) {
+            for (int i = 0; i < saved->count; ++i) {
+                const Reply& r = saved->item[i];
+                if (r.points > his) his = r.points, hisFrames = r.frames + o.timing.lockToCheck(0, 0,
+                    o.timing.dropRested()) + o.timing.nextFrames + 1, hisEnd = -1;
+            }
+        } else {
+            Trials trials;
+            detect(o.opponent().field, o.rules, o.timing, p.trialMaxAdd, trials);
+            for (int i = 0; i < trials.count; ++i)
+                if (trials.item[i].chains >= o.rules.chainRequirement && trials.item[i].points > his)
+                    his = trials.item[i].points, hisFrames = trials.item[i].frames + o.timing.lockToCheck(0, 0,
+                        o.timing.dropRested()) + o.timing.nextFrames + 1, hisEnd = -1;
+        }
         std::vector<const Plan*> keepers; // his plans that fire and keep his main chain
         std::vector<const Plan*> partials;
         for (const auto* list : {&theirs.plans, &theirs.tactical})

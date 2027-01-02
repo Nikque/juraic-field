@@ -5,6 +5,10 @@
 #include <SDL3/SDL.h>
 #include "game_files.h"
 #include "keyboard.h"
+#ifdef __ANDROID__
+#include "mobile_frame.h"
+#include "button_history.h"
+#endif
 #include "raster.h"
 #include "settings.h"
 #include <algorithm>
@@ -29,6 +33,10 @@ template <size_t N, class... A> int swprintf_s(wchar_t (&out)[N], const wchar_t*
 template <class... A> int swscanf_s(const wchar_t* text, const wchar_t* format, A... a) { return std::swscanf(text, format, a...); }
 
 struct Window {
+#ifdef __ANDROID__
+    MobileFrame frame;
+    bool enlarged = false;
+#endif
     SDL_Window* window = nullptr;
     SDL_Renderer* renderer = nullptr;
     SDL_Texture* texture = nullptr;
@@ -156,6 +164,9 @@ inline bool canvasPoint(const Window& w, float x, float y, float& cx, float& cy)
     int ww = 0, wh = 0, pw = 0, ph = 0;
     SDL_GetWindowSize(w.window, &ww, &wh);
     windowPixels(w, pw, ph);
+#ifdef __ANDROID__
+    w.frame.fit(pw, ph);
+#endif
     if (ww <= 0 || wh <= 0) return false;
     const float px = x * float(pw) / float(ww), py = y * float(ph) / float(wh);
     const float scale = std::min(float(pw) / CANVAS_W, float(ph) / CANVAS_H);
@@ -173,7 +184,14 @@ inline void showFrame(Window& w, const Raster& r) {
         SDL_SetTextureBlendMode(w.texture, SDL_BLENDMODE_NONE);
         SDL_SetTextureScaleMode(w.texture, SDL_SCALEMODE_NEAREST); // (drawn at the size of the window: one pixel for one)
     }
+#ifdef __ANDROID__
+    const auto filter = w.enlarged ? SDL_SCALEMODE_LINEAR : SDL_SCALEMODE_NEAREST;
+    SDL_SetTextureScaleMode(w.texture, filter);
+#endif
     SDL_UpdateTexture(w.texture, nullptr, r.px.data(), r.width * 4);
+#ifdef __ANDROID__
+    w.frame.sent();
+#endif
     SDL_RenderTexture(w.renderer, w.texture, nullptr, nullptr);
     SDL_RenderPresent(w.renderer);
 }
@@ -246,14 +264,23 @@ inline int virtualKey(SDL_Scancode s) {
     }
 }
 // A key went down or up. Shift, Ctrl and Alt are down while either of the two is (as Windows has them).
+#ifdef __ANDROID__
+inline ButtonHistory<256> keyEvents;
+inline void takeKeys() {
+    for (int i = 0; i < 256; ++i) keysDown[i] = keyEvents.buttons[i].take();
+#else
 inline void noteKey(SDL_Scancode s, bool down) {
     if (const int vk = virtualKey(s)) keysDown[vk] = down;
+#endif
     keysDown[VK_SHIFT] = keysDown[VK_LSHIFT] || keysDown[VK_RSHIFT];
     keysDown[VK_CONTROL] = keysDown[VK_LCONTROL] || keysDown[VK_RCONTROL];
     keysDown[VK_MENU] = keysDown[VK_LMENU] || keysDown[VK_RMENU];
 }
 // Every key up (the window has lost the keyboard: what is let go of then is not heard).
 inline void forgetAllKeys() {
+#ifdef __ANDROID__
+    keyEvents = {};
+#endif
     for (bool& k : keysDown) k = false;
 }
 

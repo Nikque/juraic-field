@@ -267,7 +267,7 @@ public:
         clashes_ = clash_ ? std::min(clashes_ + 1, 4) : same_ ? std::max(clashes_ - 1, 0) : clashes_;
         separate_ = clashes_ >= 2;
         recount();
-        if (step.rules = colours(sample); step.rules) rebind();
+        if (step.rules = colours(sample); step.rules) rebind(), recount();
         if (!live_) {
             if (!begin(sample)) return step;
             step.began = true, step.restarted = joined_;
@@ -303,6 +303,7 @@ public:
         hand.input = inputOn_ ? t.input : std::nullopt;
         hand.moved = t.moved;
         hand.pose = t.pose, hand.at = t.poseAt, hand.rested = int(std::max<int64_t>(0, t.poseAt - t.handAloft));
+        hand.may = &t.unseen.may();
         return &t.before;
     }
     // 相手の空中の組の見え方を、根に書く。at：いま席が見ているフレーム。それより先まで進めた根は、そこまで固定が見えなかった時の物で、
@@ -331,11 +332,12 @@ public:
         const PairFact* f = fact(seat, t.orderFor);
         if (!f || !f->coming) return {};
         const int next = p.nextPair - (p.phase == ai::DuelPhase::Spawn ? 0 : 1); // 次の降りの前に置く組
-        if (next != t.orderFor && !(next == t.orderFor + 1 && !p.dropped)) return {};
+        if (next != t.orderFor && !(next == t.orderFor + 1 && !p.dropped && f->fellAt < 0)) return {};
         if (columns) *columns = f->columns;
         return f->coming;
     }
     bool holding(int seat) const { return track_[size_t(seat)].operating; }
+    int sureAbove() const { return std::max(0, track_[size_t(me_)].confirmed); } // 最後の標本の予告で、自席の上に確定していた個数（読めていない時は0）
     int knownPairs() const { return count_; }
     const Pair* pairs() const { return pairs_.data(); }
     const Setup& setup() const { return *setup_; }
@@ -488,12 +490,13 @@ private:
         int64_t aloft = -1; // 着地の時計がまだ動いていないと分かる、最後の標本の時計（標本の間で段に触れると、横たわるのが見えないまま動き出す）
         int64_t handAloft = -1; // rivalHand だけの着地の時計の基準（回転・床蹴りで進める。aloft は変えない）
         bool restless = false;
+        env::Unseen unseen; // 相手の組の、見えた姿の続きと合う姿（rivalHand だけが使う）
         int scoreAt = -1, scoreLast = -1; // 組が出た時と、前の標本の点
         int flying = 0, landed = 0, confirmed = -1;
         bool trayRead = false;
         PrimaryObserver14::FallColumns fall;
         int orderFor = -1; // 次に降る列の順が最後に読めたのは、どの組の後の降りの分か（PairFact::coming）
-        int randomMiss = 0; // 乱数の種が続けて読めなかった標本の数
+        int randomMiss = 0; // Count missing seeds on distinct ticks since the last installed order.
         std::vector<PairFact> pair;
         std::vector<ShownFact> shown;
         std::vector<LedgerFact> ledger;
@@ -583,6 +586,7 @@ private:
         if (separate_) return false;
         network_ = s.overNetwork;
         makeSetup();
+        recount(); // （色が決まった後の規則で、見ていない組を埋め直す）
         // 初めから：どちらの席もまだ組を持っていない（または1組目がちょうど出た）
         const bool opening = track_[0].pairs == 0 && track_[1].pairs == 0 && track_[size_t(me_)].tick <= clock_.firstSpawn && track_[size_t(1 - me_)].tick <= clock_.firstSpawn;
         if (!opening) {
@@ -685,19 +689,31 @@ private:
                 t.randomMiss = 0;
                 for (PairFact& f : t.pair) f.coming.reset();
             }
-            check_.rival.order.reset(), check_.rival.opOrder.reset(), check_.rival.columns = {};
+            check_.rival.order.reset(), check_.rival.opOrder.reset(), check_.rival.pub.columns = {};
         }
         forgot_ += some;
     }
     // 見えている組の数：両席の「いまの組」の小さい方から、抜けなく分かっている所まで。
-    // （途中から入った局では、両席の番号の間に見ていない組が残る。そこから先は、見えていない組として扱う）
+    // （途中から入った局では、両席の番号の間に見ていない組が残る。自席が遅れていれば、そこから先は、見えていない組として扱う）
     void recount() {
         int n = std::clamp(std::min(track_[0].pairs, track_[1].pairs), 0, int(PAIRS));
         if (int(pairs_.size()) < n) pairs_.resize(size_t(n), Pair{Cell(1), Cell(1)}), learned_.resize(size_t(n), 0); // （途中から入った局の、見ていない組。渡す時の場所だけ取る）
         while (n < int(learned_.size()) && learned_[size_t(n)]) ++n;
+        // 途中から入った局で相手の組数が遅れていると、相手だけがこれから引く、見ていない組が残る。そこで数えを止めると、自分の手と窓の組まで
+        // 見えていない事になるので、自席の組までは埋めて先へ進む：1周先（128組先）を先の列で知っていればその組、無ければ引いた組
+        // （learned_ は0のまま。本物が見えたら learn が入れ替える）。
+        if (const int mine = std::min(track_[size_t(me_)].pairs, int(PAIRS)); n < mine) {
+            if (int(pairs_.size()) < mine) pairs_.resize(size_t(mine)), learned_.resize(size_t(mine), 0);
+            for (size_t k = size_t(n); k < size_t(mine); ++k) {
+                if (learned_[k]) continue;
+                if (const size_t later = k + TSUMO_PAIRS; later < learned_.size() && learned_[later]) pairs_[k] = pairs_[later], learned_[k] = 1;
+                else pairs_[k] = env::hiddenPair(setup_->rules, hidden(), int(k));
+            }
+            for (n = mine; n < int(learned_.size()) && learned_[size_t(n)];) ++n;
+        }
         // 全列の読み取りに成功した時だけ、128組の周期で末尾の先を補う。
         if (cycleStart_ >= 0 && n >= cycleStart_ + TSUMO_PAIRS && farReady()) {
-            const int end = std::min<int>(int(PAIRS), std::max(track_[0].pairs, track_[1].pairs) + BAND + 1);
+            const int end = std::min<int>(int(PAIRS), std::max(track_[0].pairs, track_[1].pairs) + TSUMO_PAIRS);
             while (n < end && n >= TSUMO_PAIRS && learned_[size_t(n - TSUMO_PAIRS)]) {
                 const Pair next = pairs_[size_t(n - TSUMO_PAIRS)];
                 if (size_t(n) == pairs_.size()) pairs_.push_back(next), learned_.push_back(1);
@@ -834,7 +850,7 @@ private:
             // 実機は全消しの点を、全消しになった時に点と端数へ入れて、次の連鎖まで印を立てておく。Duel は次の連鎖の最初の波で足す。
             if (f.scoreRead && f.bonusRead && f.bonus && f.pool >= base_.allClearBonus) f.score -= base_.allClearBonus, f.pool -= base_.allClearBonus;
             t.scoreAt = seat.score ? int(seat.score->total) : -1;
-            t.lay = t.ground = -1, t.aloft = t.handAloft = f.lo - 1, t.restless = false, t.pose = PairControl{}, t.poseRead = false;
+            t.lay = t.ground = -1, t.aloft = t.handAloft = f.lo - 1, t.restless = false, t.pose = PairControl{}, t.poseRead = false, t.unseen.lose();
             t.before = field, t.beforeSure = fallen.sure;
             // 前の組の固定が標本の抜けの中にあった時、次の組の出現時刻から着地の終わりと固定時刻をさかのぼって絞る。
             if (begun && pairs > 0) {
@@ -862,6 +878,10 @@ private:
                 const int64_t prevAt = !taken && t.poseRead ? t.poseAt : -1;
                 t.pose = control(p), t.poseRead = true, t.poseAt = c;
                 t.hand = {Cell(p.currentColors[0]), Cell(p.currentColors[1])};
+                if (inputOn_ && i != me_ && fallen.sure) {
+                    if (const PairFact& f = t.at(pairs); taken && f.lo == c && f.hi == c && !f.joined) t.unseen.begin(setup_->timing);
+                    t.unseen.see(field, t.pose, setup_->timing, setup_->rules.speedPercent, taken ? 0 : prevAt < 0 ? -1 : int(std::min<int64_t>(c - prevAt, 99)));
+                } else t.unseen.lose();
                 const int64_t lay = t.lay; // （横たわり始めた時計）
                 lie(t, c, field, old, !taken, prevAt);
                 // 下を押して下がった半段には点が付く
@@ -967,10 +987,10 @@ private:
         }
         // 次に降る列の順：着地の終わりの標本までは、これから降る分の物。降り始めの標本から、その次の分の物（実機の記録：243回の降りの全部）
         if (randomOn_ && seat.garbageRandom && seat.garbageCursor) {
-            const int missed = std::exchange(t.randomMiss, 0);
             const PairFact* f = p.operating ? nullptr : fact(i, pairs - 1);
             const bool after = p.operating || !f || f->fellAt >= 0; // pairs - 1 番の組の後の降りは、もう済んだ（か、始まっている）
             if (after || p.phase != 10) {
+                const int missed = std::exchange(t.randomMiss, 0);
                 const int nextFor = after ? pairs : pairs - 1;
                 if (t.orderFor < 0 || (missed > 0 && t.orderFor != nextFor)) ++orderFound_;
                 t.orderFor = nextFor;
@@ -979,7 +999,10 @@ private:
             }
         }
         else if (randomOn_ && t.orderFor >= 0) {
-            if (!same && ++t.randomMiss >= RANDOM_MISS) {
+            const PairFact& old = t.at(t.orderFor);
+            const bool gap = begun && c > was + 1 && pairs > t.orderFor && old.fellAt < 0 &&
+                             old.done < 0 && (old.soonest < 0 || c > old.soonest);
+            if (gap || (!same && ++t.randomMiss >= RANDOM_MISS)) {
                 t.at(t.orderFor).coming.reset();
                 t.orderFor = -1;
                 t.randomMiss = 0;
@@ -1358,7 +1381,7 @@ private:
         World& w = s.w;
         const int fly[2] = {w.d.player[0].incoming.flyCount, w.d.player[1].incoming.flyCount};
         const GameField before = w.d.player[1 - me_].field;
-        const int bits = advanceUntil(w, until);
+        const int bits = advanceObserved(w, me_, until);
         const int64_t frame = w.d.frame - 1;
         fallsUnseen(s, before);
         for (int i = 0; i < 2; ++i) {
@@ -1428,7 +1451,8 @@ private:
         s.loose[size_t(i)] = int(std::max<int64_t>(0, check - (f.seenLo >= 0 ? f.seenLo : f.uncertain ? f.soonest : std::max(f.notBefore, f.soonest)))) + f.solved.spread;
         // 相手の手の遅れ：出た時の盤が分かり、着地の終わりが SURE フレームより狭い幅で見えた組だけ（連鎖の長さが決まらない組は、終わりも決まらない）。
         // 出たのは幅の一番早い方（earliest）、終わりは遅い方で数えるので、本当の遅れより小さくは測らない。
-        if (i != me_ && !f.late && !f.joined && !f.solved.spread && f.boardSure && p.field == f.board && f.seenLo >= 0 && f.seenHi - f.seenLo < SURE && env::wayTables.ready)
+        if (i != me_ && !f.late && !f.joined && !f.solved.spread && f.boardSure && p.field == f.board &&
+            f.seenLo >= 0 && f.seenHi - f.seenLo < SURE && acquireWays())
             if (const int late = env::lateBy(p.field, f.solved.ids, int(f.seenHi - S), *setup_); late >= 0) s.late = std::max(s.late, late), ++s.lateCount, s.lates.add(late);
         // （net/world.h の putWay と同じ。色だけは、番号から引かずに見た色を使う）
         const int64_t lock = std::max(S, lockOf(f));

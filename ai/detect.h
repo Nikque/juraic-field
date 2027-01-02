@@ -83,7 +83,7 @@ inline constexpr auto COLUMN_BYTES = [] {
     return spread;
 }();
 // The cells and their neighbours above, below, left and right.
-inline FieldBits around(FieldBits b) { return b | b.up() | b.down() | b.left() | b.right(); }
+inline FieldBits around(FieldBits b) { return inAny(inAny(b, b.up(), b.down()), b.left(), b.right()); }
 // The lowest free cell of every column, within the twelve rows.
 inline FieldBits lowestFree(FieldBits occupied) { return (occupied.up() | FieldBits::fill(1)).without(occupied) & MASK_12; }
 
@@ -263,7 +263,7 @@ inline int detect(const GameField& g, const Rules& rules, const Timing& timing, 
     if (first) first->duplicates = 0;
     // (by column, and by colour on a column, as the plain way finds them)
     for (uint64_t left = needs[0] | needs[1] | needs[2]; left; left &= left - 1) {
-        const int at = std::countr_zero(left), x = at >> 3, c = at & 7;
+        const int at = juraic::detail::lowest(left), x = at >> 3, c = at & 7;
         const int n = 3 - 2 * int(needs[0] >> at & 1) - int(needs[1] >> at & 1);
         const Cell color = rules.palette[size_t(c)];
         if (n == 1) out.alone[x] |= uint8_t(1u << color);
@@ -292,7 +292,7 @@ inline int detect(const GameField& g, const Rules& rules, const Timing& timing, 
             const FieldBits gone = erased & occ;
             int previous = -1;
             for (unsigned candidates = byColor[c]; candidates; candidates &= candidates - 1) {
-                const int at = std::countr_zero(candidates);
+                const int at = juraic::detail::lowest(candidates);
                 if (gone == originalErased[at]) { previous = at; break; }
             }
             if (previous >= 0) {
@@ -429,7 +429,7 @@ inline int stallKeysQuiet(const BitField& stall, int8_t keyX[], Cell keyColor[],
     for (int x = 0; x < W; ++x) {
         const unsigned any = unsigned(left[x]) | right[x] | below[x];
         if (!any) continue;
-        const int y = std::countr_zero(any);
+        const int y = juraic::detail::lowest(any);
         if (left[x] && count < most) keyX[count] = int8_t(x), keyColor[count] = stall.get(x - 1, y), ++count;
         if (right[x] && count < most) keyX[count] = int8_t(x), keyColor[count] = stall.get(x + 1, y), ++count;
         if (below[x] && count < most) keyX[count] = int8_t(x), keyColor[count] = stall.get(x, y - 1), ++count;

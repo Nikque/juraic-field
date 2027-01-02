@@ -1,4 +1,5 @@
 #pragma once
+#include "english.h"
 #include <optional>
 // What the game plays, without a window or a device of the system: a round with what is drawn of it (Game), toko,
 // a match on one machine with its AI seats (Versus), the viewer of a replay, and the two checks that run without a
@@ -13,6 +14,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <future>
 #include <memory>
 #include <span>
 #include <sstream>
@@ -193,10 +195,10 @@ inline std::string aiOfLevel(int level, int style) {
     return "lv" + std::to_string(styleLevel(level, 0));
 }
 
-// The AI of a seat as the screen names it, by its name in the sources and the replays (ai/agents.h; Lv50 and Lv51 are
-// "lv50", "lv51" and "lv51ex" there). ex: the seat is marked for the Ex of its level (play/level_ex.h).
+// The AI of a seat as the screen names it, by its name in the sources and the replays (ai/agents.h; Lv50, Lv51 and Lv51Ex
+// have the names "lv50", "lv51" and those of netExRecord there). ex: the seat is marked for the Ex of its level (play/level_ex.h).
 inline std::wstring aiSeatName(const std::string& name, bool ex) {
-    if (name == "lv51ex") return L"Lv51Ex";
+    if (netExOf(name)) return L"Lv51Ex";
     if (name == "lv50" || name == "lv51") return L"Lv" + std::wstring(name.begin() + 2, name.end());
     // (the AI of the game is called Juraic; in the tools, the replays and the sources it is x3, x3q for the one
     //  that hardly pokes, and lv1 to lv35 and lv1q to lv35q for their levels below the top. The two names on the
@@ -204,10 +206,27 @@ inline std::wstring aiSeatName(const std::string& name, bool ex) {
     const int named = ai::levelOf(name), level = named ? named : ai::LEVELS;
     const bool quiet = ai::quietOf(name);
     if (name == "x3" || name == "x3q" || named) return aiLevelName(level, quiet, !quiet && level >= LEVEL_EX_FROM && ex);
-    return L"AI（" + std::wstring(name.begin(), name.end()) + L"）";
+    return ui::tr(L"AI（") + std::wstring(name.begin(), name.end()) + ui::tr(L"）");
 }
 
 // ---- versus ------------------------------------------------------------------------------
+inline bool boostScreen(bool real, int cores) { return !real && cores > 1; }
+
+template<class Say, class Log>
+void reportMissing(const std::wstring& missing, const std::wstring& why, bool real, Say say, Log log) {
+    if (missing.empty()) return;
+    const auto notice = ui::format(L"{0} の代わりに Lv51 が打ちます（{1}）", {missing, why});
+    say(notice, 51);
+    if (real) log(notice);
+}
+
+template<class Load> void retryRoutes(bool asked, bool routes, bool ways, bool defaults, Load load) {
+    if (!asked) return;
+    if (!routes) load(0);
+    if (!ways) load(1);
+    if (!defaults) load(2);
+}
+
 struct Versus {
     // (SetEnd: a set is won and the match goes on - only with Rules::setsNeeded above 1)
     enum State { Ready, Play, RoundEnd, SetEnd, MatchEnd } state = Ready;
@@ -221,6 +240,33 @@ struct Versus {
     Rng seeds{1};
     // A seat is played by a person (null) or by an AI.
     std::unique_ptr<ai::Agent> agent[2];
+    // The AI of a seat begins its round on a thread of its own: up to Lv 39Ex it measures, before the first round of a match,
+    // how fast this machine searches - a tenth of a second and more, in which no frame would be played. The countdown before
+    // the round is longer. Nobody looks into the agent before began(i). (After `agent`: waited for before that goes.)
+    std::future<void> beginning[2];
+    void (*beforeLaunch)() = nullptr;
+    template<class F> static void measureHere(F start) {
+#ifdef _WIN32
+        const int prior = GetThreadPriority(GetCurrentThread());
+        struct Restore {
+            int level;
+            ~Restore() {
+                if (level != THREAD_PRIORITY_NORMAL) SetThreadPriority(GetCurrentThread(), level);
+            }
+        } restore{prior != THREAD_PRIORITY_ERROR_RETURN && prior != THREAD_PRIORITY_NORMAL &&
+                  SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL) ? prior : THREAD_PRIORITY_NORMAL};
+#endif
+        start();
+    }
+    void began(int i) {
+        if (!beginning[i].valid()) return;
+        std::exchange(beginning[i], {}).get();
+        noteAhead(i);
+    }
+    // (the moment of its choices in this round, which an AI may set as the round begins: for the replay)
+    void noteAhead(int i) {
+        if (const ai::PlacementAgent* placing = dynamic_cast<const ai::PlacementAgent*>(agent[i].get())) seatLog[i].ahead = placing->ahead;
+    }
     std::wstring agentName[2];
     bool watching = false; // two AIs are watched: a seat may be told more than the screen shows (Settings::aiPairs and those after it)
     struct Told {
@@ -231,9 +277,10 @@ struct Versus {
     }
     static std::wstring toldText(const Told& t) {
         std::wstring text;
-        for (const auto& [on, name] : {std::pair{t.pairs, L"先の組"}, std::pair{t.columns, L"おじゃま"}, std::pair{t.rival, L"相手"}})
-            if (on) text += (text.empty() ? L"" : L"・") + std::wstring(name);
-        return text.empty() ? text : L"＋" + text;
+        for (const auto& [on, name] : {std::pair{t.pairs, ui::tr(L"先の組")}, std::pair{t.columns, ui::tr(L"おじゃま")},
+                                       std::pair{t.rival, ui::tr(L"相手")}})
+            if (on) text += (text.empty() ? L"" : ui::tr(L"・")) + std::wstring(name);
+        return text.empty() ? text : ui::tr(L"＋") + text;
     }
     // The columns the next garbage of a seat falls in, in the order the game draws them (dropGarbage).
     static std::array<uint8_t, juraic::W> comingColumns(juraic::Rng rng) {
@@ -241,6 +288,21 @@ struct Versus {
         rng.partialShuffle(column.data(), column.size(), column.size() - 1);
         return column;
     }
+    struct ColumnCache {
+        std::optional<Rng> source;
+        std::array<uint8_t, W> order{};
+        ai::GarbageColumns columns;
+
+        void show(const Rng& rng, ai::Observation& out, size_t seat) {
+            if (!source || *source != rng) {
+                source = rng;
+                order = comingColumns(rng);
+                columns = ai::GarbageColumns::of(rng);
+            }
+            out.nextGarbageOrder[seat] = order;
+            out.garbageColumns[seat] = columns;
+        }
+    } columnCache[2];
     Rng agentSeeds{1};
     ai::Observation seen;
     AiLog seatLog[2];       // the AI of each seat as the replay names it, with the seed of its round
@@ -252,7 +314,7 @@ struct Versus {
     std::shared_ptr<lv50::Chance> chance[2];
     bool lv50Away[2]{}; // (Lv39Ex plays the rest of the round there: lv50::replaced)
     bool farAway[2]{};  // (normal Lv51 plays while future pairs are unreadable: lv50::farFallenBack)
-    int64_t farAwayRound = 0, farAwayMatch = 0;
+    int64_t farAwayRound[2]{}, farAwayMatch[2]{}; // (the pairs each seat played so)
     int lv50Seats[2]{}; // (how many seats of Lv50 its threads were shared out for)
     // Lv50 on a seat: asked for, but not playing (the words for the screen; empty: it plays, or was not asked for).
     std::string lv50Missing[2];
@@ -264,6 +326,7 @@ struct Versus {
     // the screen (a self-test plays its frames as fast as they come).
     void seat(int i, const std::string& requested, const Settings& s, bool live = true,
               std::optional<bool> realGameEx = std::nullopt) {
+        began(0), began(1);
         const bool selectedEx = realGameEx.value_or(s.rules.cancel &&
             (ai::namedEx(requested) || (i ? s.aiEx : s.aiEx1)));
         const int requestedLevel = ai::levelOf(requested);
@@ -288,7 +351,6 @@ struct Versus {
         // machine's searches still get their full width, which the AI sets for every round
         // (ai/pace.h, chooseAhead). A self-test: 12 frames before the pair.)
         params.thinkAhead = live ? s.aiLead : 12;
-        params.x3BuildHold = s.aiBuildHold; // (the AI settings: a placement that builds does not fire the main chain while another is left)
         // A level below the top plays with the search of its level, whatever the settings above say, and never a
         // wider one (ai/level.h; on a machine too slow for it the clock still makes it narrower). The threads below
         // follow its number of queues.
@@ -326,6 +388,10 @@ struct Versus {
             // (the Ex of a level, play/level_ex.h: the way that is over soonest - with the cancel, from Lv 36 up, where
             //  the seat is marked so; seat 1 is the 2P side)
             placing->fastestWays = ex || placing->ordinaryFastest;
+            // (played live: the way of the pair to come is searched on a thread of its own once its placement is chosen, and the
+            //  frame the pair appears in finds it there. As many states as the search made in that frame, so the way is the
+            //  same one; a search not done by then is made in the frame as before. The mode of the real game sets its own.)
+            if (live && !realGameEx && placing->fastestWays) placing->fastestAhead = placing->fastestStates;
         }
         agentName[i] = aiSeatName(name, selectedEx);
         told[i] = watching && live && !name.empty() ? toldOf(s, i) : Told{};
@@ -335,13 +401,22 @@ struct Versus {
         lv50Away[i] = farAway[i] = false;
         // (Lv50: the match on the screen only - the Ex of the last level, made above, plays where Lv50 cannot)
         if (live && !realGameEx && !name.empty() && seatNetLevel(s, i)) {
-            const bool both = chance[1 - i] != nullptr;
+            // (watched: the other seat is counted as the settings have it, as it may be seated only after this one)
+            const bool both = watching ? netComes(s, 1 - i) != 0 : chance[1 - i] != nullptr;
             seatLv50(i, s, both ? 2 : 1);
-            if (both && chance[i] && lv50Seats[1 - i] != 2) seatLv50(1 - i, s, 2); // (two of them: the threads are shared out)
+            if (both && chance[i] && chance[1 - i] && lv50Seats[1 - i] != 2) seatLv50(1 - i, s, 2); // (two of them: the threads are shared out)
         }
         if (live && !chance[i] && chance[1 - i] && lv50Seats[1 - i] == 2) seatLv50(1 - i, s, 1); // (one left: all of them again)
+        nameTold();
+    }
+    void nameTold() {
         for (int k = 0; k < 2; ++k)
             if (const auto mark = toldText(told[k]); !mark.empty() && agent[k] && agentName[k].find(mark) == std::wstring::npos) agentName[k] += mark;
+    }
+    // The level of Lv50 or Lv51 that plays on a seat as the settings have it (0: another AI, or not to be had).
+    static int netComes(const Settings& s, int i) {
+        const int net = seatNetLevel(s, i);
+        return net && lv50::ready(net) && lv50::fits(net, s.rules) ? net : 0;
     }
     void seatLv50([[maybe_unused]] int i, [[maybe_unused]] const Settings& s, [[maybe_unused]] int seats) {
 #if JURAIC_NET_SEAT
@@ -350,13 +425,19 @@ struct Versus {
         else if (!lv50::fits(net, s.rules)) lv50Missing[i] = "4色・4個で消えるルール・通常の速さの時だけ打ちます";
         else {
             auto shown = std::make_shared<lv50::Chance>();
-            lv50::wantedThreads = s.aiNetThreads;
-            if (auto made = lv50::makeMatchAgent(net, shown, seats, lv50Missing[i], agent[i], told[i].rival, told[i].pairs)) { // （いまの席の Lv39Ex は、Lv50 が打てなくなった時の控えになる）
+            lv50::wantedThreads = s.aiNetThreads, lv50::fireLost = s.aiFireLost != 0;
+            const auto exOf = [&](int k, bool pairs) {
+                return pairs && seatEx(s, k) && lv50::farAvailable;
+            };
+            const bool ex = exOf(i, told[i].pairs);
+            lv50::Coming coming;
+            if (watching) coming = {netComes(s, 1 - i), exOf(1 - i, toldOf(s, 1 - i).pairs)};
+            else coming.quickDrop = s.quickDrop != 0 && !agent[1 - i];
+            if (auto made = lv50::makeMatchAgent(net, shown, seats, lv50Missing[i], agent[i], told[i].rival, ex, agent[1 - i].get(), coming)) { // （いまの席の Lv39Ex は、Lv50 が打てなくなった時の控えになる）
                 agent[i] = std::move(made), chance[i] = std::move(shown), lv50Seats[i] = seats;
-                const bool farNet = net == 51 && told[i].pairs && lv50::farAvailable;
-                agentName[i] = L"Lv" + std::to_wstring(net) + (farNet ? L"Ex" : L"");
+                agentName[i] = ex ? L"Lv51Ex" : L"Lv" + std::to_wstring(net);
                 seatLog[i] = AiLog{};
-                seatLog[i].name = "lv" + std::to_string(net) + (farNet ? "ex" : "");
+                seatLog[i].name = ex ? "lv51ex" : "lv" + std::to_string(net);
             }
         }
 #endif
@@ -364,34 +445,51 @@ struct Versus {
     // The match is left: Lv50 is let go of, with the large memory it thinks in (another AI stays until the next match
     // seats its own).
     void leave() {
-        for (int i = 0; i < 2; ++i)
-            if (chance[i]) agent[i].reset(), chance[i].reset();
+        for (int i = 0; i < 2; ++i) {
+            picked[i] = false; // (a level changed at its end was for the match after it)
+            if (chance[i]) began(i), agent[i].reset(), chance[i].reset();
+        }
     }
     void startMatch(const Settings& s, uint64_t seed) {
         seeds = Rng(seed);
         agentSeeds = Rng(seed, ai::AGENT_STREAM);
         wins[0] = wins[1] = sets[0] = sets[1] = 0;
         weak = false;
-        farAwayRound = farAwayMatch = 0;
+        for (int i = 0; i < 2; ++i) farAwayRound[i] = farAwayMatch[i] = 0;
         replay = Replay{s, 2, TIMING_VERSION, {}};
         notesKept = true;
+        // (a seat made for two of them whose other one could not be made: all the threads are its own)
+        for (int i = 0; i < 2; ++i)
+            if (chance[i] && lv50Seats[i] != (chance[1 - i] ? 2 : 1)) seatLv50(i, s, chance[1 - i] ? 2 : 1), nameTold();
         startRound(s);
     }
     void startRound(const Settings& s) {
+        began(0), began(1);
         keepNotes();
         game.start(s.rules, seeds.next() % 1000000000ull, 2);
         for (int i = 0; i < 2; ++i) {
             lv50Away[i] = farAway[i] = false;
             if (!agent[i]) continue;
-            agent[i]->startRound(i, seatLog[i].seed = agentSeeds.next());
-            // (the moment of its choices in this round, which an AI may set as the round begins: for the replay)
-            if (const ai::PlacementAgent* placing = dynamic_cast<const ai::PlacementAgent*>(agent[i].get())) seatLog[i].ahead = placing->ahead;
+            const uint64_t seed = seatLog[i].seed = agentSeeds.next();
+            if (const ai::X3Agent* x3 = dynamic_cast<const ai::X3Agent*>(agent[i].get()); x3 && x3->budgetMs() > 0) {
+                try {
+                    if (beforeLaunch) beforeLaunch();
+                    beginning[i] = ai::thinkAside([mine = agent[i].get(), i, seed] { mine->startRound(i, seed); });
+                    continue;
+                } catch (const std::system_error&) {
+                } catch (const std::bad_alloc&) {
+                }
+                measureHere([&] { agent[i]->startRound(i, seed); });
+            } else agent[i]->startRound(i, seed);
+            noteAhead(i);
         }
         state = Ready, timer = 90, paused = false;
     }
-    // The round is over (or left): it goes to the replay, with the AI of its seats and the win chances they read.
+    // The round is over (or left): it goes to the replay, with how it stands, the AI of its seats and the win chances they read.
     void keepRound() {
+        began(0), began(1);
         int64_t reads = 0;
+        game.log.result = roundSummary(game.round);
         for (int i = 0; i < 2; ++i) {
             if (agent[i]) game.log.ai[i] = seatLog[i];
             if (chance[i]) game.log.chance[i] = chance[i]->read(reads);
@@ -435,8 +533,22 @@ struct Versus {
                     }
         }
     }
+    void countdown() {
+        if (paused || state != Ready || (!chance[0] && !chance[1])) return;
+        for (int i = 0; i < 2; ++i) {
+            if (beginning[i].valid() && beginning[i].wait_for(std::chrono::seconds(0)) != std::future_status::ready)
+                return;
+            if (chance[i] && !lv50::begun(agent[i].get())) return;
+        }
+        for (int i = 0; i < 2; ++i) {
+            if (!chance[i]) continue;
+            ai::observe(game.round, i, seen);
+            lv50::waiting(*agent[i], seen);
+        }
+    }
     // The buttons of an AI seat for the frame that is played next.
     uint8_t agentButtons(int i) {
+        began(i);
         ai::observe(game.round, i, seen);
         if (told[i].pairs) { // (every pair of the round: the 128 of the table, from the one that appears next on)
             const int n = std::max(game.round.player[0].nextPair, game.round.player[1].nextPair) + TSUMO_PAIRS;
@@ -446,13 +558,12 @@ struct Versus {
                 for (int k = had; k < n; ++k) to.pairs[size_t(k)] = from.pair(k);
             };
             more(game.round.tsumo, seen.tsumo);
+            seen.fixedPairs = !seen.ownTsumo;
             if (seen.ownTsumo) more(game.round.tsumo1, seen.tsumo1);
         }
         if (told[i].columns)
-            for (size_t k = 0; k < size_t(game.round.players); ++k) { // (the levels up to Lv 39Ex read the next drop only)
-                seen.nextGarbageOrder[k] = comingColumns(game.round.garbageRng[k]);
-                seen.garbageColumns[k] = ai::GarbageColumns::of(game.round.garbageRng[k]);
-            }
+            for (size_t k = 0; k < size_t(game.round.players); ++k)
+                columnCache[k].show(game.round.garbageRng[k], seen, k);
         return agent[i]->frame(seen);
     }
 };
@@ -463,6 +574,22 @@ struct Viewer {
     Game game;
     size_t round = 0, frame = 0;
     bool paused = false, finished = false;
+    bool differs = false;
+
+    const wchar_t* openingNotice(std::optional<bool> same) {
+        differs = same == false;
+        if (replay.timingVersion < TIMING_VERSION)
+            return ui::tr(L"前の版で保存したリプレイです。記録した時と違う進み方をするかもしれません");
+        if (differs) return ui::tr(L"記録と違う進み方になりました");
+        if (!same && replay.timingVersion > TIMING_VERSION)
+            return ui::tr(L"このソフトより新しい版で保存したリプレイです。記録した時と違う進み方をするかもしれません");
+        return nullptr;
+    }
+    const wchar_t* finish() {
+        finished = true;
+        if (differs && replay.timingVersion < TIMING_VERSION) return ui::tr(L"記録と違う進み方になりました");
+        return nullptr;
+    }
     std::wstring name;
     int wins[2]{};        // rounds won so far in the set on the screen, for the stars between the fields
     int sets[2]{};        // the sets that are over (a replay with Rules::setsNeeded above 1)
@@ -471,9 +598,88 @@ struct Viewer {
     static constexpr int ROUND_REST = 2 * FPS;
     int rest = 0; // the frames it has stayed so far
 
+    // The frames of the round on the screen that are kept to go back to: its first, every one a pair appeared in, and one
+    // every MARK_EVERY frames at least. What lies after one is played again from it, with what is drawn: the same frames.
+    struct Mark : MoveStart {
+        bool pair = false;                   // a pair appeared in it, or the round began
+        std::unique_ptr<LinkedRound> linked; // (a match of two machines: Game::linked)
+    };
+    static constexpr size_t MARK_EVERY = 300;
+    std::vector<Mark> marks;
+    struct Standing {
+        int wins[2]{}, sets[2]{};
+    };
+    std::vector<Standing> began; // the wins and sets as each round began, up to the one on the screen
+
+    std::optional<size_t> lastUndo;
+
     void startRound() {
+        lastUndo.reset();
         game.startReplay(replay, replay.rounds[round]);
         frame = 0, rest = 0, counted = false;
+        began.resize(round);
+        began.push_back({{wins[0], wins[1]}, {sets[0], sets[1]}});
+        marks.clear(), keep(true);
+    }
+    void keep(bool pair) {
+        Mark& mark = marks.emplace_back();
+        mark.take(game), mark.pair = pair;
+        if (game.linked) mark.linked = std::make_unique<LinkedRound>(*game.linked);
+    }
+    // Plays the next frame of the round on the screen, which is not played() yet.
+    void step(PlayerEvents events[2]) {
+        const uint16_t f = replay.rounds[round].frames[frame++];
+        const uint8_t buttons[2] = {uint8_t(f & 255), uint8_t(f >> 8)};
+        game.step(buttons, events);
+        countRound();
+        // (played again after going back: what was kept then still is)
+        const bool pair = events[0].spawned || events[1].spawned;
+        if (frame > marks.back().frames && (pair || frame >= marks.back().frames + MARK_EVERY)) keep(pair);
+    }
+    // To a frame of the round on the screen that was shown before.
+    void seek(size_t to) {
+        lastUndo.reset();
+        size_t at = marks.size() - 1;
+        while (marks[at].frames > to) --at;
+        marks[at].give(game);
+        if (marks[at].linked) *game.linked = *marks[at].linked;
+        frame = marks[at].frames, rest = 0, counted = finished = false;
+        for (int i = 0; i < 2; ++i) wins[i] = began[round].wins[i], sets[i] = began[round].sets[i];
+        PlayerEvents events[2];
+        while (frame < to) step(events);
+        countRound(); // (a pair can appear in the frame that ends the round)
+    }
+    // To the end of the round before the one on the screen.
+    void roundBefore() {
+        --round, finished = false;
+        for (int i = 0; i < 2; ++i) wins[i] = began[round].wins[i], sets[i] = began[round].sets[i];
+        startRound();
+        PlayerEvents events[2];
+        while (!played()) step(events);
+    }
+    // Back by `frames` frames, and no further than the first of the round; from there to the end of the round before.
+    // False: at the first frame of the replay.
+    bool back(size_t frames) {
+        if (frame) seek(frame > frames ? frame - frames : 0);
+        else if (round) roundBefore();
+        else return false;
+        return true;
+    }
+    // A repeated press starts from the last jump, even if playback has advanced in between. speed: frames an update plays.
+    bool backPair(int speed = 1) {
+        // Only the interval between presses matters. Never discard recent spawns on the first press.
+        size_t before = lastUndo && frame - *lastUndo <= size_t(speed) * FPS / 2 ? *lastUndo : frame;
+        for (;;) {
+            for (size_t at = marks.size(); at-- > 1;) {
+                if (!marks[at].pair || marks[at].frames >= before) continue;
+                seek(marks[at].frames);
+                lastUndo = frame;
+                return true;
+            }
+            if (!round) return back(frame);
+            roundBefore();
+            before = frame + 1;
+        }
     }
     // The round on the screen has been played to its end; true once it has stayed for its time as well.
     bool played() const { return frame >= replay.rounds[round].frames.size() || game.round.state != RoundState::Playing; }
@@ -517,33 +723,61 @@ struct Viewer {
     }
 };
 
-// A replay played from its buttons without a window: for every round one line that tells how it ended
-// (roundSummary). --check-replay writes them; a self test compares them with the rounds as they were played.
-inline std::string replayResult(const Replay& replay) {
+// A round of a replay played from its buttons without a window: how it ended (roundSummary).
+inline std::string roundPlayed(Game& game, const Replay& replay, const RoundLog& log) {
+    game.startReplay(replay, log);
+    for (const uint16_t f : log.frames) {
+        const uint8_t buttons[2] = {uint8_t(f & 255), uint8_t(f >> 8)};
+        PlayerEvents e[2];
+        game.step(buttons, e);
+    }
+    return roundSummary(game.round);
+}
+inline bool resultMatches(const RoundLog& log, const Round& round, const std::string& summary) {
+    if (round.players == 1 && log.result.find(" pair ") != std::string::npos)
+        return log.result == soloResult(round, summary);
+    return log.result == summary;
+}
+
+// Play each round once and compare recorded results while the final position is available.
+inline std::string replayResult(const Replay& replay, bool* differs = nullptr) {
     const auto game = std::make_unique<Game>();
     std::string result;
+    if (differs) *differs = false;
     for (const RoundLog& log : replay.rounds) {
-        game->startReplay(replay, log);
-        for (const uint16_t f : log.frames) {
-            const uint8_t buttons[2] = {uint8_t(f & 255), uint8_t(f >> 8)};
-            PlayerEvents e[2];
-            game->step(buttons, e);
-        }
-        result += roundSummary(game->round) + '\n';
+        const auto line = roundPlayed(*game, replay, log);
+        if (differs && !log.result.empty() && !resultMatches(log, game->round, line)) *differs = true;
+        result += line + '\n';
     }
     return result;
+}
+// Does a replay go as the game did that it records: does every round end as its line says (RoundLog::result)?
+// Nothing when none ends otherwise but one has no such line (a version before 1.3).
+inline std::optional<bool> asRecorded(const Replay& replay) {
+    const auto game = std::make_unique<Game>();
+    bool all = true;
+    for (const RoundLog& log : replay.rounds) {
+        if (log.result.empty()) all = false;
+        else {
+            const auto line = roundPlayed(*game, replay, log);
+            if (!resultMatches(log, game->round, line)) return false;
+        }
+    }
+    return all ? std::optional<bool>(true) : std::nullopt;
 }
 
 // Plays a replay without a window, the way the viewer does (loadReplay, then
 // Game::step with the recorded buttons), and writes how every round ended to
-// <file>.result. Returns 0; 7 when the file cannot be read; 8 when
+// <file>.result. Returns 0; 7 when the file cannot be read; 8 when a round ends
+// otherwise than the file says (asRecorded), or when
 // <file>.expected exists and says something else (tools/ai_match writes it);
 // 9 when requireExpected is set and <file>.expected is missing or cannot be read;
 // 10 when <file>.result cannot be written whole.
 inline int checkReplay(const std::filesystem::path& file, bool requireExpected = false) {
     Replay replay;
     if (!loadReplay(file, replay)) return 7;
-    const std::string result = replayResult(replay);
+    bool other = false;
+    const std::string result = replayResult(replay, &other);
     std::filesystem::path resultFile = file, expectedFile = file;
     {
         std::ofstream out(resultFile += ".result", std::ios::binary);
@@ -552,10 +786,10 @@ inline int checkReplay(const std::filesystem::path& file, bool requireExpected =
         if (!out) return 10;
     }
     std::ifstream expected(expectedFile += ".expected", std::ios::binary);
-    if (!expected) return requireExpected ? 9 : 0;
+    if (!expected) return requireExpected ? 9 : other ? 8 : 0;
     std::stringstream text;
     text << expected.rdbuf();
-    return text.str() == result ? 0 : 8;
+    return text.str() == result && !other ? 0 : 8;
 }
 
 // A match over UDP without a window, a script in the own seat (--net-test): the host listens on this machine only

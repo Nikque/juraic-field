@@ -4,8 +4,12 @@
 // DirectWrite lays it out on Windows closely enough: one line, in a box, from its top, left, centred or right.
 #include <set>
 #include "raster.h"
+#if defined(__ANDROID__) || defined(JURAIC_MOBILE_TEST)
+#include "mobile_layer.h"
+#endif
 #include "../third_party/stb/stb_truetype.h"
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cmath>
 #include <filesystem>
@@ -67,6 +71,11 @@ struct Face {
 
 struct GfxBase {
     Raster raster;
+#if defined(__ANDROID__) || defined(JURAIC_MOBILE_TEST)
+    MobileLayer labels[20], fields[2];
+    int label = 0, field = -1;
+    bool* shown = nullptr;
+#endif
     // The normal and the bold weight. Text is drawn bold at every size, the nearest to the weights of Windows (semi-bold
     // for the two smaller sizes, bold for the larger); without a bold file, normal.
     Face face[2];
@@ -89,9 +98,14 @@ struct GfxBase {
             }
         }
     }
+    void beginText() { nextLine = 0; }
     // A frame of width x height pixels: cleared, the canvas fitted into its middle.
     void begin(int width, int height, ColorF background) {
         if (width != raster.width || height != raster.height) raster.resize(width, height);
+#if defined(__ANDROID__) || defined(JURAIC_MOBILE_TEST)
+        label = 0;
+        field = -1;
+#endif
         raster.clips.clear();
         raster.clear(background);
         raster.fit();
@@ -120,20 +134,65 @@ private:
         Face& f = face[face[1].ready ? 1 : 0];
         if (!f.ready) return;
         // (the characters and the room each takes, once for the line and its edge)
-        Line l;
-        l.px = size * raster.scale; // (the size in pixels of the window)
-        l.text = toChars(s);
-        l.advance.resize(l.text.size()), l.kern.resize(l.text.size());
-        for (size_t i = 0; i < l.text.size(); ++i) {
-            l.advance[i] = f.glyph(l.px, l.text[i]).advance;
-            l.kern[i] = i + 1 < l.text.size() ? float(stbtt_GetCodepointKernAdvance(&f.info, int(l.text[i]), int(l.text[i + 1]))) * f.scaleFor(l.px) : 0;
-            l.width += l.advance[i];
-            if (i + 1 < l.text.size()) l.width += l.kern[i];
+        Line temporary;
+        Line& l = nextLine == lines.size() ? temporary : lines[nextLine++];
+        const float px = size * raster.scale;
+        if (l.px != px || l.source != s || l.font != &f) {
+            l.source = s;
+            l.font = &f;
+            l.px = px;
+            l.width = 0;
+            l.text = toChars(s);
+            l.advance.resize(l.text.size());
+            l.kern.resize(l.text.size());
+            for (size_t i = 0; i < l.text.size(); ++i) {
+                l.advance[i] = f.glyph(l.px, l.text[i]).advance;
+                l.kern[i] = i + 1 < l.text.size()
+                    ? float(stbtt_GetCodepointKernAdvance(&f.info, int(l.text[i]), int(l.text[i + 1]))) * f.scaleFor(px)
+                    : 0;
+                l.width += l.advance[i];
+                if (i + 1 < l.text.size()) l.width += l.kern[i];
+            }
         }
         if (fit && l.width > w * raster.scale) {
             drawText(s, x, y, w, size * w * raster.scale / l.width, c, align, false, level);
             return;
         }
+#if defined(__ANDROID__) || defined(JURAIC_MOBILE_TEST)
+        if (!level && !s.empty() && label < 20 && raster.clips.size() <= 1) {
+            const float scale = raster.scale;
+            const float left = x * scale + raster.dx, box = w * scale;
+            float pen = align < 0 ? left : align == 0 ? left + (box - l.width) / 2 : left + box - l.width;
+            const float base = y * scale + raster.dy + f.ascent(l.px) + 0.22f * l.px;
+            const int pad = int(std::ceil(scale * 1.5f)) + 2;
+            Raster::Box b{raster.width, raster.height, 0, 0};
+            for (size_t i = 0; i < l.text.size(); ++i) {
+                const auto& g = f.glyph(l.px, l.text[i]);
+                const int u = int(std::lround(pen)) + g.x, v = int(std::lround(base)) + g.y;
+                b.x0 = std::min(b.x0, u - pad);
+                b.y0 = std::min(b.y0, v - pad);
+                b.x1 = std::max(b.x1, u + g.w + pad);
+                b.y1 = std::max(b.y1, v + g.h + pad);
+                pen += l.advance[i];
+                if (i + 1 < l.text.size()) pen += l.kern[i];
+            }
+            if (!raster.clips.empty()) {
+                const auto clip = raster.clips.back();
+                b.x0 = std::max(b.x0, clip.x0);
+                b.y0 = std::max(b.y0, clip.y0);
+                b.x1 = std::min(b.x1, clip.x1);
+                b.y1 = std::min(b.y1, clip.y1);
+            }
+            labels[label++].draw(raster, b, s, {x, y, w, size, c.r, c.g, c.b, c.a, float(align),
+                                  float(shadow), float(raster.width), float(raster.height)},
+                                  [&] { paintLine(f, l, x, y, w, c, align, level); });
+            return;
+        }
+        paintLine(f, l, x, y, w, c, align, level);
+    }
+    struct Line;
+    void paintLine(Face& f, const Line& l, float x, float y, float w, ColorF c, int align, const TextTint* level) {
+#endif
         if (shadow) {
             // (a picture is behind the game: every text gets a dark edge, so that it can be read on any picture)
             for (int k = 0; k < 4; ++k) line(f, l, x + (k & 1 ? 1.5f : -1.5f), y + (k & 2 ? 1.5f : -1.5f), w, colorF(0, 0, 0, 0.7f * c.a), align);
@@ -142,10 +201,15 @@ private:
     }
 
     struct Line {
+        const Face* font = nullptr;
+        std::wstring source;
         float px = 0, width = 0;
         std::u32string text;
         std::vector<float> advance, kern; // by character: its advance, and the kerning to the next one
     };
+    std::array<Line, 64> lines;
+    size_t nextLine = 0;
+
     void line(Face& f, const Line& l, float x, float y, float w, ColorF c, int align, const TextTint* level = nullptr) {
         const float left = x * raster.scale + raster.dx, boxW = w * raster.scale;
         float pen = align < 0 ? left : align == 0 ? left + (boxW - l.width) / 2 : left + boxW - l.width;

@@ -92,8 +92,8 @@ struct Timing {
     // less than this (LOCK_WAIT_FLOOR).
     int lockWait = LOCK_WAIT_FLOOR;
     int maxLandings = 8;
-    // The real game: the down button on the ground keeps the count of the fall; the pair leaves the hands after eight floor
-    // kicks or a lock by itself, and locks once the wait of its last turn is over.
+    // Count supported downward turns and saturated falls once per frame.
+    // The last turn finishes before the pair locks.
     int groundDropReady = 0;
     int floorKickLimit = 0;
     int quickFirstEndsTurn = 0; // the first press of a quick turn ends the wait of the turn before it
@@ -189,7 +189,7 @@ struct Timing {
 
     // ---- rules of another model of the real game (off: the rules above) ----
     // The model of an AI that plays the real game by its memory publishes its fastest buttons frame by frame for fourteen
-    // fields (https://hahho.dev/puyo-ai-controls, read 2026-11-15). Played here, the pairs are where that model has them
+    // fields. Played here, the pairs are where that model has them
     // in every frame until this engine locks them - always earlier than that model does. With the six rules below the
     // pairs are where it has them, and lock when it locks them, in all fourteen (one frame of one sample apart) and in
     // the 56 replays of that page made with buttons a person can press (directions held, buttons pressed before the
@@ -234,9 +234,8 @@ struct Timing {
     // lies on as it did; it starts anew in that frame. (One pair in the records, and what the author of the other
     // model says of it; a quick turn in a groove keeps the clock: one pair.)
     bool turnDropsRest = false;
-    // After a floor kick that leaves the pair in the air (it was half a cell above the ground) the down button does not
-    // make it fall: the pair steps down when its own fall brings the next half step, from Timing::liftGain, the frame of
-    // the kick not counted - seven frames in the upper half, the half step in the eighth (twenty kicks, all so).
+    // With floorKickLimit a lift holds the clock for turnLockFrames frames, including the kick.
+    // A turn ends the hold at once. Without floorKickLimit the next half step ends the hold.
     bool liftWaits = false;
     // A pair that lay and was kicked up from the floor (turned child down with no room below) has
     // no clock of the landing animation until it is turned again - lying on its child for the seven frames after that
@@ -247,8 +246,7 @@ struct Timing {
     // whatever is held - also in the second frame of a move; not when the turn takes the child below the axis (records of
     // the real game: 71 such turns of 71, four of them with no down button).
     bool turnOffFalls = false;
-    // Timing::liftWaits also for a pair that stands on its child after the kick: moved off that ledge with the
-    // down button held, it hangs until its own half step comes, in the eighth frame after the kick (two pairs).
+    // Keep the lift while the pair stands on its child.
     bool liftHolds = false;
     // Timing::quickRise: the down button makes the pair fall at once, in the frame of the quick turn too (a pair in
     // the upper half was back where it was in that frame: three pairs; one frame later: four).
@@ -450,7 +448,7 @@ inline constexpr Timing recordedRules(Timing t) {
     t.restBoth = true, t.turnDropsRest = true, t.liftWaits = true, t.quickRise = 5;
     t.liftEndsRest = true, t.turnOffFalls = true, t.liftHolds = true, t.riseYields = true, t.riseStays = true, t.riseCounts = true, t.riseAgain = true, t.riseKeepsRest = true;
     t.quickTurnLock = 7; // as read on the real game
-    t.groundDropReady = 1, t.floorKickLimit = 1, t.quickFirstEndsTurn = 1;
+    t.groundDropReady = 1, t.floorKickLimit = 1, t.maxLandings = 9, t.quickFirstEndsTurn = 1;
     t.nextShown = 2; // the new pair is known two frames before the first frame it can be moved in
     return t;
 }

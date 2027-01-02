@@ -32,7 +32,7 @@ struct MidgameAttacks {
 class MidgameBeam {
 public:
     // Returns false when `stop` cuts the beam before its last layer: set.tactical then holds the layers made before.
-    template<class Stop>
+    template<bool skipEmpty = true, class Stop>
     static bool extend(const Observation& o, const Params& p, uint64_t seed, PlanSet& set, Stop stop) {
         const int limit = std::min(set.knownCount, MIDGAME_PLAN_PAIRS);
         if (!set.pairCount || limit < 2 || p.handWait > 0) return true;
@@ -76,6 +76,11 @@ public:
             std::array<Plan, PLACEMENTS> mains{};
             for (const Node& parent : current) {
                 if (stop()) return false;
+                // At the last pair there can be no reshape or continuation.
+                // Fires from an unchanged prefix are already in the exhaustive search.
+                if constexpr (skipEmpty)
+                    if (depth + 1 == limit && depth < set.pairCount && !parent.reshaped &&
+                        fastestReadBy == FastestClock::time_point::max()) continue;
                 const auto& field = parent.duel.player[who].field;
                 const unsigned legal = knownPlacements(field, set, depth, p);
                 for (int id = 0; id < PLACEMENTS; ++id) {
@@ -218,7 +223,7 @@ struct MidgameShelter {
     unsigned safe = 0;   // a quiet first placement supports a clean reply to each threat
 };
 
-template<class Stop>
+template<bool lazy = true, class Stop>
 MidgameShelter findMidgameShelter(const Observation& o, const PlanSet& mine, const PlanSet& theirs, unsigned legal,
                                 const Params& p, uint64_t seed, Stop stop, int ahead = 1) {
     if (p.handWait > 0 || !mine.pairCount || !theirs.pairCount || o.self().field.f.count() < 36 || stop()) return {};
@@ -226,17 +231,22 @@ MidgameShelter findMidgameShelter(const Observation& o, const PlanSet& mine, con
     for (const Plan& plan : mine.plans) if (plan.fireDepth == 1) starts &= ~(1u << plan.id[0]);
     MidgameShelter result{0, starts};
     bool threatened = false;
-    Duel before(o, seed);
-    if (before.player[theirs.who].phase != DuelPhase::Control && !toPairOf(before, theirs.who, o.frame + 6000)) return {};
+    std::optional<Duel> before;
+    const auto prepare = [&] {
+        auto& d = before.emplace(o, seed);
+        return d.player[theirs.who].phase == DuelPhase::Control || toPairOf(d, theirs.who, o.frame + 6000);
+    };
+    if (!lazy && !prepare()) return {};
     for (const auto* threats : {&theirs.plans, &theirs.tactical}) for (const Plan& threat : *threats) {
         if (threat.fireDepth != 1 || threat.chains > 4 || threat.sent < 2 * W || threat.allClear) continue;
+        if (!before && !prepare()) return {};
         if (stop()) return {};
         const Duel isolated = playOut(o, mine, nullptr, theirs, &threat, p, seed, true);
         const auto& fire = isolated.player[theirs.who];
         if (fire.moves != o.opponent().moves + 1 || !fire.chain.chains || isolated.player[mine.who].incoming.total() < 2 * W) continue;
         threatened = true;
         const Placement at = placement(threat.id[0]);
-        GameField field = before.player[theirs.who].field;
+        GameField field = before->player[theirs.who].field;
         const PlaceResult placed = juraic::place(field, at, theirs.pair[0]);
         const int64_t landed = fire.lockFrame + o.timing.lockToCheck(placed.split, placed.lockY, o.timing.dropRested());
         // (FASTEST_BOUND: no sooner than the straight way shows the chain; a chain the straight way does not fire is not
@@ -245,21 +255,27 @@ MidgameShelter findMidgameShelter(const Observation& o, const PlanSet& mine, con
         const int64_t reveals = straight < 0 ? INT64_MAX : straight;
         std::array<int64_t, PLACEMENTS> nextOwn{};
         std::array<std::optional<Duel>, PLACEMENTS> afterHold;
-        for (unsigned pending = starts; pending; pending &= pending - 1) {
-            if (stop()) return {};
-            const int id = std::countr_zero(pending);
+        const auto holdOne = [&](int id) {
+            if (afterHold[id]) return;
             Plan hold;
             hold.count = 1;
             hold.id[0] = int8_t(id);
             afterHold[id] = playOut(o, mine, &hold, theirs, &threat, p, seed, true);
             const auto& own = afterHold[id]->player[mine.who];
             if (own.moves == o.self().moves + 1 && own.phase == DuelPhase::Control) nextOwn[id] = own.spawnFrame;
+        };
+        const bool defer = lazy && fastestReadBy == FastestClock::time_point::max();
+        for (unsigned pending = starts; pending; pending &= pending - 1) {
+            if (stop()) return {};
+            if (!defer) holdOne(std::countr_zero(pending));
         }
         unsigned answered = 0;
         for (const auto* replies : {&mine.plans, &mine.tactical}) for (const Plan& reply : *replies) {
             if (!reply.fireDepth || reply.allClear || reply.mainAfter < threat.points) continue;
             const unsigned bit = 1u << reply.id[0];
-            if (!(bit & result.safe) || (bit & answered) || !seenBeforeChoice(reveals, nextOwn[reply.id[0]], ahead, p.seeLate)) continue;
+            if (!(bit & result.safe) || (bit & answered)) continue;
+            if (defer) holdOne(reply.id[0]);
+            if (!seenBeforeChoice(reveals, nextOwn[reply.id[0]], ahead, p.seeLate)) continue;
             if (stop()) return {};
             const Duel exchange = playOut(o, mine, &reply, theirs, &threat, p, seed, true);
             const auto& own = exchange.player[mine.who];
@@ -273,6 +289,7 @@ MidgameShelter findMidgameShelter(const Observation& o, const PlanSet& mine, con
             const int id = std::countr_zero(pending);
             Plan hold;
             hold.id[0] = int8_t(id);
+            if (defer) holdOne(id);
             const auto& own = afterHold[id]->player[mine.who];
             if (own.moves != o.self().moves + 1) continue;
             if (own.fallen >= 2 * W) {

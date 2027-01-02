@@ -147,7 +147,7 @@ struct Games {
         const feat::Ways ways = feat::waysOf(q.field, *w.setup);
         m.table.clear();
         m.prepare(root, params);
-        const tree::Node& n = m.table[m.rival];
+        const tree::Node n = m.peek(m.rival);
         Seen s;
         s.late = root.rivalDelay, s.now = now, s.spawn = q.spawnFrame, s.held = now - root.rivalBehind, s.pair = q.nextPair - 1, s.field = q.field, s.hand = handOf(w, 1);
         s.open = (n.open ? n.open : n.legal) & m.rivalMask, s.slow = m.rivalSlow, s.lost = n.dead;
@@ -527,7 +527,7 @@ struct Games {
                 continue;
             }
             m.run(p, 400);
-            const tree::Node& n = m.table[m.rival];
+            const tree::Node n = m.peek(m.rival);
             int all = 0, his = 0, other = 0;
             for (int id = 0; id < PLACEMENTS; ++id) {
                 all += n.n[id], (good >> id & 1 ? his : other) = std::max(good >> id & 1 ? his : other, n.n[id]);

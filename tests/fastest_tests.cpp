@@ -1,20 +1,23 @@
 // The ways of ai/fastest.h (InputPlanner::fastest) and the rules of the other model (Timing::landThenLock and those after
 // it, OTHER_MODEL_TIMING):
-//  1. the fastest buttons another AI for the real game publishes for fourteen fields (https://hahho.dev/puyo-ai-controls,
-//     read 2026-11-15), played with those rules, lock each pair in the frame and at the placement that model has;
+//  1. the inputs another AI publishes for fourteen fields,
+//     played with those rules, lock each pair in the frame and at the placement that model has;
 //  2. the ways of the search are never over later than the straight way, nor than the published buttons;
 //  3. they are over as soon as a search of every button without an estimate finds;
-//  4. without the cancel, the estimate of the search is never more than what a pair played with random buttons takes;
+//  4. without the cancel, the estimates of the lock and the end never exceed what random inputs take;
 //  5. a table of the ends, printed.
 #include "../ai/input.h"
 #include "../game/match.h"
 #include "../play/memory/primary_timing14.h"
 #include <chrono>
 #include <cstdio>
+#include <functional>
 #include <iostream>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <type_traits>
 #include <unordered_set>
 #include <vector>
 
@@ -27,7 +30,10 @@ static void check(bool ok, const std::string& message) {
 
 static const Timing& TM = DEFAULT_TIMING;
 static const Timing& OM = OTHER_MODEL_TIMING;
-static const char* timingName(const Timing& t) { return t.landThenLock ? "other model" : "default"; }
+static const char* timingName(const Timing& t) {
+    if (t.floorKickLimit) return t.quickDownDrag ? "recorded with drag" : "recorded";
+    return t.landThenLock ? "other model" : "default";
+}
 
 // A field of garbage pieces from its rows, the lowest first ('O' a piece).
 static GameField fieldOf(const std::vector<std::string>& rows) {
@@ -177,6 +183,42 @@ static void testNeverLater(const Timing& t) {
     std::cout << "never later (" << timingName(t) << "): " << ways << " ways, " << sooner << " over sooner (" << saved << " frames in all), " << states
               << " states, " << gaveUp << " searches given up\n";
 }
+// The searches made ahead on threads of their own (prepareFastest, prepareReverse) give the ways planSure and planFastestEquivalent find
+// themselves, button for button; those overtaken by another are given up, and what comes after them is not theirs.
+static void testAheadSame(const Timing& t) {
+    Rules rules;
+    rules.cancel = true;
+    int ways = 0, flipped = 0;
+    int64_t used = 0, missed = 0;
+    InputPlanner ahead; // (one planner for all of them, as in a match)
+    ahead.fastest = true, ahead.fastestAhead = ahead.fastestStates, ahead.aheadWaits = true;
+    for (size_t f = 0; f < FIELDS.size(); ++f) {
+        const GameField g = fieldOf(FIELDS[f]);
+        const unsigned legal = legalPlacements(g);
+        const PairControl from = spawnPair(t);
+        for (const Pair pair : {Pair{Cell(1), Cell(2)}, Pair{Cell(1), Cell(1)}})
+            for (int id = 0; id < PLACEMENTS; ++id) {
+                if (!(legal >> id & 1) || (pair.axis != pair.child && id % 3)) continue;
+                InputPlanner now;
+                now.fastest = true;
+                InputPath a, b;
+                int idA = id, idB = id;
+                const bool foundA = now.planFastestEquivalent(g, from, idA, legal, pair, t, rules, a);
+                if (id % 4 == 0) ahead.prepareFastest(g, from, placement((id + 7) % PLACEMENTS), t, 100); // (overtaken at once)
+                ahead.prepareFastest(g, from, placement(id), t, 100);
+                ahead.prepareReverse(g, from, id, legal, pair, t, rules);
+                const int64_t before = ahead.aheadMissed;
+                const bool foundB = ahead.planFastestEquivalent(g, from, idB, legal, pair, t, rules, b);
+                missed += ahead.aheadMissed - before;
+                check(foundA == foundB && idA == idB && a.buttons == b.buttons && a.softDropRows == b.softDropRows,
+                      std::string(timingName(t)) + ", field " + std::to_string(f) + ", " + name(placement(id)) + ": another way made ahead");
+                ++ways, flipped += idA != id;
+            }
+    }
+    used = ahead.aheadUsed;
+    check(ways > 150 && flipped > 0 && used > ways && !missed, "the searches made ahead are not taken (" + std::to_string(used) + " taken, " + std::to_string(missed) + " made in the frame)");
+    std::cout << "made ahead (" << timingName(t) << "): " << ways << " ways the same, " << flipped << " the other way round, " << used << " searches taken\n";
+}
 static void testNotLaterThanPublished() {
     int same = 0, sooner = 0;
     std::string bad;
@@ -295,7 +337,7 @@ static void testAsSoonAsAll(const Timing& t, int rows) {
 static void testEstimateBelow(const Timing& t) {
     Rng rng(20261228, 11);
     FastestSearch search;
-    int pairs = 0, asked = 0, laid = 0, last = 0;
+    int pairs = 0, asked = 0, laid = 0, last = 0, turning = 0;
     for (int i = 0; i < 60000; ++i) {
         GameField g;
         const int flat = int(rng.below(11));
@@ -333,20 +375,33 @@ static void testEstimateBelow(const Timing& t) {
             stepPair(p, g, b, t);
             way.push_back(p);
         }
+        // Finish a pair still turning in a groove after the random inputs.
+        while (t.floorKickLimit && !way.back().locked && way.size() < 2100) {
+            PairControl p = way.back();
+            stepPair(p, g, BTN_DOWN, t);
+            way.push_back(p);
+        }
         const PairControl& end = way.back();
         check(end.locked, "a pair played with random buttons does not lock");
         ++pairs, laid += restedFrames(end, t) > 0, last += end.landings >= t.maxLandings;
+        turning += end.turnWait || way[way.size() - 2].turnWait;
         for (size_t f = 0; f + 1 < way.size(); f += 1 + size_t(rng.below(6))) {
             int lock = 0;
             const int left = int(way.size() - 1 - f), over = left + t.landAfterLock(restedFrames(end, t));
             const int estimate = search.estimate(g, way[f], end.placement(), t, 100, &lock, true);
-            check(lock <= left && estimate <= over, "pair " + std::to_string(i) + ", frame " + std::to_string(f) + ": " + std::to_string(left) + " frames to the lock, estimate " +
-                                                        std::to_string(lock) + "; " + std::to_string(over) + " to the end of the landing, estimate " + std::to_string(estimate));
+            check(lock <= left && estimate <= over,
+                  std::string(timingName(t)) + " pair " + std::to_string(i) + ", frame " + std::to_string(f) +
+                      ": " + std::to_string(left) + " frames to the lock, estimate " + std::to_string(lock) +
+                      "; " + std::to_string(over) + " to the end of the landing, estimate " + std::to_string(estimate));
             ++asked;
         }
     }
     check(laid > 5000 && last > 1000, "the random buttons leave out pairs that lie (" + std::to_string(laid) + ") or that land until they lock (" + std::to_string(last) + ")");
-    std::cout << "the estimate without the cancel: " << asked << " states of " << pairs << " pairs (" << laid << " lay before their lock, " << last << " locked by their last landing), none above what was played\n";
+    if (t.firstOwnLanding && !t.floorKickLimit)
+        check(turning > 10000, "few pairs lock while turning: " + std::to_string(turning));
+    std::cout << "the estimate (" << timingName(t) << "): " << asked << " states of " << pairs << " pairs ("
+              << laid << " lay before their lock, " << last << " locked by their last landing, " << turning
+              << " locked while they turned), none above what was played\n";
 }
 
 // ---- the rule of the settings (Rules::cancel) ----
@@ -1168,9 +1223,10 @@ static void testGroundCountBound() {
         for (const uint8_t b : buttons) stepPair(q, g, b, t);
         const int played = int(buttons.size()) + t.landAfterLock(restedFrames(q, t)); // (the lock in the fourth frame, then the landing)
         check(q.locked && ai::FastestSearch::over(g, p, buttons, t, 100) == played, "段を下りる4フレームの入力が固定と着地で終わらない" + where);
-        // (the pair lay 18 frames: the game waits for 1 frame of the landing, the ways are compared with 2)
+        // Recorded play counts all 18 resting frames. Only the one-frame lock minimum remains.
         const int over = ai::FastestSearch::ends(g, p, buttons, t, 100);
-        check(restedFrames(q, t) == 18 && played == 5 && over == 6, "18フレーム寝た組の着地の残りが、進み方で1・道の比べ方で2でない" + where);
+        check(restedFrames(q, t) == 18 && played == 5 && over == played,
+              "the search must count the same landing as the game" + where);
         check(ai::FastestSearch().estimate(g, p, target, t, 100, nullptr, true) <= played, "進み方で数えた見積もりが実際より遅い" + where);
         ai::FastestSearch search;
         const int estimate = search.estimate(g, p, target, t, 100);
@@ -1238,41 +1294,151 @@ static void testQuickFirstEndsTurnBound() {
     std::cout << "クイック回転の最初の押下: 回転待ちが残る組の固定の下限が1フレーム\n";
 }
 
-// ---- a move that pushes the child off a piece in the 14th row turns the pair on its side with no wait of a turn ----
-// Columns 1 to 3 eleven high, a piece in the 14th row of column 3 (or of column 1): an upright pair with its axis in the
-// 13th row of column 2, moved towards that column with the down button held, lies on its side there and locks before the
-// wait of a turn (Timing::turnLockFrames) would be over. What the search counts on for the lock is no more than those
-// frames, its end no later than that of those buttons, and it finds a way with them as the limit.
-static void testRow14PushBound() {
-    const Timing t = recordedRules(Timing{});
-    for (const bool left : {false, true}) {
-        GameField g;
-        for (int x = 1; x <= 3; ++x)
-            for (int y = 0; y < 11; ++y) g.f.set(x, y, GARBAGE);
-        g.row14[size_t(left ? 1 : 3)] = GARBAGE;
-        PairControl p = spawnPair(t);
-        p.x = 2, p.y = ROW_14 - 1, p.dir = UP, p.upper = false, p.gain = 0, p.grounded = false, p.held = 0;
-        const Placement target{uint8_t(left ? 1 : 3), uint8_t(left ? RIGHT : LEFT)};
-        const std::string where = left ? " (左へ)" : " (右へ)";
-        std::vector<uint8_t> buttons{uint8_t((left ? BTN_LEFT : BTN_RIGHT) | BTN_DOWN)};
-        PairControl q = p;
-        const ControlEvents first = stepPair(q, g, buttons[0], t);
-        check(first.moved && first.rotated && q.dir == target.dir && q.turnWait == 0, "14段目の駒で子が押されて横向きにならない" + where);
-        while (!q.locked && buttons.size() < 40) buttons.push_back(BTN_DOWN), stepPair(q, g, BTN_DOWN, t);
-        check(q.locked && q.x == target.x && q.dir == target.dir, "14段目で押された組が目標で固定しない" + where);
-        const int frames = int(buttons.size());
-        check(frames < t.turnLockFrames + 1, "14段目で押された組の固定が回転待ちより遅い: " + std::to_string(frames) + where);
-        ai::FastestSearch search;
-        int lock = 0;
-        const int estimate = search.estimate(g, p, target, t, 100, &lock);
-        const int end = ai::FastestSearch::ends(g, p, buttons, t, 100);
-        check(lock <= frames, "14段目で押される組の固定の下限 " + std::to_string(lock) + " が実際の " + std::to_string(frames) + " より遅い" + where);
-        check(estimate <= end, "14段目で押される組の見積もり " + std::to_string(estimate) + " が入力の終わり " + std::to_string(end) + " より遅い" + where);
-        std::vector<uint8_t> found;
-        int soft = 0, foundEnd = 0;
-        check(search.find(g, p, target, t, 100, end, found, soft, foundEnd) && foundEnd <= end, "14段目で押される組の経路が上限で見つからない" + where);
+// ---- a piece in the 14th row is a wall for a child up there, as in any other row ----
+// An upright pair with its axis in the 13th row does not move towards a column with a piece in its 14th row (records of the
+// real game: it never did), though the 13th row is free there: the frame is the one without the direction. With nothing there it
+// moves as it stands. So the pair comes to lie on its side by a turn only, and waits for it (Timing::turnLockFrames): what the
+// search counts on is no more than that, never above what every button of every frame gives, and it finds the soonest way.
+struct WholeState { // (all of a pair on its way: the rules of the records use every part of it)
+    size_t operator()(const PairControl& p) const {
+        return std::hash<uint64_t>{}(stateOf(p));
     }
-    std::cout << "14段目で押される組: 回転待ちのない向きの変化を下限が数える\n";
+};
+static void testRow14Wall() {
+    const Timing t = recordedRules(Timing{});
+    PairControl born = spawnPair(t);
+    born.x = 2, born.y = ROW_14 - 1, born.dir = UP, born.upper = false, born.gain = 0;
+    int held = 0;
+    for (const bool left : {false, true}) {
+        const int to = left ? 1 : 3;
+        for (const int heights : {0, 11, 12})
+            for (const bool there : {true, false})
+                for (const bool upper : {false, true})
+                    for (const uint8_t down : {uint8_t(BTN_DOWN), uint8_t(0)}) {
+                        GameField g;
+                        for (int x = 1; x <= 3; ++x)
+                            for (int y = 0; y < (x == 2 ? 11 : heights); ++y) g.f.set(x, y, GARBAGE);
+                        if (there) g.row14[size_t(to)] = GARBAGE;
+                        PairControl p = born;
+                        p.upper = upper;
+                        PairControl q = p;
+                        const ControlEvents e = stepPair(p, g, uint8_t(down | (left ? BTN_LEFT : BTN_RIGHT)), t);
+                        stepPair(q, g, down, t);
+                        q.held = p.held;
+                        const std::string where = std::string(left ? " (to the left, " : " (to the right, ") + std::to_string(heights) + " high)";
+                        check(p.dir == UP && !e.rotated, "a move by a piece of the 14th row turns the pair" + where);
+                        check(e.moved == !there && p.x == (there ? 2 : to), (there ? "a pair moves into a piece of the 14th row with its child" : "a pair does not move in the 13th row") + where);
+                        check(!there || p == q, "the frame of a move that a piece of the 14th row stops is not the one without it" + where);
+                        held += there;
+                    }
+        // The soonest way to its side of the pair beside the piece, between columns 13 high.
+        GameField g;
+        for (int x = 0; x < W; ++x)
+            for (int y = 0; y < (x < 1 || x > 3 ? 13 : 11); ++y) g.f.set(x, y, GARBAGE);
+        g.row14[size_t(to)] = GARBAGE;
+        const Placement target{uint8_t(to), uint8_t(left ? RIGHT : LEFT)};
+        const std::string where = left ? " (to the left)" : " (to the right)";
+        FastestSearch search;
+        std::vector<uint8_t> buttons;
+        int soft = 0, end = 0, lock = 0;
+        check(search.find(g, born, target, t, 100, 1000, buttons, soft, end), "no way for the pair beside a piece of the 14th row" + where);
+        const int estimate = search.estimate(g, born, target, t, 100, &lock);
+        // (the end of the landing as the ways are compared, and the lock. Left out is only what is over no sooner whatever follows - a
+        //  pair with no clock of the landing running after a frame has all of it before it -, once a lock is no longer too early.)
+        int soonest = end + 1, sooner = end + 1;
+        std::vector<PairControl> now{born}, next;
+        for (int frame = 1; frame < soonest && !now.empty(); ++frame, now.swap(next)) {
+            std::unordered_set<PairControl, WholeState> seen;
+            next.clear();
+            for (const PairControl& p : now)
+                for (const int side : {0, int(BTN_LEFT), int(BTN_RIGHT)})
+                    for (const int turn : {0, int(BTN_CW), int(BTN_CCW)})
+                        for (const int down : {0, int(BTN_DOWN)}) {
+                            PairControl q = p;
+                            stepPair(q, g, uint8_t(side | turn | down), t);
+                            const int least = frame + (q.owned ? std::max(2, t.landFrames - int(q.ownFrames)) : t.landFrames);
+                            if (!q.locked && (least < soonest || frame + 1 < lock) && seen.insert(q).second) next.push_back(q);
+                            if (q.locked && q.x == target.x && q.dir == target.dir) soonest = std::min(soonest, frame + FastestSearch::after(q, t)), sooner = std::min(sooner, frame);
+                        }
+        }
+        check(soonest == end, "beside a piece of the 14th row the way is over in " + std::to_string(end) + " frames, every button gives " + std::to_string(soonest) + where);
+        check(lock > t.turnLockFrames && lock <= sooner && estimate <= soonest,
+              "beside a piece of the 14th row: the lock in " + std::to_string(sooner) + " frames at the soonest, estimate " + std::to_string(lock) + "; the end in " +
+                  std::to_string(soonest) + ", estimate " + std::to_string(estimate) + where);
+    }
+    // Pairs in the 13th row under pieces of the 14th, played with random buttons: one that locks turned otherwise than it stands waits
+    // for a turn from there, and the estimate is not above what it takes. (Left out: a lock of a pair left lying, which waits for no
+    // turn, and the first press of a quick turn, which ends that wait.)
+    Rng rng(20270102, 14);
+    FastestSearch search;
+    int asked = 0, pairs = 0;
+    for (int i = 0; i < 40000; ++i) {
+        GameField g;
+        for (int x = 0; x < W; ++x) {
+            const int h = x == 2 ? 11 + int(rng.below(2)) : 9 + int(rng.below(5));
+            for (int y = 0; y < h; ++y) g.f.set(x, y, GARBAGE);
+            if (x != 2 && rng.below(2)) g.row14[size_t(x)] = GARBAGE;
+        }
+        std::vector<PairControl> way{born};
+        way[0].upper = rng.below(2), way[0].gain = int16_t(rng.below(HALF_STEP));
+        while (!way.back().locked && way.size() < 200) {
+            PairControl p = way.back();
+            const int side = int(rng.below(5)), turn = int(rng.below(5));
+            stepPair(p, g, uint8_t((side == 0 ? BTN_LEFT : side == 1 ? BTN_RIGHT : 0) | (turn == 0 ? BTN_CW : turn == 1 ? BTN_CCW : 0) | (rng.below(4) ? BTN_DOWN : 0)), t);
+            way.push_back(p);
+        }
+        const PairControl& end = way.back();
+        check(end.locked, "a pair played with random buttons in the 13th row does not lock");
+        if (end.gain + end.groundFrames * t.fallPerFrame >= t.lockGain) continue;
+        ++pairs;
+        for (size_t f = way.size() - 1; f-- > 0 && !way[f + 1].quickWindow;) {
+            if (way[f].dir == end.dir) continue;
+            int lock = 0;
+            const int left = int(way.size() - 1 - f), over = left + t.landAfterLock(restedFrames(end, t));
+            const int estimate = search.estimate(g, way[f], end.placement(), t, 100, &lock, true);
+            check(left > t.turnLockFrames && lock <= left && estimate <= over,
+                  "pair " + std::to_string(i) + " in the 13th row, frame " + std::to_string(f) + ": " + std::to_string(left) + " frames to the lock, estimate " + std::to_string(lock) + "; " +
+                      std::to_string(over) + " to the end of the landing, estimate " + std::to_string(estimate));
+            ++asked;
+        }
+    }
+    check(pairs > 20000 && asked > 200000, "the random buttons leave out pairs that turn: " + std::to_string(pairs) + " pairs, " + std::to_string(asked) + " states");
+    std::cout << "a piece of the 14th row beside the child: " << held << " moves come to nothing, the way round it is found; " << asked << " states before a turn of random pairs there, none counted on as later than it was\n";
+}
+
+// ---- a pair that locks by itself while its last turn still runs (the rules of the other model) ----
+// Without Timing::floorKickLimit the clock of a pair left lying locks it in its frame, the animation of a turn
+// (Timing::turnLockFrames) over or not. An upright pair that has lain 25 frames in the 13th row, 127/256 of a step fallen before, locks in the
+// seventh: turned on its side and moved a column on meanwhile, before the eighth, the first in which the down button could. What the
+// search counts on is no more than that, and with that end as its limit it finds a way.
+static void testLockWhileTurned() {
+    const int heights[W] = {12, 12, 10, 12, 11, 10};
+    GameField g;
+    for (int x = 0; x < W; ++x) {
+        for (int y = 0; y < heights[x]; ++y) g.f.set(x, y, GARBAGE);
+        if (x != 1 && x != 2) g.row14[size_t(x)] = GARBAGE;
+    }
+    PairControl p = spawnPair(OM);
+    p.x = 1, p.y = ROW_14 - 1, p.dir = UP, p.upper = false, p.gain = HALF_STEP - 1;
+    p.grounded = true, p.landings = 1, p.groundFrames = 25, p.owned = true, p.ownFrames = 26;
+    const Placement target{0, RIGHT};
+    const std::vector<uint8_t> buttons = {BTN_CW, BTN_LEFT, 0, 0, 0, 0, 0};
+    PairControl q = p;
+    for (const uint8_t b : buttons) {
+        check(!q.locked, "a pair that has lain 25 frames locks before the seventh frame");
+        stepPair(q, g, b, OM);
+    }
+    check(q.locked && q.x == target.x && q.dir == target.dir, "a pair left lying is not locked by its own clock on its side");
+    FastestSearch search;
+    int lock = 0;
+    const int frames = int(buttons.size()), over = frames + OM.landAfterLock(restedFrames(q, OM)), end = FastestSearch::ends(g, p, buttons, OM, 100);
+    const int estimate = search.estimate(g, p, target, OM, 100, &lock, true);
+    check(lock <= frames && estimate <= over, "a pair that locks by itself: the lock in " + std::to_string(frames) + " frames, estimate " + std::to_string(lock) + "; the end in " +
+                                                  std::to_string(over) + ", estimate " + std::to_string(estimate));
+    std::vector<uint8_t> found;
+    int soft = 0, foundEnd = 0;
+    check(search.find(g, p, target, OM, 100, end, found, soft, foundEnd) && foundEnd <= end, "no way in the " + std::to_string(end) + " frames in which a pair that locks by itself is over");
+    std::cout << "a pair left lying, turned before its own clock locks it: the estimate is no later than the lock in " << frames << " frames\n";
 }
 
 // ---- a pair that lies, turned by a quick turn to stand on its child (Timing::riseKeepsRest, the rules of the records) ----
@@ -1327,7 +1493,8 @@ int main(int argc, char** argv) {
         testGroundCountBound();
         testSplitAtLimit();
         testQuickFirstEndsTurnBound();
-        testRow14PushBound();
+        testRow14Wall();
+        testLockWhileTurned();
         testTurnedOntoChild();
         if (argc > 1 && std::string(argv[1]) == "rules") {
             std::cout << "実機の回転規則: 成功\n";
@@ -1336,8 +1503,15 @@ int main(int argc, char** argv) {
         testPublished();
         testNeverLater(TM);
         testNeverLater(OM);
+        testAheadSame(TM);
+        testAheadSame(OM);
         testNotLaterThanPublished();
         testEstimateBelow(TM);
+        Timing recorded = recordedRules(Timing{});
+        testEstimateBelow(recorded);
+        recorded.quickDownDrag = 32;
+        testEstimateBelow(recorded);
+        testEstimateBelow(OM);
         testAsSoonAsAll(TM, 2);
         testAsSoonAsAll(OM, 1);
         printBeside();

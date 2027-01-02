@@ -38,6 +38,8 @@ jobs:
           RELEASE_KEY: ${{ secrets.ANDROID_RELEASE_KEY }}
           RELEASE_PASSWORD: ${{ secrets.ANDROID_RELEASE_PASSWORD }}
         run: |
+          set -euo pipefail
+          python3 ../tools/release_assets.py source
           chmod +x gradlew
           ./gradlew --no-daemon assembleDebug 2>&1 | tee ../gradle.log
           # (the APK to give out, signed with the key of the repository's secrets when they are there; the file of the
@@ -56,22 +58,18 @@ jobs:
             test "$(awk -F/ '/^lib\/[^/]+\/[^/]+$/ {print $2}' ../release-files.txt | sort -u)" = arm64-v8a
             unzip -p "$apk" assets/game/files.txt > ../release-assets.txt
             test -s ../release-assets.txt
-            for name in net.lbin net51.lbin net51ex.lbin ways.bin; do
-              unzip -p "$apk" "assets/game/lv50/$name" | cmp - "../lv50/$name"
-              grep -Fq "lv50/$name" ../release-assets.txt
-            done
-            unzip -p "$apk" assets/game/route-tables/routes.bin | cmp - ../route-tables/routes.bin
-            grep -Fq "route-tables/routes.bin" ../release-assets.txt
+            python3 ../tools/release_assets.py android "$apk"
             sha256sum "$apk" > ../release-sha256.txt
           elif [[ "$GITHUB_REF" == refs/tags/v* ]]; then
             echo "A tagged Android distribution requires the repository signing key." >&2
             exit 1
           fi
-          echo "warnings of the game's code: $(grep -c 'puyo-19-chain-generator.*warning:\|juraic-field.*warning:' ../gradle.log || true)"
+          echo "warnings of the game's code: $(grep -Ec '(^|[/\\])(ai|app|core|game|generator|gui|lv50|play)[/\\].*warning:' ../gradle.log || true)"
           ls -l app/build/outputs/apk/debug/
 
       - name: What is in the APK
         run: |
+          python3 tools/release_assets.py android android/app/build/outputs/apk/debug/app-debug.apk
           unzip -l android/app/build/outputs/apk/debug/app-debug.apk | grep -E 'lib/|assets/game/files.txt|classes|AndroidManifest' | tee apk-contents.txt
           unzip -p android/app/build/outputs/apk/debug/app-debug.apk assets/game/files.txt | tee -a apk-contents.txt
 

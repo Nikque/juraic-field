@@ -1,4 +1,5 @@
 #pragma once
+#include "english.h"
 // The mode in which Juraic plays 2P of the real game (play/realgame_win.h), the Windows build: the pictures of the
 // real game's window, taken by the capture of a window of Windows (Windows.Graphics.Capture, Windows 10 1903 and
 // later). Nothing is sent to the window and nothing of the real game is read but its picture. Which window is taken
@@ -39,7 +40,7 @@ public:
         stop();
         try {
             if (!capture::GraphicsCaptureSession::IsSupported()) {
-                error = L"この Windows では窓の画面を取り込めません（Windows 10 1903 以降が要ります）";
+                error = ui::tr(L"この Windows では窓の画面を取り込めません（Windows 10 1903 以降が要ります）");
                 return false;
             }
             winrt::check_hresult(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0, D3D11_SDK_VERSION,
@@ -62,7 +63,7 @@ public:
             }
             session.StartCapture();
         } catch (const winrt::hresult_error& e) {
-            error = L"窓の画面を取り込めません: " + std::wstring(e.message());
+            error = ui::tr(L"窓の画面を取り込めません: ") + std::wstring(e.message());
             stop();
             return false;
         }

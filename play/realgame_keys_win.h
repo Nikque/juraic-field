@@ -1,4 +1,5 @@
 #pragma once
+#include "english.h"
 // The mode in which Juraic plays 2P of the real game (play/realgame_win.h), the Windows build: the buttons of the real
 // game pressed as keys of the keyboard, with no driver. The keys are those of the real game's own settings file (its
 // InputConfig: numbers of a key as its scan code, 128 more for a key of the extended set), and they are sent through the
@@ -98,7 +99,10 @@ public:
 
     bool start(HWND window, const std::wstring& program, How way, std::wstring& error) {
         stop();
-        if (!window || !IsWindow(window)) return error = L"実機のウィンドウを特定できません（先に「読み取り開始」で実機のウィンドウを選択してください）", false;
+        if (!window || !IsWindow(window))
+            return error = ui::tr(
+                       L"実機のウィンドウを特定できません（先に「読み取り開始」で実機のウィンドウを選択してください）"),
+                   false;
         const std::lock_guard<std::mutex> one(setting);
         target = window, how = way, keys = GameKeys{};
         keysRead = keys.read(GameKeys::fileOf(program));

@@ -8,6 +8,42 @@
 #include <stdexcept>
 #include <system_error>
 
+// Keep the caller's boost setting while suppressing wake-up boosts during searches.
+static bool testSteady() {
+#if defined(_WIN32)
+    const auto steady = [] {
+        int off = 0;
+        return GetThreadPriorityBoost(GetCurrentThread(), &off) && off;
+    };
+    if (steady() || !juraic::ai::thinkAside(steady).get()) return false;
+    // A pooled worker can run unrelated tasks after this one.
+    for (int i = 0; i < 32; ++i) {
+        const auto id = juraic::ai::thinkAside([] { return std::this_thread::get_id(); }).get();
+        const bool leaked = std::async(std::launch::async, [=] {
+            return std::this_thread::get_id() == id && steady();
+        }).get();
+        if (leaked) {
+            std::cerr << "A pooled worker kept the search thread setting\n";
+            return false;
+        }
+    }
+    juraic::ai::Crew own(3);
+    const auto asked = std::this_thread::get_id();
+    for (juraic::ai::Crew* crew : {&own, &juraic::ai::Crew::shared(3)}) {
+        std::atomic_int others{0}, lifted{0};
+        for (int k = 0; k < 2000 && !others; ++k)
+            crew->each(8, [&](size_t) {
+                if (std::this_thread::get_id() == asked) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                else ++others, lifted += !steady();
+            });
+        if (!others || lifted) return false;
+    }
+    return !steady();
+#else
+    return true;
+#endif
+}
+
 static bool testWorkerFailure() {
     std::atomic_int workerIndex{0}, stopped{0}, aborts{0};
     const auto unavailable = std::make_error_code(std::errc::resource_unavailable_try_again);
@@ -84,6 +120,10 @@ static bool testMinimumDepth() {
 }
 
 int main() {
+    if (!testSteady()) {
+        std::cerr << "FAILED: a thread an AI thinks on is lifted as it wakes up\n";
+        return 1;
+    }
     using juraic::ai::Crew;
     for (int failAt : {0, 1, 3}) {
         int made = 0;
@@ -111,6 +151,24 @@ int main() {
             std::cerr << "FAILED: every part once\n";
             return 1;
         }
+    for (bool helper : {false, true}) {
+        juraic::ai::Crew crew(1);
+        const auto owner = std::this_thread::get_id();
+        std::atomic<bool> thrown{false};
+        try {
+            crew.each(2, [&](size_t) {
+                if ((std::this_thread::get_id() != owner) == helper) {
+                    thrown = true;
+                    throw std::bad_alloc();
+                }
+                while (!thrown) std::this_thread::yield();
+            });
+            return 1;
+        } catch (const std::bad_alloc&) {}
+        std::atomic<int> count{0};
+        crew.each(8, [&](size_t) { ++count; });
+        if (count != 8) return 1;
+    }
     if (!testWorkerFailure()) {
         std::cerr << "FAILED: an inner thread startup failure did not return from the worker pool\n";
         return 1;

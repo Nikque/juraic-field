@@ -51,7 +51,7 @@ struct Raster {
 
     void fillRect(RectF r, ColorF c) {
         const float l = r.left * scale + dx, t = r.top * scale + dy, rr = r.right * scale + dx, b = r.bottom * scale + dy;
-        cover(l, t, rr, b, c, rectAt(l, t, rr, b));
+        solid(l, t, rr, b, c, rectAt(l, t, rr, b));
     }
     void fillRound(RectF r, float radius, ColorF c) {
         roundShape(r, radius, c, -1);
@@ -77,6 +77,7 @@ struct Raster {
         float place[8]{}; // `from`, and `to` in pixels
         float shade[4]{};
         Box box{};
+        bool opaqueInside = true;
         // first: what is put over a pixel; then: put over it after that, where the two cannot be one (a pixel of the
         // picture that is not opaque, with the shade over it); empty when there is no such pixel
         std::vector<uint32_t> first, then;
@@ -98,12 +99,12 @@ struct Raster {
             s.box.x1 = std::max(s.box.x1, s.box.x0), s.box.y1 = std::max(s.box.y1, s.box.y0);
             const size_t bw = size_t(s.box.x1 - s.box.x0), n = bw * size_t(s.box.y1 - s.box.y0);
             const auto at = [&](int x, int y) { return size_t(y - s.box.y0) * bw + size_t(x - s.box.x0); };
-            std::vector<uint32_t> under(n, 0), shaded(n, 0);
-            imagePixels(pic, w, h, from, to, s.box, [&](int x, int y, uint32_t p) { under[at(x, y)] = p; });
-            coverPixels(l, t, r, b, s.box, shade, rectAt(l, t, r, b), [&](int x, int y, uint32_t q) { shaded[at(x, y)] = q; });
             s.first.resize(n);
-            for (size_t i = 0; i < n; ++i) {
-                const uint32_t p = under[i], q = shaded[i];
+            imagePixels(pic, w, h, from, to, s.box, [&](int x, int y, uint32_t p) { s.first[at(x, y)] = p; });
+            // Each covered pixel receives its shade once. Uncovered pixels keep the picture alone.
+            const auto darken = [&](int x, int y, uint32_t q) {
+                const size_t i = at(x, y);
+                const uint32_t p = s.first[i];
                 if (!p || !q) {
                     s.first[i] = p | q; // (one of them is nothing: over() leaves the pixel as it is for 0)
                 } else if (p >> 24 == 255) {
@@ -114,6 +115,15 @@ struct Raster {
                     if (s.then.empty()) s.then.assign(n, 0);
                     s.first[i] = p, s.then[i] = q;
                 }
+            };
+            coverPixels(l, t, r, b, s.box, shade, rectAt(l, t, r, b), darken);
+            // Leave a two-pixel border for the margin and fractional coverage.
+            for (size_t off = 2 * bw; bw > 4 && off + 2 * bw < n; off += bw) {
+                const auto* row = s.first.data() + off;
+                if (!std::all_of(row + 2, row + bw - 2, [](uint32_t p) { return p >> 24 == 255; })) {
+                    s.opaqueInside = false;
+                    break;
+                }
             }
         }
         const Box o = area();
@@ -122,17 +132,41 @@ struct Raster {
         for (int y = y0; y < y1; ++y) {
             uint32_t* d = &px[size_t(y) * size_t(width)];
             const size_t row = size_t(y - s.box.y0) * bw - size_t(s.box.x0);
-            for (int x = x0; x < x1; ++x) over(d[x], s.first[row + size_t(x)]);
+            int x = x0;
+            const int left = std::max(x0, s.box.x0 + 2), right = std::min(x1, s.box.x1 - 2);
+            if (s.opaqueInside && left < right && y >= s.box.y0 + 2 && y < s.box.y1 - 2) {
+                for (; x < left; ++x) over(d[x], s.first[row + size_t(x)]);
+                std::copy_n(s.first.data() + (row + size_t(left)), right - left, d + left);
+                x = right;
+            }
+            for (; x < x1; ++x) over(d[x], s.first[row + size_t(x)]);
             if (!s.then.empty())
-                for (int x = x0; x < x1; ++x) over(d[x], s.then[row + size_t(x)]);
+                for (x = x0; x < x1; ++x) over(d[x], s.then[row + size_t(x)]);
         }
     }
-    // A mask of w x h opacities (a glyph) with its top left at the pixel (x, y), in colour c.
+    // Glyphs of the same colour share the paint for each mask value.
+    ColorF ink{};
+    uint32_t paints[256]{};
+    bool ready[256]{};
+
+    // A mask of w x h opacities with its top left at pixel (x, y).
     void mask(const uint8_t* m, int w, int h, int x, int y, ColorF c) {
+        if (ink.r != c.r || ink.g != c.g || ink.b != c.b || ink.a != c.a) {
+            ink = c;
+            std::fill_n(ready, 256, false);
+        }
         const Box o = area();
-        for (int j = std::max(0, o.y0 - y); j < h && y + j < o.y1; ++j)
-            for (int i = std::max(0, o.x0 - x); i < w && x + i < o.x1; ++i)
-                if (const uint8_t a = m[size_t(j) * size_t(w) + size_t(i)]) over(px[size_t(y + j) * size_t(width) + size_t(x + i)], pack(c, float(a) / 255.f));
+        for (int j = std::max(0, o.y0 - y); j < h && y + j < o.y1; ++j) {
+            for (int i = std::max(0, o.x0 - x); i < w && x + i < o.x1; ++i) {
+                const uint8_t a = m[size_t(j) * size_t(w) + size_t(i)];
+                if (!a) continue;
+                if (!ready[a]) {
+                    paints[a] = pack(c, float(a) / 255.f);
+                    ready[a] = true;
+                }
+                over(px[size_t(y + j) * size_t(width) + size_t(x + i)], paints[a]);
+            }
+        }
     }
 
     // The pixels as a PNG file of 8-bit RGBA (stored without compression: the format allows it, and every
@@ -213,7 +247,42 @@ private:
     template <class At> void cover(float l, float t, float r, float b, ColorF c, At&& at) {
         coverPixels(l, t, r, b, area(), c, at, [&](int x, int y, uint32_t s) { over(px[size_t(y) * size_t(width) + size_t(x)], s); });
     }
-    // ... each pixel of it inside o handed to put(x, y, its colour at that coverage).
+    // The same pixels for a shape of which every row is covered whole in one stretch: it is looked for from both ends and painted at once.
+    template <class At> void solid(float l, float t, float r, float b, ColorF c, At&& at) {
+        const Box o = area();
+        const int x0 = std::max(o.x0, int(std::floor(l - 1))), x1 = std::min(o.x1, int(std::ceil(r + 1)));
+        const int y0 = std::max(o.y0, int(std::floor(t - 1))), y1 = std::min(o.y1, int(std::ceil(b + 1)));
+        const uint32_t whole = pack(c, 1);
+        for (int y = y0; y < y1; ++y) {
+            uint32_t* const row = &px[size_t(y) * size_t(width)];
+            const auto edge = [&](int x) { // covered whole? (if not, painted here)
+                const float k = at(float(x) + 0.5f, float(y) + 0.5f);
+                if (k >= 1) return true;
+                if (k > 0) over(row[x], pack(c, k));
+                return false;
+            };
+            int from = x0, to = x1;
+            while (from < to && !edge(from)) ++from;
+            while (to > from && !edge(to - 1)) --to;
+            if (from >= to) continue;
+            if (whole >> 24 == 255) std::fill(row + from, row + to, whole);
+            else if (whole) {
+                // Scale two channels in parallel. For v <= 65025, (v + 127) / 255 equals
+                // (t + (t >> 8)) >> 8 with t = v + 128. Premultiplied sums fit in one byte.
+                const uint32_t k = 255 - (whole >> 24);
+                const auto pair = [k](uint32_t v) {
+                    constexpr uint32_t mask = 0x00FF00FFu;
+                    const uint32_t t = (v & mask) * k + 0x00800080u;
+                    return ((t + ((t >> 8) & mask)) >> 8) & mask;
+                };
+                for (int x = from; x < to; ++x) {
+                    const uint32_t d = row[x];
+                    row[x] = whole + pair(d) + (pair(d >> 8) << 8);
+                }
+            }
+        }
+    }
+    // cover(): each pixel of it inside o handed to put(x, y, its colour at that coverage).
     template <class At, class Put> static void coverPixels(float l, float t, float r, float b, Box o, ColorF c, At&& at, Put&& put) {
         const int x0 = std::max(o.x0, int(std::floor(l - 1))), x1 = std::min(o.x1, int(std::ceil(r + 1)));
         const int y0 = std::max(o.y0, int(std::floor(t - 1))), y1 = std::min(o.y1, int(std::ceil(b + 1)));
@@ -259,21 +328,25 @@ private:
         const float l = r.left * scale + dx, t = r.top * scale + dy, rr = r.right * scale + dx, b = r.bottom * scale + dy;
         const float cx = (l + rr) / 2, cy = (t + b) / 2, hx = (rr - l) / 2, hy = (b - t) / 2;
         const float rad = std::min({radius * scale, hx, hy}), half = stroke < 0 ? 0 : stroke * scale / 2;
-        cover(l - half, t - half, rr + half, b + half, c, [&](float x, float y) {
+        const auto at = [&](float x, float y) {
             const float qx = std::abs(x - cx) - (hx - rad), qy = std::abs(y - cy) - (hy - rad);
             const float outside = std::hypot(std::max(qx, 0.f), std::max(qy, 0.f)) + std::min(std::max(qx, qy), 0.f) - rad;
             return stroke < 0 ? 0.5f - outside : half + 0.5f - std::abs(outside);
-        });
+        };
+        if (stroke < 0) solid(l, t, rr, b, c, at);
+        else cover(l - half, t - half, rr + half, b + half, c, at);
     }
     void ellipseShape(float x, float y, float rx, float ry, ColorF c, float stroke) {
         const float ex = x * scale + dx, ey = y * scale + dy, ax = std::max(rx * scale, 0.01f), ay = std::max(ry * scale, 0.01f);
         const float half = stroke < 0 ? 0 : stroke * scale / 2;
-        cover(ex - ax - half, ey - ay - half, ex + ax + half, ey + ay + half, c, [&](float px_, float py_) {
+        const auto at = [&](float px_, float py_) {
             const float u = (px_ - ex) / ax, v = (py_ - ey) / ay;
             const float f = u * u + v * v - 1, g = 2 * std::sqrt(u * u / (ax * ax) + v * v / (ay * ay));
             const float outside = g > 1e-6f ? f / g : -std::min(ax, ay);
             return stroke < 0 ? 0.5f - outside : half + 0.5f - std::abs(outside);
-        });
+        };
+        if (stroke < 0 && std::min(ax, ay) >= 0.5f) solid(ex - ax, ey - ay, ex + ax, ey + ay, c, at); // (a thinner one can be whole in two stretches)
+        else cover(ex - ax - half, ey - ay - half, ex + ax + half, ey + ay + half, c, at);
     }
 };
 

@@ -7,6 +7,7 @@
 // The buttons are those of one frame (taps of a frame each): a pad set a millisecond after a frame of the game has the
 // rest of that frame to be read by the game in the next.
 #include "../../ai/pace.h"
+#include "../level_ex.h"
 #include "primary_play14.h"
 #if JURAIC_NET_SEAT
 #include "primary_net_seat14.h"
@@ -62,7 +63,8 @@ public:
         // clock left poor (all 0 for an agent that does not count them).
         std::array<int64_t, 6> thinking{};
         std::array<int, 2> notice{};
-        bool farFallback = false;
+        bool canUseFar = false;
+        bool farFallback = false, usingFar = false; // of Lv51Ex: it plays without the pairs to come, or with them (neither: before the first pair, or the spare one plays)
         int64_t farFallbackPairs = 0;
     };
     // Sets the buttons on the pad (game/control.h Button bits, the turns as they go out), and tells what became of them
@@ -99,6 +101,7 @@ public:
         primaryListedPairs14 = setup.listedPairs;
         primaryGarbageRandom14 = setup.garbageRandom;
         primaryInputSeat14 = setup.opponentInput ? 1 - setup.me : -1;
+        primaryOwnInputSeat14 = setup.me;
 #if JURAIC_NET_SEAT
         if (spare && !netSeatEligible14(setup.level, setup.cancel)) agent = std::move(spare);
 #endif
@@ -136,7 +139,7 @@ public:
 
             // (the reader: a row whenever it has scanned, bound or let go of the seats)
             reader_.open(setup_.record / L"primary-reader.tsv"), readerLine_.clear();
-            reader_ << "us\tstate\tscans\tbinds\trebinds\tboards\tscan_ms\tscan_bytes\tplayer0\tfield0\tboard0\tplayer1\tfield1\tboard1\toperate0\toperate1\tbind_note\tabsent_pages\tpaged_in\trecord_dropped\n";
+            reader_ << "us\tstate\tscans\tbinds\trebinds\tboards\tscan_ms\tscan_bytes\tplayer0\tfield0\tboard0\tplayer1\tfield1\tboard1\toperate0\toperate1\tbind_note\tabsent_pages\tpaged_in\trecord_dropped\tnear_binds\n";
             if (setup_.rawBytes) {
                 raw_.open(setup_.record / L"raw.bin", std::ios::binary);
                 rawWritten_ = 0;
@@ -193,6 +196,7 @@ public:
         }
         if (worker_.joinable()) worker_.join();
         runtime_.stop();
+        primaryOwnInputSeat14 = -1;
         if (recorder_.joinable()) {
             {
                 std::lock_guard<std::mutex> hold(recordLock_);
@@ -236,11 +240,12 @@ public:
         to << "us\tread_us\tserial\ttick\toperating\tpairs\tx\ty\tupper\tdir\tphase\tactive\tshown_phase\tshown_wait\tfore_frame\tfore_phase\tfore_wait\tfore_x\tfore_y\tfore_upper\tfore_dir"
               "\ttarget\tbuttons\tsent\tcorrections\trepaired\trecovered\tskipped\tfilled\tother_operating\tother_pairs\tplaced\tfield_state\tplayer_state\texp_phase\texp_x\texp_y\texp_upper"
               "\texp_dir\tnotice\tpending\tpieces\tgarbage_pieces\tsixth\tchain\tother_chain\thidden\thidden_sure\tcolumns\tother_columns\ttray\tother_tray\tnext\twindow\tfield\tinput_delay\tmeasured_delay\tmeasured_run"
-              "\ttray_flying\ttray_pending\ttray_confirmed\tother_tray_flying\tother_tray_pending\tother_tray_confirmed\tother_shown_phase\tother_shown_wait\tbonus\tother_bonus\tshown_bonus\tother_shown_bonus\tgarbage_random\tother_garbage_random\tother_input\tscore\tscore_pool\tscore_wave\tother_score\tother_score_pool\tother_score_wave\tdriver_begin_us\tdriver_reply_us\tplayed\n";
+              "\ttray_flying\ttray_pending\ttray_confirmed\tother_tray_flying\tother_tray_pending\tother_tray_confirmed\tother_shown_phase\tother_shown_wait\tbonus\tother_bonus\tshown_bonus\tother_shown_bonus\tgarbage_random\tother_garbage_random\tother_input\tscore\tscore_pool\tscore_wave\tother_score\tother_score_pool\tother_score_wave\tdriver_begin_us\tdriver_reply_us\tplayed\town_input\tmissed\n";
     }
     // (lastField: the own field as the last row had it - a row has "=" for a field that is the same; 84 digits, the 14th row first;
     //  played: the buttons of the play on the pad after this sample as the AI names them - the turns not swapped -, -1
-    //  where it is not known what the pad has, the buttons having been held back or not sent)
+    //  where it is not known what the pad has, the buttons having been held back or not sent; own_input: the buttons the
+    //  game took in this frame, in the game's order, -1 not read; missed: PrimaryPlayer14::missed)
     static void recordRow(std::ostream& to, uint64_t now, const PrimarySample14& s, int me, const PrimaryPlayer14& player, int target, uint8_t buttons, uint8_t out, std::string& lastField,
                           uint64_t driverBegin, uint64_t driverReply, int played) {
         if (!s.seat[size_t(me)]) return;
@@ -314,7 +319,7 @@ public:
             else to << "\t-1\t-1\t-1";
         };
         score(&seat), score(other ? &*other : nullptr);
-        to << '\t' << driverBegin << '\t' << driverReply << '\t' << played;
+        to << '\t' << driverBegin << '\t' << driverReply << '\t' << played << '\t' << (seat.ownInput ? int(*seat.ownInput) : -1) << '\t' << player.missed;
         to << '\n';
         lastField = cells;
     }
@@ -471,7 +476,7 @@ private:
             const PrimaryRuntime14::Status r = runtime_.status();
             const std::string line = r.state + '\t' + std::to_string(r.scans) + '\t' + std::to_string(r.binds) + '\t' + std::to_string(r.rebinds) + '\t' + std::to_string(r.boards) +
                                      '\t' + std::to_string(r.scanMs) + '\t' + std::to_string(r.scanBytes) + hex(r.bound) + hex(r.operate) + '\t' + r.bindNote + '\t' + std::to_string(r.absentPages) +
-                                     '\t' + std::to_string(r.pagedIn) + '\t' + std::to_string(dropped);
+                                     '\t' + std::to_string(r.pagedIn) + '\t' + std::to_string(dropped) + '\t' + std::to_string(r.nearBinds);
             if (line != readerLine_)
                 readerLine_ = line, reader_ << PrimaryRuntime14::clockUs() << '\t' << line << '\n', reader_.flush();
         }
@@ -539,6 +544,7 @@ private:
         long delayChanges = 0;
         PadButtons14 pad; // the buttons of the play known to be on the pad
         int idle = 0; // samples in a row with no round played
+        bool playing = false; // the last sample shows a round being played
         while (!stopped()) {
             const uint64_t due = player->clockDue();
             const uint64_t at = PrimaryRuntime14::clockUs();
@@ -570,8 +576,21 @@ private:
                     }
                     continue;
                 }
-                // (the seats are not read: nothing is held)
-                if (!runtime_.sample() && pad.releaseDue()) pad.took(0, send(0));
+                const auto last = runtime_.sample();
+#if JURAIC_NET_SEAT
+                // (the counters stand while a round is made ready: the seat goes on reading for its first pair)
+                if (last) netSeat_.waiting(*last);
+#endif
+                // (the seats are not read, or the game stands still in the round: nothing is held)
+                if (pad.releaseDue()) {
+                    const auto r = runtime_.status();
+                    if (!last) pad.took(0, send(0));
+                    else if (primaryStandsStill14(playing, r.bothUs, r.movedUs, PrimaryRuntime14::clockUs()) && pad.took(0, send(0))) {
+                        player->released();
+                        std::lock_guard<std::mutex> hold(lock_);
+                        status_.held = 0;
+                    }
+                }
                 continue;
             }
             // (the newest only: of frames that came while the AI was busy the buttons stayed, which the player reckons
@@ -636,6 +655,7 @@ private:
             const uint8_t onPad = pad.known ? pad.onPad : uint8_t(0);
             const uint64_t now = PrimaryRuntime14::clockUs();
             const bool round = player->observer.tickOf(s, setup_.me) >= 0 && s.seat[0] && s.seat[1] && PrimaryObserver14::playing(s.seat[0]->pose) && PrimaryObserver14::playing(s.seat[1]->pose);
+            playing = round;
             if (round && now - s.observedUs > slowest) slowest = now - s.observedUs;
             // (a second after a round is over: its thinking is noted, also when no other round follows)
             idle = round ? 0 : idle + 1;
@@ -656,7 +676,8 @@ private:
                 status_.delay = player->delay(), status_.measured = player->measured(), status_.delayChanges = delayChanges;
                 status_.thinking = thoughtAll_;
 #if JURAIC_NET_SEAT
-                status_.farFallback = netSeat_.farFallback();
+                status_.canUseFar = netSeat_.canUseFar();
+                status_.farFallback = netSeat_.farFallback(), status_.usingFar = netSeat_.usingFar();
                 status_.farFallbackPairs = netSeat_.farFallbackPairs();
 #endif
             }

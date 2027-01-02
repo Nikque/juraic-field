@@ -12,7 +12,7 @@
 // 口（world.h）に足した物：waysFit・rateStep・windowKnown・showWindow・worldFromDuel。名前空間 env は、このファイルの中だけの物。
 #include "ai/route_tables.h"
 #include "net/way_search.h"
-#include "net/way_table.h"
+#include "net/way_store.h"
 #include <algorithm>
 #include <array>
 #include <cstdio>
@@ -65,11 +65,7 @@ constexpr const char* WAY_FOLDER = "lv50";
 
 namespace env {
 
-struct WayTables {
-    WayTable table;
-    bool ready = false;
-};
-inline WayTables wayTables;
+
 
 // 14段目の駒が、13段に届かない列の上に浮いている列（ビット x）。連鎖の後に残る。
 inline unsigned floatingColumns(const GameField& field) {
@@ -129,11 +125,20 @@ inline FieldKey fieldKey(const GameField& field) {
     for (int x = 0; x < W; ++x) top |= uint64_t(field.row14[size_t(x)] != EMPTY) << x;
     return {occupied.low(), occupied.high(), top};
 }
+// 動きの決まりが、道の表の時計のどれかと同じか（着地の残りの最短 lockWait だけは違ってよい）：WaySearch と WayBound が使える。route は routeTiming の答え。
+inline bool knownMoves(const Timing& route, int speed) {
+    for (int k = 0; k < WayTable::CLOCKS && speed == ai::route::SPEED; ++k) {
+        Timing held = WayTable::clock(k);
+        held.lockWait = route.lockWait;
+        if (route == held) return true;
+    }
+    return false;
+}
 // 時計ごとの答え（表のどの時計か）と、表に無い盤の道の控え。スレッドごとに、最後の時計の分だけ持つ。
 struct WayClock {
     Timing given{}, route{}; // route：道を探す時計
     int speed = 0, table = -1; // table：表の中の時計の番号（-1：表が使えない）
-    bool have = false, searches = false; // searches：WaySearch が使える（動きの決まりが、表の時計のどれかと同じ）
+    bool have = false, searches = false; // searches：WaySearch が使える（knownMoves）
     std::unordered_map<FieldKey, Found, FieldHash> found;
 };
 inline WayClock& wayClock(const Timing& timing, int speed) {
@@ -143,13 +148,9 @@ inline WayClock& wayClock(const Timing& timing, int speed) {
     const Timing route = routeTiming(timing);
     if (!c.have || c.speed != speed || !(c.route == route)) c.found.clear();
     std::memcpy(&c.given, &timing, sizeof(Timing));
-    c.route = route, c.speed = speed, c.have = true, c.table = -1, c.searches = false;
-    for (int k = 0; k < WayTable::CLOCKS && speed == ai::route::SPEED; ++k) {
-        Timing held = WayTable::clock(k);
-        if (route == held) c.table = k;
-        held.lockWait = route.lockWait;
-        c.searches = c.searches || route == held;
-    }
+    c.route = route, c.speed = speed, c.have = true, c.table = -1, c.searches = knownMoves(route, speed);
+    for (int k = 0; k < WayTable::CLOCKS && speed == ai::route::SPEED; ++k)
+        if (route == WayTable::clock(k)) c.table = k;
     return c;
 }
 
@@ -179,15 +180,16 @@ inline void openWay(const WayClock& c, const GameField& field, int id, FoundWay&
     static thread_local ai::InputPath path;
     straight.waitQuickLock = true;
     ++wayCounts.cut, way = {};
-    if (!straight.plan(field, from, target, c.route, c.speed, path)) return;
+    if (!straight.trace(field, from, target, c.route, c.speed, path)) return;
     way.buttons = path.buttons, way.lock = path.frames(), way.soft = path.softDropRows;
     way.end = ai::FastestSearch::over(field, from, way.buttons, c.route, c.speed);
 }
 
 // 盤 field の手 id の道（end 0：道が無い）。
 inline Found::Way foundWay(WayClock& c, const GameField& field, int id) {
-    if (uint32_t board; c.table >= 0 && wayTables.ready && WayTable::boardIndex(field, board)) {
-        const WayTable::Values& held = wayTables.table.at(board, id, c.table); // （無い番号は、置けないか、浮いた駒のせいで道が無い）
+    const auto snapshot = acquireWays();
+    if (uint32_t board; c.table >= 0 && snapshot && WayTable::boardKey(field, board)) {
+        const WayTable::Values& held = snapshot->way(board, id, c.table); // （無い番号は、置けないか、浮いた駒のせいで道が無い）
         return {held.end, held.lock, held.soft};
     }
     if (c.found.size() >= 1u << 16) c.found.clear();
@@ -203,32 +205,13 @@ inline bool hasWay(WayClock& c, const GameField& field, int id) { return foundWa
 
 } // namespace env
 
-inline bool loadWays(const std::filesystem::path& folder, std::string& error) {
-    namespace route = ai::route;
-    auto& t = env::wayTables;
-    t.ready = false;
-    if (!t.table.open((folder.empty() ? std::filesystem::path(WAY_FOLDER) : folder) / "ways.bin", error)) return false;
-    // （表の中の見本を探し直し、流して、このソースの規則で作られた表である事を確かめる）
-    for (const WayTable::Probe& p : t.table.probes()) {
-        const GameField field = WayTable::boardOf(p.board);
-        const auto& held = t.table.at(p.board, int(p.id), int(p.clock));
-        const Timing clock = WayTable::clock(int(p.clock));
-        const Placement target = placement(int(p.id));
-        WaySearch search;
-        FoundWay way;
-        PairControl from = spawnPair(clock);
-        bool same = search.find(field, from, target, clock, way) && way.end == held.end && way.lock == held.lock && way.soft == held.soft;
-        const std::vector<uint8_t> buttons = t.table.path(held);
-        same = same && ai::FastestSearch::over(field, from, buttons, clock, route::SPEED) == held.end;
-        for (const uint8_t b : buttons) stepPair(from, field, b, clock);
-        if (!same || from.x != target.x || from.dir != target.dir) return error = "ways.bin：見本が探し直した値と違う（別の規則で作られた表）", false;
-    }
-    return t.ready = true;
+inline bool loadWays(const std::filesystem::path& folder, std::string& error, bool searchAgain) {
+    return readWays(folder.empty() ? std::filesystem::path(WAY_FOLDER) : folder, error, searchAgain);
 }
 
 // この規則と時計で、道の表が使えるか（使えない時も wayOf は探して答えるが、遅い）。
 inline bool waysFit(const Setup& setup) {
-    return env::wayTables.ready && env::wayClock(setup.timing, setup.rules.speedPercent).table >= 0;
+    return acquireWays() && env::wayClock(setup.timing, setup.rules.speedPercent).table >= 0;
 }
 
 namespace env {
@@ -252,33 +235,96 @@ inline bool tableWay(const GameField& field, int id, const Setup& setup, const P
     env::WayClock& clock = env::wayClock(setup.timing, setup.rules.speedPercent);
     PairControl from = spawnPair(clock.route);
     from.held = uint8_t(pose.held & BTN_DOWN);
-    if (clock.table < 0 || !env::wayTables.ready || !(from == pose)) return false;
-    if (uint32_t board; WayTable::boardIndex(field, board)) {
-        buttons = env::wayTables.table.path(env::wayTables.table.at(board, id, clock.table));
+    const auto snapshot = acquireWays();
+    if (clock.table < 0 || !snapshot || !(from == pose)) return false;
+    if (uint32_t board; WayTable::boardKey(field, board)) {
+        buttons = snapshot->path(snapshot->way(board, id, clock.table));
     } else {
         static thread_local FoundWay way;
         env::openWay(clock, field, id, way);
         buttons = way.buttons;
+        ai::omitBlockedTurns(field, pose, clock.route, clock.speed, buttons);
     }
     return !buttons.empty();
+}
+
+// Try a direct move and turn, then the prefixes of the normal route around obstacles.
+inline Way dropWay(const GameField& field, int id, const Setup& setup, Way normal) {
+    if (!normal.check) return normal;
+    const auto& t = setup.timing;
+    const Placement target = placement(id);
+    const PairControl start = spawnPair(t);
+    const int dx = target.x - start.x;
+    const int last = std::max(target.dir == DOWN ? 2 : 0, (std::abs(dx) - 1) * 2);
+    const auto finish = [&](const PairControl& p, int frame, int points) {
+        GameField copy = field;
+        const auto r = juraic::place(copy, target, Pair{GARBAGE, GARBAGE});
+        const int check = frame + t.lockToCheck(r.split, r.lockY, restedFrames(p, t));
+        if (check < normal.check || (check == normal.check && frame < normal.lock))
+            normal = {int16_t(check), int16_t(frame), int16_t(points)};
+    };
+    PairControl p = start;
+    for (int f = 0; f <= last && !p.locked; ++f) {
+        uint8_t b = !(f % 2) && f / 2 < std::abs(dx) ? (dx < 0 ? BTN_LEFT : BTN_RIGHT) : 0;
+        if ((!f && target.dir != UP) || (f == 2 && target.dir == DOWN))
+            b |= target.dir == LEFT ? BTN_CCW : BTN_CW;
+        if (f == last) b |= BTN_DROP;
+        stepPair(p, field, b, t, setup.rules.speedPercent);
+        if (p.locked && p.x == target.x && p.dir == target.dir) return finish(p, f, 0), normal;
+    }
+    std::vector<uint8_t> route;
+    if (!tableWay(field, id, setup, start, route)) return normal;
+    p = start;
+    int points = 0;
+    for (int f = 0; f < int(route.size()) && !p.locked; ++f) {
+        PairControl q = p;
+        stepPair(q, field, uint8_t((route[f] & ~BTN_DOWN) | BTN_DROP), t, setup.rules.speedPercent);
+        if (q.locked && q.x == target.x && q.dir == target.dir) return finish(q, f, points), normal;
+        points += stepPair(p, field, route[f], t, setup.rules.speedPercent).dropBonus;
+    }
+    return normal;
+}
+
+inline Way seatWay(const GameField& field, int id, const Setup& setup, int seat) {
+    const Way way = wayOf(field, id, setup);
+    return seat == setup.dropSeat ? dropWay(field, id, setup, way) : way;
 }
 
 // 1つの盤の手をいくつも聞く時の wayOf（答えは同じ）。道の表の盤の番号を、盤ごとに1回だけ引く。
 class WaysHere {
 public:
-    explicit WaysHere(const Setup& setup) : setup_(setup), table_(waysFit(setup) ? env::wayClock(setup.timing, setup.rules.speedPercent).table : -1) {}
+    static constexpr uint32_t NOWHERE = ~0u;
+    // 道の表の中の、盤の番号（NOWHERE：表に無い盤）。盤だけで決まるので、盤と一緒に覚えておける。
+    static uint32_t numberOf(const GameField& field) {
+        uint32_t board;
+        return WayTable::boardKey(field, board) ? board : NOWHERE;
+    }
+    explicit WaysHere(const Setup& setup) : setup_(setup), snapshot_(acquireWays()),
+        table_(snapshot_ ? env::wayClock(setup.timing, setup.rules.speedPercent).table : -1) {}
     // field は、次の look まで生きている事。
-    void look(const GameField& field) { field_ = &field, whole_ = table_ >= 0 && WayTable::boardIndex(field, board_); }
+    void look(const GameField& field) { field_ = &field, whole_ = table_ >= 0 && WayTable::boardKey(field, board_); }
     // r：その手を置いた形（placeAtHeights の答え）。
     Way of(int id, const PlaceResult& r) const {
         if (!whole_) return wayOf(*field_, id, setup_);
-        const auto& held = env::wayTables.table.at(board_, id, table_);
+        const auto& held = snapshot_->way(board_, id, table_);
         if (held.end <= 0) return {};
         return env::playedWay(held.end, held.lock, held.soft, r, setup_.timing);
+    }
+    // 番号 board（numberOf）の分かっている盤 field の、手 id の道（look は要らない）。
+    Way at(const GameField& field, uint32_t board, int id) const {
+        if (table_ < 0 || board == NOWHERE) return wayOf(field, id, setup_);
+        const auto& held = snapshot_->way(board, id, table_);
+        if (held.end <= 0) return {};
+        const Placement p = placement(id);
+        const FieldBits occupied = field.f.occupied();
+        GameField none;
+        return env::playedWay(held.end, held.lock, held.soft, placeAtHeights(none, p, Pair{GARBAGE, GARBAGE}, detail::countBits(occupied.column(p.x)), detail::countBits(occupied.column(p.childX()))),
+                              setup_.timing);
     }
 
 private:
     const Setup& setup_;
+    const WayTable* snapshot_ = nullptr;
     const GameField* field_ = nullptr;
     uint32_t board_ = 0;
     int table_ = -1; // 表の中の時計の番号（−1：使えない）
@@ -331,7 +377,7 @@ inline void plain(ai::Duel& d) {
     d.exchangeTrace = nullptr, d.firstDrops = nullptr, d.spawnInputs = nullptr;
     d.fullGarbageOrder = false, d.keepRowOrder = true, d.tallPaths = 0;
     for (int i = 0; i < 2; ++i) {
-        d.nextGarbageOrder[size_t(i)].reset(), d.columns[size_t(i)].reset();
+        d.nextGarbageOrder[size_t(i)].reset();
         d.wait[i] = 0, d.fastestSeat[i] = 0, d.firstMoves[i] = 0, d.fastestStates[i] = 0, d.inHand[i] = {};
     }
 }
@@ -372,11 +418,12 @@ inline uint32_t putsTo(const GameField& before, Pair pair, const GameField& afte
 }
 // 盤 before に置き方 ids のどれかで置いた手の、道の表からの遅れ：check（出たフレームから、実際の確かめまで）−表の確かめ。
 // ids が2つ以上なら（ぞろ目の2つの向きなど）、一番早い物で数える。-1：測れない（表の時刻が正確でない時計か、どの置き方にも道が無い）。
-inline int lateBy(const GameField& before, uint32_t ids, int check, const Setup& setup) {
+inline int lateBy(const GameField& before, uint32_t ids, int check, const Setup& setup, int seat = -2) {
     if (!waysFit(setup)) return -1;
     int soonest = 0;
     for (uint32_t left = ids; left; left &= left - 1)
-        if (const Way way = wayOf(before, std::countr_zero(left), setup); way.check > 0 && (!soonest || way.check < soonest)) soonest = way.check;
+        if (const Way way = seatWay(before, std::countr_zero(left), setup, seat);
+            way.check > 0 && (!soonest || way.check < soonest)) soonest = way.check;
     return soonest ? std::max(0, check - soonest) : -1;
 }
 // 席 seat の手の遅れの、この局で一番大きい物を、毎フレームの観測から測る。使うのは、出た時の盤・組・固定した後の盤・確かめのフレームだけ
@@ -389,7 +436,9 @@ public:
         if (p.phase == Phase::Control) {
             if (!next || last_ != Phase::Control || pair_ != p.nextPair) sure_ = next && last_ == Phase::Next, pair_ = p.nextPair, spawn_ = o.frame - 1, board_ = p.field;
         } else if (next && last_ == Phase::Control && sure_ && pair_ == p.nextPair && (p.phase == Phase::Split || p.phase == Phase::Land)) {
-            if (const int late = lateBy(board_, putsTo(board_, p.colors, p.field), int(ai::Duel(o).player[seat].at - spawn_), setup); late >= 0) most_ = std::max(most_, late), ++pairs_;
+            const int at = int(ai::Duel(o).player[seat].at - spawn_);
+            if (const int late = lateBy(board_, putsTo(board_, p.colors, p.field), at, setup, seat); late >= 0)
+                most_ = std::max(most_, late), ++pairs_;
         }
         frame_ = o.frame, last_ = p.phase;
     }
@@ -474,6 +523,7 @@ inline World worldFromDuel(const Setup& setup, const ai::Duel& from, const Pair*
     w.setup = &setup;
     w.d = from;
     env::plain(w.d);
+    w.d.columns = {};
     w.d.rules = &setup.rules, w.d.timing = &setup.timing;
     for (int i = 0; i < 2; ++i) {
         ai::DuelPlayer& p = w.d.player[i];
@@ -506,6 +556,23 @@ inline int advanceUntil(World& w, int64_t until) {
     return w.d.state == RoundState::Playing ? spawned : 0;
 }
 
+// Keep a surviving branch when only a guessed partial row buries the rival.
+inline int advanceObserved(World& w, int me, int64_t until) {
+    const int other = 1 - me;
+    const auto& p = w.d.player[other];
+    if ((p.phase != ai::DuelPhase::Settle && p.phase != ai::DuelPhase::Check) ||
+        w.d.nextGarbageOrder[other] || w.d.columns[other] || w.order[other] || p.at >= until)
+        return advanceUntil(w, until);
+    World before = w;
+    const int bits = advanceUntil(w, until);
+    if (p.fallen == before.d.player[other].fallen || !p.field.dead() || !(p.dropped % W)) return bits;
+    before.d.nextGarbageOrder[other] = std::array<uint8_t, W>{0, 1, 3, 4, 5, 2};
+    const int retry = advanceUntil(before, until);
+    if (before.d.player[other].field.dead()) return bits;
+    w = before;
+    return retry;
+}
+
 inline int advance(World& w) {
     // （両席とも組を持ったまま：put が先）
     if (w.d.player[0].phase == ai::DuelPhase::Control && w.d.player[1].phase == ai::DuelPhase::Control) return 0;
@@ -528,10 +595,26 @@ inline void putWay(World& w, int seat, int id, const Way& way) {
 
 inline void put(World& w, int seat, int id) {
     const ai::DuelPlayer& p = w.d.player[seat];
-    putWay(w, seat, id, env::notBefore(wayOf(p.field, id, *w.setup), p.spawnFrame, w.d.frame - 1));
+    putWay(w, seat, id, env::notBefore(seatWay(p.field, id, *w.setup, seat), p.spawnFrame, w.d.frame - 1));
 }
 
 // ---- 席から見える物 ---------------------------------------------------------------------------------------------
+
+namespace env {
+// 席から見える組：自分の帯と、相手の組（air：相手の組が空中に見える）。戻り値：帯で見えている数。
+inline int shownPairs(const World& w, int seat, bool air, Pair (&band)[BAND], Pair (&opPairs)[3]) {
+    const int window = w.beyond ? std::min(w.known, windowKnown(w.d)) : w.known;
+    const int known = w.farShown ? w.known : window; // 網と鍵に見せるのは、farShown の時のほかは、窓まで
+    const auto shown = [&](int index) { return index < known ? pairAt(w, index) : Pair{EMPTY, EMPTY}; };
+    const int first = w.d.player[seat].nextPair - 1, next = w.d.player[1 - seat].nextPair;
+    for (int k = 0; k < BAND; ++k) band[k] = shown(first + k);
+    opPairs[0] = air ? shown(next - 1) : Pair{EMPTY, EMPTY};
+    opPairs[1] = shown(next), opPairs[2] = shown(next + 1);
+    return std::clamp(window - first, 0, BAND); // （farShown の時も、窓に見えている数）
+}
+// 席 seat（相手）の姿に付ける World::loose：まだ次の組を持っていない時だけ。
+inline int looseOf(const World& w, int seat) { return seat == w.held && w.d.player[seat].phase != ai::DuelPhase::Control ? w.loose : 0; }
+} // namespace env
 
 inline View view(const World& w, int seat, bool ahead) {
     View v;
@@ -540,7 +623,7 @@ inline View view(const World& w, int seat, bool ahead) {
     v.S = w.d.player[seat].spawnFrame;
     v.setup = w.setup;
     v.held = w.held;
-    v.loose = other == w.held && w.d.player[other].phase != ai::DuelPhase::Control ? w.loose : 0;
+    v.loose = env::looseOf(w, other);
     v.pub = w.d;
     env::plain(v.pub);
     for (Rng& r : v.pub.garbageRng) r = Rng(0);
@@ -552,23 +635,23 @@ inline View view(const World& w, int seat, bool ahead) {
     }
     for (ai::DuelPlayer& p : v.pub.player)
         if (p.phase == ai::DuelPhase::Control) p.at = p.spawnFrame, p.lockFrame = -1;
-    const int window = w.beyond ? std::min(w.known, windowKnown(w.d)) : w.known;
-    const int known = w.farShown ? w.known : window; // 網と鍵に見せるのは、farShown の時のほかは、窓まで
-    const auto shown = [&](int index) { return index < known ? pairAt(w, index) : Pair{EMPTY, EMPTY}; };
-    const int first = w.d.player[seat].nextPair - 1, next = q.nextPair;
-    v.bandCount = std::clamp(window - first, 0, BAND); // （farShown の時も、窓に見えている数）
+    const int first = w.d.player[seat].nextPair - 1;
     if (w.beyond && ahead) {
         v.aheadCount = std::clamp(w.known - first, 0, View::AHEAD);
         for (int k = 0; k < v.aheadCount; ++k) v.ahead[k] = pairAt(w, first + k);
     }
-    v.columns = w.d.columns;
-    v.knownOrder = w.knownOrder;
+    if (ahead) {
+        v.past = std::clamp(std::min(first, w.known), 0, TSUMO_PAIRS);
+        for (int k = 0; k < v.past; ++k) {
+            const Pair p = pairAt(w, k);
+            v.dealt[size_t(k)] = uint8_t(p.axis * 8 + p.child);
+        }
+    }
+    v.knownOrder = w.knownOrder, v.fatalOrder = w.fatalOrder;
     v.order = w.order[seat], v.opOrder = w.order[other];
-    for (int k = 0; k < BAND; ++k) v.band[k] = shown(first + k);
     const bool air = q.phase == ai::DuelPhase::Control;
     v.opSpawn = air ? q.spawnFrame : 0;
-    v.opPairs[0] = air ? shown(next - 1) : Pair{EMPTY, EMPTY};
-    v.opPairs[1] = shown(next), v.opPairs[2] = shown(next + 1);
+    v.bandCount = env::shownPairs(w, seat, air, v.band, v.opPairs);
     return v;
 }
 
@@ -616,54 +699,109 @@ inline void addField(KeyMixer& m, const GameField& g) {
 inline Key viewKey(const View& v) { return viewKey(v, false); }
 namespace env {
 // まだ誰の手にも無い組の軸と子の並びを、並びを見ない鍵（viewKey の anyOrder）と同じ、決まった並びにする。
-inline void plainOrder(View& v) {
-    const auto plain = [](Pair& p) {
-        if (p.axis > p.child) std::swap(p.axis, p.child);
-    };
-    for (int k = 1; k < BAND; ++k) plain(v.band[k]);
-    for (int k = 1; k < 3; ++k) plain(v.opPairs[k]);
+template <size_t N>
+inline void plainOrder(const Pair (&from)[N], Pair (&to)[N]) {
+    to[0] = from[0];
+    for (size_t k = 1; k < N; ++k) {
+        to[k] = from[k];
+        if (to[k].axis > to[k].child) std::swap(to[k].axis, to[k].child);
+    }
 }
-inline bool calm(const View& v) {
-    const ai::DuelPlayer &own = v.pub.player[v.seat], &op = v.pub.player[1 - v.seat];
-    if (own.incoming.total() || op.incoming.total()) return false;
+// 鍵が見る物。写さずに指すだけなので、View を作らずに World からも出せる。
+struct KeyParts {
+    int seat = 0;
+    int64_t S = 0, opAt = 0; // opAt：相手の組が出たフレーム（空中の時）か、次の出来事のフレーム
+    const Rules* rules = nullptr;
+    const Timing* timing = nullptr;
+    const ai::DuelPlayer *own = nullptr, *op = nullptr; // op から読むのは、向かって来る物と組の番号だけ
+    // 相手の盤・点・連鎖・段階（組が空中なら、置く前の姿）
+    const GameField* field = nullptr;
+    const Scoring* scoring = nullptr;
+    const ChainState* chain = nullptr;
+    ai::DuelPhase phase{};
+    const Pair *band = nullptr, *opPairs = nullptr;
+    uint64_t order = 0;
+    const std::optional<ai::GarbageColumns>* columns = nullptr;
+};
+inline bool calm(const KeyParts& v) {
+    if (v.own->incoming.total() || v.op->incoming.total()) return false;
     Wave wave;
-    return op.phase != ai::DuelPhase::Check || (!op.chain.chains && !findWaveFor(op.field.f, wave, v.pub.rules->clearCount));
+    return v.phase != ai::DuelPhase::Check || (!v.chain->chains && !findWaveFor(v.field->f, wave, v.rules->clearCount));
+}
+inline Key keyOf(const KeyParts& v, bool anyOrder, int slack);
+// view(w, seat) の鍵（viewKey と同じ値）。
+inline Key worldKey(const World& w, int seat, bool anyOrder, int slack) {
+    const int other = 1 - seat;
+    const ai::DuelPlayer& op = w.d.player[other];
+    const Before& b = w.before[other];
+    const bool hidden = unseen(w, other), air = hidden || op.phase == ai::DuelPhase::Control;
+    Pair band[BAND], opPairs[3];
+    shownPairs(w, seat, air, band, opPairs);
+    KeyParts v{seat, w.d.player[seat].spawnFrame, air ? op.spawnFrame : op.at, w.d.rules, w.d.timing, &w.d.player[seat], &op};
+    v.field = hidden ? &b.field : &op.field, v.scoring = hidden ? &b.scoring : &op.scoring, v.chain = hidden ? &b.chain : &op.chain;
+    v.phase = hidden ? ai::DuelPhase::Control : op.phase, v.band = band, v.opPairs = opPairs;
+    v.order = View::treeOrderKey(w.knownOrder, w.fatalOrder, w.order[seat], w.order[other]);
+    v.columns = w.d.columns.data();
+    return keyOf(v, anyOrder, slack);
+}
+inline KeyParts viewParts(const View& v, const Pair* band, const Pair* opPairs, uint64_t order,
+                          const std::optional<ai::GarbageColumns>* columns) {
+    const ai::DuelPlayer& op = v.pub.player[1 - v.seat];
+    return {v.seat, v.S, op.phase == ai::DuelPhase::Control ? v.opSpawn : op.at,
+            v.pub.rules, v.pub.timing, &v.pub.player[v.seat], &op, &op.field, &op.scoring,
+            &op.chain, op.phase, band, opPairs, order, columns};
+}
+// The reply mixes its own visible pairs and only the drops it can play.
+inline Key replyStateKey(const View& v) {
+    static constexpr Pair empty[BAND]{};
+    static constexpr std::optional<ai::GarbageColumns> none[2]{};
+    return keyOf(viewParts(v, empty, empty, v.orderKey(), none), false, 0);
 }
 } // namespace env
 inline Key viewKey(const View& v, bool anyOrder, int slack) {
+    const uint64_t order = View::treeOrderKey(v.knownOrder, v.fatalOrder, v.order, v.opOrder);
+    return env::keyOf(env::viewParts(v, v.band, v.opPairs, order, v.pub.columns.data()), anyOrder, slack);
+}
+inline Key env::keyOf(const KeyParts& v, bool anyOrder, int slack) {
     env::KeyMixer m;
     const auto coded = [&](const Pair& p, bool held) {
         const bool swap = anyOrder && !held && p.axis > p.child;
         return uint64_t(swap ? p.child : p.axis) << 3 | (swap ? p.axis : p.child);
     };
-    const ai::DuelPlayer &own = v.pub.player[v.seat], &op = v.pub.player[1 - v.seat];
-    const Timing& timing = *v.pub.timing;
+    const ai::DuelPlayer &own = *v.own, &op = *v.op;
+    const ChainState& chain = *v.chain;
+    const Timing& timing = *v.timing;
     const auto since = [&](int64_t frame) { return int(frame - v.S); };
-    const bool air = op.phase == ai::DuelPhase::Control, running = op.phase == ai::DuelPhase::Check;
-    const RateStep rate = rateStep(*v.pub.rules, v.S);
+    const bool running = v.phase == ai::DuelPhase::Check;
+    const RateStep rate = rateStep(*v.rules, v.S);
     const int step = slack > 1 && env::calm(v) ? slack : 1, points = slack > 0 ? SLACK_POOL : 1;
     const auto about = [&](int x) { return step > 1 ? (x + step / 2 + (1 << 20) * step) / step : x; }; // （負の時刻も、下へそろえる）
-    if (const uint64_t order = v.orderKey()) m.add(order);
+    if (v.order) m.add(v.order);
+    for (int s = 0; s < 2; ++s) {
+        // A watched match refreshes its window of draws every frame: two drops of it tell the places in the draws apart.
+        constexpr uint64_t TWO_DROPS = (1ull << 2 * ai::GarbageColumns::NEEDED * 4) - 1;
+        if (const auto& c = v.columns[s]) m.add(0x434f4c00 + s, c->left ? 1 : 0), m.add(c->left ? c->cases[0] & TWO_DROPS : c->key());
+    }
     if (step > 1) m.add(0x736C61636B);
-    m.add(v.seat | int(op.phase) << 1 | int(own.scoring.allClear) << 4 | int(op.scoring.allClear) << 5 | rate.step << 6,
+    m.add(v.seat | int(v.phase) << 1 | int(own.scoring.allClear) << 4 | int(v.scoring->allClear) << 5 | rate.step << 6,
           rate.next < 0 ? -1 : about(since(rate.next)));
-    m.add(about(since(air ? v.opSpawn : op.at)), op.nextPair - own.nextPair); // （ツモは両席で同じ列なので、進みの差は先の組の意味を変える）
-    m.add(own.scoring.pool / points, op.scoring.pool / points);
+    m.add(about(since(v.opAt)), op.nextPair - own.nextPair); // （ツモは両席で同じ列なので、進みの差は先の組の意味を変える）
+    m.add(own.scoring.pool / points, v.scoring->pool / points);
     if (running) {
-        m.add(op.chain.chains, op.chain.held);
-        if (op.chain.chains) m.add(op.chain.confirmAt < 0 ? -1 : since(op.chain.confirmAt), timing.floatingConfirm ? op.chain.lastFrames : 0);
+        m.add(chain.chains, chain.held);
+        if (chain.chains) m.add(chain.confirmAt < 0 ? -1 : since(chain.confirmAt), timing.floatingConfirm ? chain.lastFrames : 0);
     }
     uint64_t pairs = 0;
-    for (const Pair& p : v.band) pairs = pairs << 6 | coded(p, &p == v.band);
+    for (int k = 0; k < BAND; ++k) pairs = pairs << 6 | coded(v.band[k], !k);
     m.add(pairs);
     pairs = 0;
-    for (const Pair& p : v.opPairs) pairs = pairs << 6 | coded(p, &p == v.opPairs);
+    for (int k = 0; k < 3; ++k) pairs = pairs << 6 | coded(v.opPairs[k], !k);
     m.add(pairs);
     for (const ai::DuelPlayer* p : {&own, &op}) {
-        env::addField(m, p->field);
+        env::addField(m, p == &own ? p->field : *v.field);
         const Incoming &in = p->incoming, &rival = (p == &own ? op : own).incoming;
         // （chainDone は、まだ着いていない物か、走っている連鎖がある時だけ意味を持つ）
-        const bool pending = in.flyCount || in.airCount || rival.ownCount || (p == &own && running && op.chain.chains);
+        const bool pending = in.flyCount || in.airCount || rival.ownCount || (p == &own && running && chain.chains);
         m.add(in.pending, in.confirmed);
         m.add(in.flyCount | in.airCount << 4 | in.ownCount << 8 | int(pending && in.chainDone) << 12, in.confirmAt < 0 ? -1 : since(in.confirmAt));
         for (int k = 0; k < in.flyCount; ++k) m.add(since(in.fly[size_t(k)].at), in.fly[size_t(k)].amount);

@@ -1,8 +1,14 @@
 # Windows GUI
 
+[English](GUI_README.en.md)
+
 `JuraicFieldGenerator.exe` を実行してください。Windows 10/11 x64 向けで、インストールは要りません。
 Visual C++ ランタイムを静的リンクしているので、追加の DLL・.NET・ブラウザーは要りません。
 元の CLI も、`random_19_chain.exe` / `run.cmd` でそのまま使えます。
+
+ゲームの言語設定は盤面ジェネレーターには引き継がれません。右上の「言語 / Language」で表示をすぐに切り替えられます。起動時は毎回「自動 (Auto)」です。Windows の表示言語が日本語なら日本語、それ以外なら英語で表示します。「日本語」「English」を選ぶと、終了するまでその言語で表示します。
+
+切り替えると、ウィンドウの見出しやボタン、結果の一覧、再生中の説明も変わります。コマンドでは `random_19_chain.exe --language=ja` で日本語、`--language=en` で英語を選べます。既定の `--language=auto` は、通常の出力とエラー出力が両方ともコンソールなら Windows の表示言語に従い、どちらかをファイルなどに送る時は日本語になります。
 
 ## 操作
 

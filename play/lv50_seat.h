@@ -29,7 +29,10 @@ struct RealSeat14 {
     virtual void feed(const PrimarySample14& sample) = 0;
     virtual uint32_t fallback() const = 0;
     virtual bool farFallback() const { return false; }
+    virtual bool usingFar() const { return false; } // 先の組を全部見る重みで打っている
     virtual int64_t farFallbackPairs() const { return 0; }
+    // 局の準備で時計が止まっている間：読み続けさせる（標本が来ないので、席の frame は呼ばれない）。
+    virtual void waiting() {}
     virtual void suspend() = 0;
     virtual void rows(uint64_t sessionRound, std::string& out) = 0;
     // 次の局へ訳を残さないために消す。まだ書いていない行がある席は、その行の値を控える。
@@ -60,7 +63,7 @@ inline std::string seatReasonShown14(bool pictures, const std::string& reason) {
     return pictures ? std::string("画面認識へ交代") : reason;
 }
 
-// 席を作れなければ空の席を返し、訳を1行書く。
+// Lv51 can load its extra weights when future pairs become visible during play.
 std::unique_ptr<juraic::ai::Agent> makeNetSeat14(std::string& reason, int level = 50, bool listed = false);
 // 実機モードと同じ形の1局を、窓を出さずに実時間で打つ（lv50::prepare の後）。0：合格、1：不合格、2：報告を書けない、3：確かめられなかった。
 int checkNetSeat(const std::filesystem::path& file);

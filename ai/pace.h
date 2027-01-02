@@ -20,7 +20,9 @@
 #include "duel.h"
 #include <array>
 #include <atomic>
+#include <functional>
 #include <future>
+#include <memory>
 #include <mutex>
 
 namespace juraic::ai {
@@ -40,8 +42,7 @@ public:
     }
     ~X3Pace() override {
         finish();
-        dropEarly();
-        dropRival();
+        endSearches();
     }
 
     void startRound(int seat, uint64_t seed) override {
@@ -139,6 +140,9 @@ protected:
     struct Seen {
         int64_t frame = -1;
         Player player[2];
+        bool lockTimeUnknown[2]{};
+        int overdue[2]{};
+        uint8_t unsure13[2]{}, unsure14[2]{};
         int64_t sent[2]{}; // the garbage the waves of each player had sent since the round began
     };
     std::vector<Seen> past;       // a ring: frame f lies in past[f % past.size()]
@@ -166,6 +170,12 @@ protected:
         for (int i = 0; i < 2; ++i) sentSoFar[i] = o.player[1 - i].incoming.received;
         Seen& s = past[size_t(o.frame % int64_t(past.size()))];
         s.frame = o.frame, s.player[0] = o.player[0], s.player[1] = o.player[1], s.sent[0] = sentSoFar[0], s.sent[1] = sentSoFar[1];
+        for (int i = 0; i < 2; ++i) {
+            s.lockTimeUnknown[i] = o.lockTimeUnknown[i];
+            s.overdue[i] = o.overdue[i];
+            s.unsure13[i] = o.unsure13[i];
+            s.unsure14[i] = o.unsure14[i];
+        }
         if (firstSeen < 0) firstSeen = o.frame;
         // seeLate frames back, not before the round was first shown and never back from where it was; and the
         // present while that view shows a chain of his (noticed: its time is then counted as the screen shows it).
@@ -189,6 +199,10 @@ protected:
         lateView = o;
         Player& his = lateView.player[him];
         his = then->player[him];
+        lateView.lockTimeUnknown[him] = then->lockTimeUnknown[him];
+        lateView.overdue[him] = then->overdue[him];
+        lateView.unsure13[him] = then->unsure13[him];
+        lateView.unsure14[him] = then->unsure14[him];
         Incoming& above = lateView.player[me].incoming;
         const int64_t left = int64_t(above.total()) - (now->sent[him] - then->sent[him]);
         above = Incoming{};
@@ -246,6 +260,12 @@ protected:
         int pairs = 0;
         uint64_t seed = 0;
         int depth = 0, queues = 0, thirdMax = 0, keyed = 0, width = 0; // of its Params: beamDepth, beamQueues, beamThirdMax, evKeyed, beamWidth
+        // A stopped search can still publish its timings while the next search starts.
+        struct QuietTimes {
+            std::atomic<bool> ready{false};
+            std::array<int, PLACEMENTS> durations{};
+        };
+        std::shared_ptr<QuietTimes> quiet;
         bool first = false; // Builder::reachFirst: the pair in hand counted by earlyFirst (the frames depend on the field only)
         std::future<std::pair<BuildResult, int64_t>> job;              // the result, and the nanoseconds it took
         bool is(const GameField& g, const Pair* known, int count, uint64_t s, const Params& q) const {
@@ -256,7 +276,7 @@ protected:
             return true;
         }
     } early;
-    Builder earlyBuilder;
+    std::unique_ptr<Builder> earlyBuilder = std::make_unique<Builder>(); // (leaveSearch changes it)
     uint64_t earlySeed = 0; // the seed of the choice an early search was last begun for (or tried), and with how many pairs
     int earlyPairs = 0;
     GameField earlySourceField;
@@ -284,17 +304,55 @@ protected:
             return true;
         }
     } rivalAhead;
-    Builder rivalBuilder;
+    std::unique_ptr<Builder> rivalBuilder = std::make_unique<Builder>();
     std::mutex rivalLock;   // rivalAhead: the thread of frame() begins searches, the thread of a choice begins and takes them
     int64_t rivalStamp = -1; // watchRival: what the opponent's side was when a search was last begun for it
     std::array<Pair, MAX_KNOWN> rivalObservedPairs{};
     GameField rivalObservedField;
-    void dropRivalLocked() {
-        if (rivalAhead.job.valid()) {
-            rivalBuilder.until(Builder::Clock::now());
-            rivalAhead.job.wait();
-            rivalAhead.job = std::future<BuildResult>();
+    // A search that is given up is told to end and left to end by itself: the thread that gives it up - that of frame(), which
+    // draws the game too - does not stand still until the threads of the search have looked at the clock (on a machine whose
+    // cores are all taken that was up to some tenths of a second). Its Builder goes with it, and the next search is made with
+    // another one: what a search finds does not depend on which. Those that have ended are used again.
+    struct LeftSearch {
+        std::unique_ptr<Builder> builder;
+        std::function<bool(bool wait)> over; // the search has ended (wait: once it has)
+    };
+    static constexpr size_t LEFT_MOST = 8; // (so many still at work: the oldest is waited for)
+    std::vector<LeftSearch> leftSearches;
+    std::mutex leftLock; // leftSearches, and which Builder is earlyBuilder
+    template <class Result> void leaveSearch(std::unique_ptr<Builder>& builder, std::future<Result>& job,
+                                            void (*beforeHold)() = nullptr) {
+        constexpr auto ready = std::future_status::ready;
+        builder->until(Builder::Clock::now());
+        if (job.wait_for(std::chrono::seconds(0)) != ready) {
+            std::shared_ptr<std::future<Result>> held;
+            try {
+                if (beforeHold) beforeHold();
+                held = std::make_shared<std::future<Result>>(std::move(job));
+                std::lock_guard<std::mutex> lock(leftLock);
+                leftSearches.reserve(LEFT_MOST + 1);
+                LeftSearch left{nullptr, [held](bool wait) { return wait ? held->wait(), true : held->wait_for(std::chrono::seconds(0)) == ready; }};
+                auto next = std::find_if(leftSearches.begin(), leftSearches.end(), [](const LeftSearch& s) { return s.over(false); });
+                if (next == leftSearches.end() && leftSearches.size() >= LEFT_MOST) next = leftSearches.begin(), next->over(true);
+                std::unique_ptr<Builder> other = next == leftSearches.end() ? std::make_unique<Builder>() : std::move(next->builder);
+                if (next != leftSearches.end()) leftSearches.erase(next);
+                left.builder = std::exchange(builder, std::move(other));
+                leftSearches.push_back(std::move(left));
+            } catch (const std::bad_alloc&) {
+                (held ? *held : job).wait();
+            }
         }
+        job = std::future<Result>();
+    }
+    // Before the agent goes: no search of it is at work any more.
+    void endSearches() {
+        dropEarly();
+        dropRival();
+        for (const LeftSearch& s : leftSearches) s.over(true);
+        leftSearches.clear();
+    }
+    void dropRivalLocked() {
+        if (rivalAhead.job.valid()) leaveSearch(rivalBuilder, rivalAhead.job);
         rivalAhead.on = false;
     }
     void dropRival() {
@@ -311,7 +369,7 @@ protected:
         else if (!lock.try_lock()) return false;
         if (!valuesWanted()) q.beamLastValues = 0;
         if (rivalAhead.is(field, known, count, seed, q)) {
-            if (end != Builder::Clock::time_point::max()) rivalBuilder.until(end);
+            if (end != Builder::Clock::time_point::max()) rivalBuilder->until(end);
             return true;
         }
         dropRivalLocked();
@@ -319,10 +377,12 @@ protected:
         r.field = field, r.pairs = count, r.depth = q.beamDepth, r.width = q.beamWidth, r.seed = seed, r.seeded = Builder::seeded(rules, q);
         std::array<Pair, MAX_KNOWN> pairs{};
         for (int i = 0; i < count; ++i) r.pair[i] = pairs[size_t(i)] = known[i];
-        rivalBuilder.until(std::min(end, Builder::Clock::now() + std::chrono::seconds(3)));
+        rivalBuilder->until(std::min(end, Builder::Clock::now() + std::chrono::seconds(3)));
         r.on = true;
-        r.job = std::async(std::launch::async, [this, field, pairs, count, rules, timing, q, seed, threads = p.searchThreads] {
-            return rivalBuilder.search(field, pairs.data(), count, rules, timing, q, seed, threads);
+        r.job = thinkAside([builder = rivalBuilder.get(), field, pairs, count, rules, timing, q, seed,
+                            threads = p.searchThreads] {
+            builder->reachFirst = nullptr; // (one of the searches begun early had it before)
+            return builder->search(field, pairs.data(), count, rules, timing, q, seed, threads);
         });
         return true;
     }
@@ -375,11 +435,7 @@ protected:
 
     // Stops the search begun early, if one is at work, and forgets it.
     void dropEarly() {
-        if (early.job.valid()) {
-            earlyBuilder.until(Builder::Clock::now());
-            early.job.wait();
-            early.job = std::future<std::pair<BuildResult, int64_t>>();
-        }
+        if (early.job.valid()) leaveSearch(earlyBuilder, early.job);
         early.on = false;
     }
 
@@ -394,7 +450,10 @@ protected:
         stale.store(true);
         const Builder::Clock::time_point now = Builder::Clock::now();
         if (Builder* b = searching.load()) b->until(now);
-        earlyBuilder.until(now);
+        {
+            std::lock_guard<std::mutex> lock(leftLock);
+            earlyBuilder->until(now);
+        }
         earlyStale = true;
     }
     void choiceBegins() override {
@@ -443,15 +502,34 @@ protected:
         e.seed = seed;
         e.depth = q.beamDepth, e.queues = q.beamQueues, e.thirdMax = q.beamThirdMax, e.keyed = q.evKeyed, e.width = q.beamWidth;
         const WayRead way = wayRead(); // (Params::reach: as the choice will count the pair in hand, reachFirstFrames)
-        e.first = q.reach && way.fastest && o.rules.cancel;
-        earlyBuilder.until(Builder::Clock::now() + std::chrono::seconds(20));
+        e.quiet = q.reach && readsQuiet(way.quiet, o) ? std::make_shared<Early::QuietTimes>() : nullptr;
+        e.first = e.quiet || (q.reach && way.fastest && o.rules.cancel);
+        std::unique_ptr<Observation> next;
+        if (e.quiet) {
+            next = std::make_unique<Observation>(o);
+            next->player[o.me].field = e.field;
+        }
+        earlyBuilder->until(Builder::Clock::now() + std::chrono::seconds(20));
         e.on = true;
-        e.job = std::async(std::launch::async, [this, q, rules = o.rules, timing = o.timing, first = e.first, states = way.states] {
+        std::array<Pair, MAX_KNOWN> known{};
+        std::copy_n(e.pair, pairs, known.begin());
+        e.job = thinkAside(
+            [this, builder = earlyBuilder.get(), field = e.field, known, pairs, seed, q, rules = o.rules,
+             timing = o.timing, first = e.first, threads = p.searchThreads, next = std::move(next), way,
+             quiet = e.quiet] {
             const Builder::Clock::time_point t0 = Builder::Clock::now();
             std::array<int, PLACEMENTS> frames;
-            earlyBuilder.reachFirst = first && earlyFirst(early.field, early.pair[0], rules, timing, states, frames) ? frames.data() : nullptr;
-            const BuildResult r = earlyBuilder.search(early.field, early.pair, early.pairs, rules, timing, q, early.seed, p.searchThreads);
-            earlyBuilder.reachFirst = nullptr;
+            if (next) {
+                readQuietWays(*next, known[0], legalPlacements(field), way.quiet);
+                next->quietWays.durations(field, timing, quiet->durations);
+                builder->reachFirst = quiet->durations.data();
+                quiet->ready = true;
+            } else {
+                const bool timed = first && earlyFirst(field, known[0], rules, timing, way.states, frames);
+                builder->reachFirst = timed ? frames.data() : nullptr;
+            }
+            const BuildResult r = builder->search(field, known.data(), pairs, rules, timing, q, seed, threads);
+            builder->reachFirst = nullptr;
             return std::make_pair(r, nanos(Builder::Clock::now() - t0));
         });
     }
@@ -484,8 +562,11 @@ protected:
     // How fast this machine searches, before the first choice of a match: without it that choice
     // would be made with the narrow search every match begins with. (A search 40 wide on an empty
     // field: its layers are small and shared out less well among the threads than those of a wide
-    // one, so it does not promise too much.)
+    // one, so it does not promise too much.) One at a time: the seats of a match begin their rounds side by side, each on a
+    // thread of its own, and two at once would share the threads of the search and each find this machine half as fast.
     void learnSpeed() {
+        static std::mutex measuring;
+        const std::lock_guard<std::mutex> alone(measuring);
         const Rules rules;
         const Pair known[2] = {{rules.palette[0], rules.palette[1]}, {rules.palette[2], rules.palette[3]}};
         builder.untimed();
@@ -534,11 +615,14 @@ protected:
             }
         }
         if (&b == &builder && fit && early.on) {
-            if (!cutBuild && early.is(field, known, count, seed, q) && early.width >= width && early.first == (b.reachFirst != nullptr)) {
+            const bool sameClock = early.first == (b.reachFirst != nullptr) &&
+                (!early.quiet || (early.quiet->ready &&
+                    std::equal(early.quiet->durations.begin(), early.quiet->durations.end(), b.reachFirst)));
+            if (!cutBuild && early.is(field, known, count, seed, q) && early.width >= width && sameClock) {
                 // The search begun while the last pair fell is this one. It ends when this one must.
-                searching.store(&earlyBuilder);
-                earlyBuilder.until(end);
-                if (stale.load()) earlyBuilder.until(Builder::Clock::now()); // (cutStale: the choice was dropped meanwhile)
+                searching.store(earlyBuilder.get());
+                earlyBuilder->until(end);
+                if (stale.load()) earlyBuilder->until(Builder::Clock::now()); // (cutStale: the choice was dropped meanwhile)
                 const std::pair<BuildResult, int64_t> got = early.job.get();
                 searching.store(nullptr);
                 const bool dropped = stale.load(); // (cutStale: what it took is not learnt)
